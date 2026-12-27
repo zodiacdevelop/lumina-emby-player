@@ -1,0 +1,132 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-windows:
+    name: Windows x64 (NSIS & Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Download prebuilt libmpv-2.dll (gpu-next / D3D11)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{
+            "User-Agent" = "Lumina-CI"
+            "Accept"     = "application/vnd.github+json"
+          }
+          if ($env:GH_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GH_TOKEN)"
+          }
+
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases?per_page=8" -Headers $headers
+          $asset = $null
+          foreach ($rel in $releases) {
+            $found = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } | Select-Object -First 1
+            if ($found) {
+              $asset = $found
+              break
+            }
+          }
+
+          if (-not $asset) {
+            throw "Could not find mpv-dev-x86_64-*.7z in shinchiro/mpv-winbuild-cmake releases."
+          }
+
+          Write-Host "Downloading $($asset.name) from $($asset.browser_download_url)..."
+          $archivePath = Join-Path $env:RUNNER_TEMP "mpv-dev.7z"
+          curl.exe -fL --retry 3 -o $archivePath $asset.browser_download_url
+
+          $resDir = "src-tauri/resources"
+          New-Item -ItemType Directory -Force -Path $resDir | Out-Null
+          7z e $archivePath "-o$resDir" "libmpv-2.dll" -r -y
+
+          $dllItem = Get-Item "$resDir/libmpv-2.dll" -ErrorAction Stop
+          Write-Host "Extracted libmpv-2.dll ($([Math]::Round($dllItem.Length / 1MB, 2)) MB)"
+          if ($dllItem.Length -lt 20MB) {
+            throw "Extracted libmpv-2.dll appears incomplete."
+          }
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri application & NSIS installer
+        run: npx tauri build
+
+      - name: Package Portable ZIP & checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $portableDir = "artifacts/portable/Lumina"
+          $releaseDir  = "artifacts/release"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+
+          Copy-Item "src-tauri/target/release/lumina-emby-player.exe" "$portableDir/Lumina.exe" -Force
+          Copy-Item "src-tauri/resources/libmpv-2.dll" "$portableDir/libmpv-2.dll" -Force
+
+          Compress-Archive -Path "$portableDir/*" -DestinationPath "$releaseDir/Lumina-Windows-x64-Portable.zip" -Force
+
+          Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
+            Copy-Item $_.FullName -Destination $releaseDir -Force
+          }
+
+          $hashes = Get-ChildItem $releaseDir -File | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $hashes | Set-Content -Path "$releaseDir/SHA256SUMS.txt" -Encoding UTF8
+          Get-ChildItem $releaseDir | Select-Object Name, Length
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lumina-Windows-x64
+          path: artifacts/release/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/release/*
+          generate_release_notes: true
