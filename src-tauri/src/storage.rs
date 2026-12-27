@@ -1,0 +1,405 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerRoute {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub last_ping_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientIdentityConfig {
+    /// "infuse" | "lumina" | "emby_theater" | "hills" | "custom"
+    pub preset: String,
+    pub custom_client: Option<String>,
+    pub custom_device: Option<String>,
+    pub custom_version: Option<String>,
+    pub custom_user_agent: Option<String>,
+}
+
+impl Default for ClientIdentityConfig {
+    fn default() -> Self {
+        Self {
+            preset: "infuse".to_string(),
+            custom_client: None,
+            custom_device: None,
+            custom_version: None,
+            custom_user_agent: None,
+        }
+    }
+}
+
+impl ClientIdentityConfig {
+    pub fn resolve(&self) -> (String, String, String, String) {
+        match self.preset.as_str() {
+            "infuse" => (
+                "Infuse".to_string(),
+                "Mac".to_string(),
+                "8.0.6".to_string(),
+                "Infuse-Direct/8.0.6 (Macintosh; Mac OS X 15_2)".to_string(),
+            ),
+            "emby_theater" => (
+                "Emby Theater".to_string(),
+                "Windows Desktop".to_string(),
+                "3.0.20".to_string(),
+                "EmbyTheater/3.0.20 (Windows NT 10.0; Win64; x64)".to_string(),
+            ),
+            "hills" => (
+                "Hills".to_string(),
+                "Windows".to_string(),
+                "1.4.2".to_string(),
+                "Hills/1.4.2 (Windows NT 10.0; Win64; x64)".to_string(),
+            ),
+            "custom" => (
+                self.custom_client
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Lumina".to_string()),
+                self.custom_device
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Windows 11 PC".to_string()),
+                self.custom_version
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "0.1.0".to_string()),
+                self.custom_user_agent
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "LuminaPlayer/0.1.0 (Windows NT 10.0; Win64; x64)".to_string()),
+            ),
+            _ => (
+                "Lumina".to_string(),
+                "Windows 11 PC".to_string(),
+                "0.1.0".to_string(),
+                "LuminaPlayer/0.1.0 (Windows NT 10.0; Win64; x64)".to_string(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbyServerProfile {
+    pub id: String,
+    pub name: String,
+    pub server_system_name: Option<String>,
+    pub routes: Vec<ServerRoute>,
+    pub active_route_id: String,
+    pub username: String,
+    pub user_id: String,
+    /// Encrypted via Windows DPAPI (base64)
+    pub encrypted_token: String,
+    pub identity: ClientIdentityConfig,
+}
+
+impl EmbyServerProfile {
+    pub fn active_url(&self) -> String {
+        self.routes
+            .iter()
+            .find(|r| r.id == self.active_route_id)
+            .or_else(|| self.routes.first())
+            .map(|r| r.url.trim_end_matches('/').to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn access_token(&self) -> Result<String, String> {
+        dpapi_decrypt(&self.encrypted_token)
+    }
+}
+
+/// Safe public projection sent to Frontend without raw encrypted token bytes
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicServerProfile {
+    pub id: String,
+    pub name: String,
+    pub server_system_name: Option<String>,
+    pub routes: Vec<ServerRoute>,
+    pub active_route_id: String,
+    pub username: String,
+    pub user_id: String,
+    pub identity: ClientIdentityConfig,
+}
+
+impl From<&EmbyServerProfile> for PublicServerProfile {
+    fn from(p: &EmbyServerProfile) -> Self {
+        Self {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            server_system_name: p.server_system_name.clone(),
+            routes: p.routes.clone(),
+            active_route_id: p.active_route_id.clone(),
+            username: p.username.clone(),
+            user_id: p.user_id.clone(),
+            identity: p.identity.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesSkipRule {
+    pub intro_skip_sec: u32,
+    pub outro_skip_sec: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerSettings {
+    /// "system" | "custom" | "direct"
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    #[serde(default = "default_custom_proxy_url")]
+    pub custom_proxy_url: String,
+    /// "auto" | "passthrough" | "tonemap_sdr"
+    pub hdr_mode: String,
+    pub audio_exclusive_passthrough: bool,
+    pub audio_night_mode: bool,
+    /// "d3d11va" | "nvdec" | "auto-safe"
+    pub hwdec_mode: String,
+    pub buffer_size_mb: u32,
+    /// "auto" | "button" | "off"
+    pub skip_intro_mode: String,
+    pub hold_speed_multiplier: f64,
+    pub danmaku_enabled: bool,
+    pub danmaku_opacity: f64,
+    pub danmaku_area: f64,
+    pub danmaku_font_size: u32,
+    pub danmaku_speed: f64,
+    pub danmaku_offset_sec: f64,
+    pub assrt_api_token: Option<String>,
+}
+
+fn default_proxy_mode() -> String {
+    "system".to_string()
+}
+
+fn default_custom_proxy_url() -> String {
+    "http://127.0.0.1:7897".to_string()
+}
+
+impl Default for PlayerSettings {
+    fn default() -> Self {
+        Self {
+            proxy_mode: default_proxy_mode(),
+            custom_proxy_url: default_custom_proxy_url(),
+            hdr_mode: "auto".to_string(),
+            audio_exclusive_passthrough: false,
+            audio_night_mode: false,
+            hwdec_mode: "d3d11va".to_string(),
+            buffer_size_mb: 256,
+            skip_intro_mode: "button".to_string(),
+            hold_speed_multiplier: 2.5,
+            danmaku_enabled: true,
+            danmaku_opacity: 0.82,
+            danmaku_area: 0.5,
+            danmaku_font_size: 23,
+            danmaku_speed: 1.0,
+            danmaku_offset_sec: 0.0,
+            assrt_api_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedConfig {
+    pub device_id: String,
+    pub active_server_id: Option<String>,
+    pub servers: Vec<EmbyServerProfile>,
+    pub settings: PlayerSettings,
+    pub series_skip_rules: HashMap<String, SeriesSkipRule>,
+}
+
+impl Default for PersistedConfig {
+    fn default() -> Self {
+        Self {
+            device_id: Uuid::new_v4().to_string(),
+            active_server_id: None,
+            servers: Vec::new(),
+            settings: PlayerSettings::default(),
+            series_skip_rules: HashMap::new(),
+        }
+    }
+}
+
+pub struct StorageManager {
+    config_path: PathBuf,
+    pub image_cache_dir: PathBuf,
+    pub sub_cache_dir: PathBuf,
+    pub config: RwLock<PersistedConfig>,
+}
+
+impl StorageManager {
+    pub fn new(app_data_dir: PathBuf, app_cache_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&app_data_dir);
+        let image_cache_dir = app_cache_dir.join("images");
+        let sub_cache_dir = app_cache_dir.join("subtitles");
+        let _ = fs::create_dir_all(&image_cache_dir);
+        let _ = fs::create_dir_all(&sub_cache_dir);
+
+        let config_path = app_data_dir.join("config.json");
+        let loaded = if config_path.exists() {
+            fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<PersistedConfig>(&raw).ok())
+        } else {
+            None
+        };
+
+        let config = loaded.unwrap_or_default();
+        let mgr = Self {
+            config_path,
+            image_cache_dir,
+            sub_cache_dir,
+            config: RwLock::new(config),
+        };
+        mgr.save();
+        mgr
+    }
+
+    pub fn save(&self) {
+        let cfg = self.config.read().clone();
+        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+            let tmp_path = self.config_path.with_extension("json.tmp");
+            if fs::write(&tmp_path, json).is_ok() {
+                let _ = fs::rename(&tmp_path, &self.config_path);
+            }
+        }
+    }
+
+    pub fn get_server(&self, server_id: &str) -> Option<EmbyServerProfile> {
+        self.config
+            .read()
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .cloned()
+    }
+
+    pub fn active_server(&self) -> Option<EmbyServerProfile> {
+        let cfg = self.config.read();
+        if let Some(active_id) = &cfg.active_server_id {
+            if let Some(found) = cfg.servers.iter().find(|s| &s.id == active_id) {
+                return Some(found.clone());
+            }
+        }
+        cfg.servers.first().cloned()
+    }
+
+    pub fn device_id(&self) -> String {
+        self.config.read().device_id.clone()
+    }
+
+    pub fn cache_size_bytes(&self) -> u64 {
+        dir_size(&self.image_cache_dir) + dir_size(&self.sub_cache_dir)
+    }
+
+    pub fn clear_image_cache(&self) -> Result<(), String> {
+        if self.image_cache_dir.exists() {
+            let _ = fs::remove_dir_all(&self.image_cache_dir);
+        }
+        fs::create_dir_all(&self.image_cache_dir).map_err(|e| e.to_string())
+    }
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                sum += meta.len();
+            }
+        }
+    }
+    sum
+}
+
+#[cfg(windows)]
+pub fn dpapi_encrypt(plain: &str) -> Result<String, String> {
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let bytes = plain.as_bytes();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+
+    unsafe {
+        CryptProtectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("DPAPI encrypt error: {e}"))?;
+
+        let encrypted =
+            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        // Free buffer allocated by CryptProtectData via LocalFree semantics
+        // Note: LocalFree on HLOCAL
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+        let _ = LocalFree(out_blob.pbData as *mut core::ffi::c_void);
+        Ok(BASE64.encode(encrypted))
+    }
+}
+
+#[cfg(windows)]
+pub fn dpapi_decrypt(cipher_b64: &str) -> Result<String, String> {
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let raw = BASE64
+        .decode(cipher_b64)
+        .map_err(|e| format!("Base64 decode error: {e}"))?;
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: raw.len() as u32,
+        pbData: raw.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+
+    unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("DPAPI decrypt error: {e}"))?;
+
+        let decrypted =
+            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+        let _ = LocalFree(out_blob.pbData as *mut core::ffi::c_void);
+        String::from_utf8(decrypted).map_err(|e| format!("UTF-8 token error: {e}"))
+    }
+}

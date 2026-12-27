@@ -1,0 +1,629 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Check,
+  FastForward,
+  Heart,
+  Loader2,
+  Play,
+  RotateCcw,
+  User,
+} from "lucide-react";
+import { useAppStore } from "../stores/useAppStore";
+import {
+  type EmbyMediaItem,
+  embyImageUrl,
+  extractMediaBadges,
+  formatDurationTicks,
+  resolveBackdropUrl,
+  resolveLogoUrl,
+  resolvePosterUrl,
+} from "../types/emby";
+
+interface SeasonsAndEpisodesPayload {
+  seasons: EmbyMediaItem[];
+  episodes: EmbyMediaItem[];
+}
+
+export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
+  const {
+    activeServerId,
+    seriesSkipRules,
+    playbackClosedVersion,
+    playMedia,
+    saveSeriesSkip,
+    showToast,
+  } = useAppStore();
+
+  const [item, setItem] = useState<EmbyMediaItem | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [selectedSourceId, setSelectedSourceId] = useState<string>("");
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  const [seasons, setSeasons] = useState<EmbyMediaItem[]>([]);
+  const [selectedSeasonId, setSelectedSeasonId] = useState<string>("");
+  const [episodes, setEpisodes] = useState<EmbyMediaItem[]>([]);
+  const [episodesLoading, setEpisodesLoading] = useState(false);
+
+  const [showSkipEditor, setShowSkipEditor] = useState(false);
+  const [introSecInput, setIntroSecInput] = useState(85);
+  const [outroSecInput, setOutroSecInput] = useState(90);
+
+  useEffect(() => {
+    const mainEl = rootRef.current?.closest("main");
+    if (mainEl) {
+      mainEl.scrollTop = 0;
+    }
+  }, [itemId]);
+
+  useEffect(() => {
+    if (!activeServerId) return;
+    const isInitialLoad = !item || item.Id !== itemId;
+    if (isInitialLoad) {
+      setLoading(true);
+      setSeasons([]);
+      setEpisodes([]);
+    }
+    void invoke<EmbyMediaItem>("fetch_item_detail", {
+      serverId: activeServerId,
+      itemId,
+    })
+      .then((detail) => {
+        setItem(detail);
+        setSelectedSourceId((prev) =>
+          prev && detail.MediaSources?.some((m) => m.Id === prev)
+            ? prev
+            : detail.MediaSources?.[0]?.Id ?? ""
+        );
+
+        const skipKey = `${activeServerId}:${detail.Id}`;
+        const existingRule = seriesSkipRules[skipKey];
+        setIntroSecInput(existingRule?.introSkipSec ?? 85);
+        setOutroSecInput(existingRule?.outroSkipSec ?? 90);
+
+        if (detail.Type === "Series") {
+          if (isInitialLoad) setEpisodesLoading(true);
+          const keepSeason = isInitialLoad ? null : selectedSeasonId || null;
+          void invoke<SeasonsAndEpisodesPayload>(
+            "fetch_series_seasons_episodes",
+            {
+              serverId: activeServerId,
+              seriesId: detail.Id,
+              seasonId: keepSeason,
+            }
+          )
+            .then((res) => {
+              setSeasons(res.seasons);
+              setSelectedSeasonId(keepSeason ?? res.seasons[0]?.Id ?? "");
+              setEpisodes(res.episodes);
+            })
+            .finally(() => setEpisodesLoading(false));
+        }
+      })
+      .catch((err) => showToast(`加载失败: ${String(err)}`))
+      .finally(() => setLoading(false));
+  }, [activeServerId, itemId, playbackClosedVersion]);
+
+  const handleSelectSeason = async (seasonId: string) => {
+    if (!activeServerId || !item || seasonId === selectedSeasonId) return;
+    setSelectedSeasonId(seasonId);
+    setEpisodesLoading(true);
+    try {
+      const res = await invoke<SeasonsAndEpisodesPayload>(
+        "fetch_series_seasons_episodes",
+        {
+          serverId: activeServerId,
+          seriesId: item.Id,
+          seasonId,
+        }
+      );
+      setEpisodes(res.episodes);
+    } finally {
+      setEpisodesLoading(false);
+    }
+  };
+
+  const targetEpisode = useMemo(() => {
+    if (!item || item.Type !== "Series" || episodes.length === 0) return null;
+    return (
+      episodes.find((ep) => ep.UserData?.PlaybackPositionTicks > 0) ??
+      episodes.find((ep) => !ep.UserData?.Played) ??
+      episodes[0]
+    );
+  }, [item, episodes]);
+
+  if (!activeServerId) return null;
+
+  if (loading || !item) {
+    return (
+      <div ref={rootRef} className="flex h-full items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-zinc-500" />
+      </div>
+    );
+  }
+
+  const backdrop = resolveBackdropUrl(activeServerId, item, 1920);
+  const logo = resolveLogoUrl(activeServerId, item, 720);
+  const poster = resolvePosterUrl(activeServerId, item, 520);
+
+  const activeSource =
+    item.MediaSources?.find((m) => m.Id === selectedSourceId) ??
+    item.MediaSources?.[0] ??
+    targetEpisode?.MediaSources?.[0];
+  const badges = extractMediaBadges(activeSource);
+
+  const resumeTicks =
+    item.Type === "Series"
+      ? targetEpisode?.UserData?.PlaybackPositionTicks ?? 0
+      : item.UserData?.PlaybackPositionTicks ?? 0;
+  const totalTicks =
+    item.Type === "Series"
+      ? targetEpisode?.RunTimeTicks ?? item.RunTimeTicks ?? 0
+      : item.RunTimeTicks ?? 0;
+  const remainingMin =
+    resumeTicks > 0 && totalTicks > resumeTicks
+      ? Math.max(1, Math.round((totalTicks - resumeTicks) / 10_000_000 / 60))
+      : 0;
+
+  const primaryCtaLabel = (() => {
+    if (item.Type === "Series") {
+      if (!targetEpisode) return "加载中...";
+      const epNum = targetEpisode.IndexNumber ?? 1;
+      return resumeTicks > 0
+        ? `继续 第 ${epNum} 集 · 剩 ${remainingMin} 分钟`
+        : `播放 第 ${epNum} 集`;
+    }
+    return resumeTicks > 0 ? `继续播放 · 剩 ${remainingMin} 分钟` : "播放";
+  })();
+
+  const metaParts: string[] = [];
+  if (item.ProductionYear) metaParts.push(String(item.ProductionYear));
+  if (item.RunTimeTicks) metaParts.push(formatDurationTicks(item.RunTimeTicks));
+  if (item.OfficialRating) metaParts.push(item.OfficialRating);
+  if (item.CommunityRating) {
+    metaParts.push(`★ ${item.CommunityRating.toFixed(1)}`);
+  }
+  if (item.Genres && item.Genres.length > 0) {
+    metaParts.push(item.Genres.slice(0, 3).join(" / "));
+  }
+
+  const handleTogglePlayed = async () => {
+    const next = !item.UserData.Played;
+    await invoke("toggle_item_played", {
+      serverId: activeServerId,
+      itemId: item.Id,
+      played: next,
+    });
+    setItem({
+      ...item,
+      UserData: { ...item.UserData, Played: next },
+    });
+  };
+
+  const handleToggleFavorite = async () => {
+    const next = !item.UserData.IsFavorite;
+    await invoke("toggle_item_favorite", {
+      serverId: activeServerId,
+      itemId: item.Id,
+      favorite: next,
+    });
+    setItem({
+      ...item,
+      UserData: { ...item.UserData, IsFavorite: next },
+    });
+  };
+
+  return (
+    <div ref={rootRef} className="pb-16">
+      {/* Edge-to-Edge Full-Bleed Fanart Backdrop */}
+      <div className="relative min-h-[480px] w-full overflow-hidden">
+        {backdrop && (
+          <img
+            src={backdrop}
+            alt={item.Name}
+            className="absolute inset-0 h-full w-full object-cover object-center opacity-70"
+          />
+        )}
+        <div className="absolute inset-0 bg-gradient-to-t from-[#0b0b0e] via-[#0b0b0e]/65 to-black/25" />
+        <div className="absolute inset-0 bg-gradient-to-r from-[#0b0b0e]/95 via-[#0b0b0e]/55 to-transparent" />
+
+        <div className="relative z-10 flex flex-col md:flex-row items-end gap-8 px-8 pt-28 pb-6">
+          {poster && (
+            <div className="hidden md:block w-48 flex-shrink-0 overflow-hidden rounded-xl shadow-[0_24px_56px_rgba(0,0,0,0.85)] ring-1 ring-white/12">
+              <img
+                src={poster}
+                alt={item.Name}
+                className="aspect-[2/3] w-full object-cover"
+              />
+            </div>
+          )}
+
+          <div className="flex-1">
+            {logo ? (
+              <img
+                src={logo}
+                alt={item.Name}
+                className="mb-3.5 max-h-22 max-w-md object-contain object-left drop-shadow-[0_8px_24px_rgba(0,0,0,0.85)]"
+              />
+            ) : (
+              <h1 className="mb-2 text-3xl sm:text-4xl font-bold tracking-tight text-white">
+                {item.Name}
+              </h1>
+            )}
+
+            {item.OriginalTitle && item.OriginalTitle !== item.Name && (
+              <div className="mb-2 text-xs text-zinc-400">
+                {item.OriginalTitle}
+              </div>
+            )}
+
+            {/* Clean Apple TV Metadata Line */}
+            {metaParts.length > 0 && (
+              <div className="mb-3 text-xs font-medium text-zinc-300">
+                {metaParts.join("  ·  ")}
+              </div>
+            )}
+
+            {/* Monochrome Engraved Spec Micro-Badges */}
+            {badges.length > 0 && (
+              <div className="mb-4 flex flex-wrap items-center gap-1.5">
+                {badges.map((b) => (
+                  <span
+                    key={b}
+                    className="rounded border border-white/15 bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-medium tracking-wide text-zinc-300"
+                  >
+                    {b}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {item.Overview && (
+              <p className="max-w-2xl text-[13px] leading-relaxed text-zinc-300/90">
+                {item.Overview}
+              </p>
+            )}
+
+            {/* Action Bar */}
+            <div className="mt-6 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={item.Type === "Series" && !targetEpisode}
+                onClick={() => {
+                  if (item.Type === "Series" && targetEpisode) {
+                    void playMedia(targetEpisode, {
+                      episodeQueue: episodes,
+                      seasons,
+                    });
+                  } else {
+                    void playMedia(item, {
+                      mediaSourceId: selectedSourceId || undefined,
+                    });
+                  }
+                }}
+                className="inline-flex items-center gap-2 rounded-full bg-white px-6 py-2.5 text-[13px] font-semibold text-zinc-950 shadow-lg transition-colors hover:bg-zinc-200 disabled:opacity-50"
+              >
+                <Play className="h-3.5 w-3.5 fill-zinc-950" />
+                <span>{primaryCtaLabel}</span>
+              </button>
+
+              {resumeTicks > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target =
+                      item.Type === "Series" && targetEpisode
+                        ? targetEpisode
+                        : item;
+                    void playMedia(target, {
+                      mediaSourceId: selectedSourceId || undefined,
+                      startFromBeginning: true,
+                      episodeQueue: item.Type === "Series" ? episodes : [],
+                      seasons: item.Type === "Series" ? seasons : [],
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.07] px-4 py-2.5 text-xs font-medium text-zinc-200 backdrop-blur-md transition-colors hover:bg-white/[0.14]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>从头播放</span>
+                </button>
+              )}
+
+              {item.MediaSources && item.MediaSources.length > 1 && (
+                <select
+                  value={selectedSourceId}
+                  onChange={(e) => setSelectedSourceId(e.target.value)}
+                  className="h-9.5 max-w-52 rounded-full border border-white/12 bg-black/50 px-3.5 text-xs font-medium text-zinc-200 outline-none backdrop-blur-md hover:border-white/25"
+                >
+                  {item.MediaSources.map((ms, i) => (
+                    <option
+                      key={ms.Id}
+                      value={ms.Id}
+                      className="bg-zinc-900 text-white"
+                    >
+                      {ms.Name || `版本 ${i + 1}`} (
+                      {extractMediaBadges(ms).slice(0, 2).join(" · ")})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleTogglePlayed()}
+                className={`flex h-9.5 w-9.5 items-center justify-center rounded-full border transition-colors ${
+                  item.UserData.Played
+                    ? "border-white/30 bg-white/20 text-white"
+                    : "border-white/12 bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]"
+                }`}
+                title={item.UserData.Played ? "标为未看" : "标为已看"}
+              >
+                <Check className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleToggleFavorite()}
+                className={`flex h-9.5 w-9.5 items-center justify-center rounded-full border transition-colors ${
+                  item.UserData.IsFavorite
+                    ? "border-white/30 bg-white/20 text-white"
+                    : "border-white/12 bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]"
+                }`}
+                title={item.UserData.IsFavorite ? "取消收藏" : "收藏"}
+              >
+                <Heart
+                  className={`h-4 w-4 ${
+                    item.UserData.IsFavorite ? "fill-white" : ""
+                  }`}
+                />
+              </button>
+
+              {item.Type === "Series" && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowSkipEditor(!showSkipEditor)}
+                    className="inline-flex h-9.5 items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.07] px-3.5 text-xs font-medium text-zinc-300 backdrop-blur-md transition-colors hover:bg-white/[0.14] hover:text-white"
+                  >
+                    <FastForward className="h-3.5 w-3.5" />
+                    <span>跳过设置</span>
+                  </button>
+
+                  {showSkipEditor && (
+                    <div className="surface-modal absolute left-0 top-11 z-30 w-64 rounded-2xl p-4">
+                      <div className="text-xs font-semibold text-white">
+                        片头 / 片尾时长
+                      </div>
+                      <div className="mt-3 grid grid-cols-2 gap-2.5 text-xs">
+                        <div>
+                          <label className="mb-1 block text-zinc-400">
+                            片头 (秒)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={300}
+                            value={introSecInput}
+                            onChange={(e) =>
+                              setIntroSecInput(Number(e.target.value) || 0)
+                            }
+                            className="w-full rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5 text-white outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-zinc-400">
+                            片尾 (秒)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={300}
+                            value={outroSecInput}
+                            onChange={(e) =>
+                              setOutroSecInput(Number(e.target.value) || 0)
+                            }
+                            className="w-full rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5 text-white outline-none"
+                          />
+                        </div>
+                      </div>
+                      <div className="mt-3 flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void saveSeriesSkip(item.Id, 0, 0);
+                            setShowSkipEditor(false);
+                          }}
+                          className="rounded-lg px-2.5 py-1 text-xs text-zinc-400 hover:text-white"
+                        >
+                          重置
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void saveSeriesSkip(
+                              item.Id,
+                              introSecInput,
+                              outroSecInput
+                            );
+                            setShowSkipEditor(false);
+                          }}
+                          className="rounded-lg bg-white px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-zinc-200"
+                        >
+                          保存
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Series Seasons & Episodes */}
+      {item.Type === "Series" && (
+        <section className="mt-6 px-8">
+          {seasons.length > 0 && (
+            <div className="mb-5 flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+              {seasons.map((s) => {
+                const active = s.Id === selectedSeasonId;
+                return (
+                  <button
+                    key={s.Id}
+                    type="button"
+                    onClick={() => void handleSelectSeason(s.Id)}
+                    className={`flex-shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                      active
+                        ? "bg-white text-zinc-950"
+                        : "bg-white/[0.05] text-zinc-400 hover:bg-white/[0.1] hover:text-zinc-200"
+                    }`}
+                  >
+                    {s.Name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {episodesLoading ? (
+            <div className="flex h-40 items-center justify-center">
+              <Loader2 className="h-5 w-5 animate-spin text-zinc-500" />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {episodes.map((ep) => {
+                const still = ep.ImageTags?.Primary
+                  ? embyImageUrl(
+                      activeServerId,
+                      ep.Id,
+                      "Primary",
+                      ep.ImageTags.Primary,
+                      560
+                    )
+                  : backdrop;
+                const epPct =
+                  ep.UserData?.PlaybackPositionTicks && ep.RunTimeTicks
+                    ? Math.min(
+                        100,
+                        (ep.UserData.PlaybackPositionTicks / ep.RunTimeTicks) *
+                          100
+                      )
+                    : 0;
+                return (
+                  <div
+                    key={ep.Id}
+                    onClick={() =>
+                      void playMedia(ep, { episodeQueue: episodes, seasons })
+                    }
+                    className="group cursor-pointer overflow-hidden rounded-xl border border-white/[0.06] bg-white/[0.02] transition-all hover:border-white/18 hover:bg-white/[0.04]"
+                  >
+                    <div className="relative aspect-video w-full overflow-hidden bg-zinc-900">
+                      {still && (
+                        <img
+                          src={still}
+                          alt={ep.Name}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      )}
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover:opacity-100">
+                        <span className="flex h-10 w-10 items-center justify-center rounded-full bg-white/95 text-zinc-950 shadow-lg">
+                          <Play className="ml-0.5 h-4 w-4 fill-zinc-950" />
+                        </span>
+                      </div>
+                      {ep.UserData?.Played && epPct === 0 && (
+                        <span className="absolute right-2 top-2 flex h-5 w-5 items-center justify-center rounded-full bg-black/65 text-zinc-100 ring-1 ring-white/15 backdrop-blur-md">
+                          <Check className="h-3 w-3 stroke-[2.5]" />
+                        </span>
+                      )}
+                      {epPct > 0 && (
+                        <div className="absolute inset-x-0 bottom-0 h-1 bg-black/65">
+                          <div
+                            className="h-full bg-white/90"
+                            style={{ width: `${epPct}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-[12.5px] font-medium text-zinc-100">
+                          {ep.IndexNumber != null ? `${ep.IndexNumber}. ` : ""}
+                          {ep.Name}
+                        </span>
+                        {ep.RunTimeTicks && (
+                          <span className="flex-shrink-0 text-[11px] tabular-nums text-zinc-500">
+                            {formatDurationTicks(ep.RunTimeTicks)}
+                          </span>
+                        )}
+                      </div>
+                      {ep.Overview && (
+                        <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-zinc-500">
+                          {ep.Overview}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Cast & Crew */}
+      {item.People && item.People.length > 0 && (
+        <section className="mt-10 px-8">
+          <h2 className="mb-4 text-[15px] font-semibold text-zinc-200">
+            演职员
+          </h2>
+          <div className="flex gap-5 overflow-x-auto pb-2 no-scrollbar">
+            {item.People.slice(0, 18).map((person, idx) => {
+              const avatar =
+                person.Id && person.PrimaryImageTag
+                  ? embyImageUrl(
+                      activeServerId,
+                      person.Id,
+                      "Primary",
+                      person.PrimaryImageTag,
+                      220
+                    )
+                  : null;
+              return (
+                <div
+                  key={`${person.Name}_${idx}`}
+                  className="w-20 flex-shrink-0 text-center"
+                >
+                  <div className="mx-auto h-18 w-18 overflow-hidden rounded-full bg-white/[0.04] ring-1 ring-white/[0.08]">
+                    {avatar ? (
+                      <img
+                        src={avatar}
+                        alt={person.Name}
+                        loading="lazy"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                        <User className="h-6 w-6" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="mt-2 truncate text-xs font-medium text-zinc-300">
+                    {person.Name}
+                  </div>
+                  {person.Role && (
+                    <div className="truncate text-[11px] text-zinc-500">
+                      {person.Role}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+};

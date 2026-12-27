@@ -1,0 +1,855 @@
+use crate::compositor::{MonitorHdrInfo, WindowCompositor};
+use crate::storage::PlayerSettings;
+use libloading::Library;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+
+const MPV_FORMAT_NONE: c_int = 0;
+const MPV_FORMAT_STRING: c_int = 1;
+const MPV_FORMAT_FLAG: c_int = 3;
+const MPV_FORMAT_INT64: c_int = 4;
+const MPV_FORMAT_DOUBLE: c_int = 5;
+
+const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_SHUTDOWN: c_int = 1;
+const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
+
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvEventProperty {
+    name: *const c_char,
+    format: c_int,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+    playlist_entry_id: i64,
+    playlist_insert_id: i64,
+    playlist_insert_num_items: c_int,
+}
+
+struct LibMpvApi {
+    _lib: Library,
+    create: unsafe extern "C" fn() -> *mut c_void,
+    initialize: unsafe extern "C" fn(*mut c_void) -> c_int,
+    terminate_destroy: unsafe extern "C" fn(*mut c_void),
+    command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
+    set_option: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    set_option_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    set_property_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    set_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+    #[allow(dead_code)]
+    get_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    observe_property: unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int,
+    wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *mut MpvEvent,
+    wakeup: unsafe extern "C" fn(*mut c_void),
+    free: unsafe extern "C" fn(*mut c_void),
+    error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+}
+
+unsafe impl Send for LibMpvApi {}
+unsafe impl Sync for LibMpvApi {}
+
+impl LibMpvApi {
+    fn load(dll_path: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        if let Some(parent) = dll_path.parent() {
+            use windows::core::PCWSTR;
+            use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+            let wide: Vec<u16> = format!("{}\0", parent.display()).encode_utf16().collect();
+            unsafe {
+                let _ = SetDllDirectoryW(PCWSTR(wide.as_ptr()));
+            }
+        }
+
+        unsafe {
+            let lib = Library::new(dll_path)
+                .map_err(|e| format!("无法加载 libmpv-2.dll ({}): {e}", dll_path.display()))?;
+
+            let create = *lib.get(b"mpv_create\0").map_err(|e| e.to_string())?;
+            let initialize = *lib.get(b"mpv_initialize\0").map_err(|e| e.to_string())?;
+            let terminate_destroy = *lib
+                .get(b"mpv_terminate_destroy\0")
+                .map_err(|e| e.to_string())?;
+            let command = *lib.get(b"mpv_command\0").map_err(|e| e.to_string())?;
+            let set_option = *lib.get(b"mpv_set_option\0").map_err(|e| e.to_string())?;
+            let set_option_string = *lib
+                .get(b"mpv_set_option_string\0")
+                .map_err(|e| e.to_string())?;
+            let set_property_string = *lib
+                .get(b"mpv_set_property_string\0")
+                .map_err(|e| e.to_string())?;
+            let set_property = *lib.get(b"mpv_set_property\0").map_err(|e| e.to_string())?;
+            let get_property_string = *lib
+                .get(b"mpv_get_property_string\0")
+                .map_err(|e| e.to_string())?;
+            let get_property = *lib.get(b"mpv_get_property\0").map_err(|e| e.to_string())?;
+            let observe_property = *lib
+                .get(b"mpv_observe_property\0")
+                .map_err(|e| e.to_string())?;
+            let wait_event = *lib.get(b"mpv_wait_event\0").map_err(|e| e.to_string())?;
+            let wakeup = *lib.get(b"mpv_wakeup\0").map_err(|e| e.to_string())?;
+            let free = *lib.get(b"mpv_free\0").map_err(|e| e.to_string())?;
+            let error_string = *lib.get(b"mpv_error_string\0").map_err(|e| e.to_string())?;
+
+            Ok(Self {
+                _lib: lib,
+                create,
+                initialize,
+                terminate_destroy,
+                command,
+                set_option,
+                set_option_string,
+                set_property_string,
+                set_property,
+                get_property_string,
+                get_property,
+                observe_property,
+                wait_event,
+                wakeup,
+                free,
+                error_string,
+            })
+        }
+    }
+
+    fn err_msg(&self, code: c_int) -> String {
+        unsafe {
+            let ptr = (self.error_string)(code);
+            if ptr.is_null() {
+                format!("mpv error {code}")
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MpvTrackItem {
+    pub id: i64,
+    pub track_type: String,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub external: bool,
+    pub default: bool,
+    pub channels: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MpvTelemetryState {
+    pub available: bool,
+    pub dll_path: Option<String>,
+    pub playing: bool,
+    pub paused: bool,
+    pub buffering: bool,
+    pub time_pos: f64,
+    pub duration: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub sub_delay: f64,
+    pub cache_duration_sec: f64,
+    pub cache_speed_bps: i64,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub hwdec_current: String,
+    pub video_width: i64,
+    pub video_height: i64,
+    pub fps: f64,
+    pub dropped_frames: i64,
+    pub color_primaries: String,
+    pub color_gamma: String,
+    pub hdr_pipeline_label: String,
+    pub monitor_hdr: MonitorHdrInfo,
+    pub tracks: Vec<MpvTrackItem>,
+}
+
+impl Default for MpvTelemetryState {
+    fn default() -> Self {
+        Self {
+            available: false,
+            dll_path: None,
+            playing: false,
+            paused: false,
+            buffering: false,
+            time_pos: 0.0,
+            duration: 0.0,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            sub_delay: 0.0,
+            cache_duration_sec: 0.0,
+            cache_speed_bps: 0,
+            video_codec: String::new(),
+            audio_codec: String::new(),
+            hwdec_current: String::new(),
+            video_width: 0,
+            video_height: 0,
+            fps: 0.0,
+            dropped_frames: 0,
+            color_primaries: String::new(),
+            color_gamma: String::new(),
+            hdr_pipeline_label: "待命".to_string(),
+            monitor_hdr: MonitorHdrInfo::default(),
+            tracks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawMpvTrack {
+    id: i64,
+    #[serde(rename = "type")]
+    track_type: String,
+    title: Option<String>,
+    lang: Option<String>,
+    codec: Option<String>,
+    #[serde(default)]
+    selected: bool,
+    #[serde(default)]
+    external: bool,
+    #[serde(default)]
+    default: bool,
+    #[serde(rename = "demux-channel-count")]
+    channels: Option<i64>,
+    #[serde(rename = "demux-w")]
+    width: Option<i64>,
+    #[serde(rename = "demux-h")]
+    height: Option<i64>,
+}
+
+struct MpvHandlePtr(*mut c_void);
+unsafe impl Send for MpvHandlePtr {}
+unsafe impl Sync for MpvHandlePtr {}
+
+pub struct MpvEngine {
+    api: Option<Arc<LibMpvApi>>,
+    ctx: Option<MpvHandlePtr>,
+    pub state: Arc<Mutex<MpvTelemetryState>>,
+    compositor: Arc<WindowCompositor>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl MpvEngine {
+    pub fn new(
+        app: AppHandle,
+        compositor: Arc<WindowCompositor>,
+        initial_settings: &PlayerSettings,
+    ) -> Result<Arc<Self>, String> {
+        let state = Arc::new(Mutex::new(MpvTelemetryState::default()));
+        let monitor_hdr = compositor.probe_hdr_status();
+        state.lock().monitor_hdr = monitor_hdr.clone();
+
+        let dll_path = locate_libmpv_dll(&app);
+        let Some(dll) = dll_path else {
+            return Ok(Arc::new(Self {
+                api: None,
+                ctx: None,
+                state,
+                compositor,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            }));
+        };
+
+        let api = Arc::new(LibMpvApi::load(&dll)?);
+        let raw_ctx = unsafe { (api.create)() };
+        if raw_ctx.is_null() {
+            return Err("mpv_create 返回空句柄".to_string());
+        }
+
+        // Bind native D3D11 swapchain directly to bottom Win32 VideoHost HWND
+        let mut wid: i64 = compositor.video_hwnd_i64();
+        unsafe {
+            let c_wid = CString::new("wid").unwrap();
+            let _ = (api.set_option)(
+                raw_ctx,
+                c_wid.as_ptr(),
+                MPV_FORMAT_INT64,
+                &mut wid as *mut i64 as *mut c_void,
+            );
+        }
+
+        let set_opt = |k: &str, v: &str| {
+            let ck = CString::new(k).unwrap();
+            let cv = CString::new(v).unwrap();
+            unsafe {
+                let _ = (api.set_option_string)(raw_ctx, ck.as_ptr(), cv.as_ptr());
+            }
+        };
+
+        // Industrial-grade gpu-next + Direct3D 11 10-bit HDR/DoVi pipeline
+        set_opt("vo", "gpu-next");
+        set_opt("gpu-api", "d3d11");
+        set_opt("gpu-context", "d3d11");
+        set_opt("d3d11-output-format", "rgb10_a2");
+        set_opt("hwdec", &initial_settings.hwdec_mode);
+        set_opt("osc", "no");
+        set_opt("osd-level", "0");
+        set_opt("input-default-bindings", "no");
+        set_opt("input-vo-keyboard", "no");
+        set_opt("cursor-autohide", "no");
+        set_opt("keep-open", "yes");
+
+        // High-precision libass subtitle rendering
+        set_opt("sub-ass", "yes");
+        set_opt("sub-auto", "fuzzy");
+        set_opt("blend-subtitles", "no");
+
+        // 302 Cloud Drive / Blu-ray Remux generous ring buffer
+        set_opt("cache", "yes");
+        set_opt(
+            "demuxer-max-bytes",
+            &format!("{}MiB", initial_settings.buffer_size_mb.max(64)),
+        );
+        set_opt("demuxer-max-back-bytes", "64MiB");
+        set_opt("network-timeout", "25");
+
+        // Audio output & low-latency WASAPI buffer for glitch-free 1.0x <-> 2.5x speed transitions
+        set_opt("ao", "wasapi");
+        set_opt("audio-buffer", "0.08");
+        set_opt("audio-pitch-correction", "yes");
+
+        let init_rc = unsafe { (api.initialize)(raw_ctx) };
+        if init_rc < 0 {
+            unsafe { (api.terminate_destroy)(raw_ctx) };
+            return Err(format!("mpv_initialize 失败: {}", api.err_msg(init_rc)));
+        }
+
+        {
+            let mut st = state.lock();
+            st.available = true;
+            st.dll_path = Some(dll.display().to_string());
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let engine = Arc::new(Self {
+            api: Some(api.clone()),
+            ctx: Some(MpvHandlePtr(raw_ctx)),
+            state: state.clone(),
+            compositor: compositor.clone(),
+            shutdown: shutdown.clone(),
+        });
+
+        engine.apply_hdr_and_audio_settings(initial_settings);
+        spawn_mpv_event_loop(
+            app,
+            api,
+            MpvHandlePtr(raw_ctx),
+            state,
+            compositor,
+            shutdown,
+            initial_settings.hdr_mode.clone(),
+        );
+
+        Ok(engine)
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.api.is_some() && self.ctx.is_some()
+    }
+
+    pub fn set_prop_str(&self, key: &str, val: &str) -> Result<(), String> {
+        let (Some(api), Some(ctx)) = (&self.api, &self.ctx) else {
+            return Err("未检测到 libmpv-2.dll 播放内核".to_string());
+        };
+        let ck = CString::new(key).map_err(|e| e.to_string())?;
+        let cv = CString::new(val).map_err(|e| e.to_string())?;
+        let rc = unsafe { (api.set_property_string)(ctx.0, ck.as_ptr(), cv.as_ptr()) };
+        if rc < 0 {
+            Err(format!("设置 {key}={val} 失败: {}", api.err_msg(rc)))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn set_prop_double(&self, key: &str, mut val: f64) -> Result<(), String> {
+        let (Some(api), Some(ctx)) = (&self.api, &self.ctx) else {
+            return Err("未检测到 libmpv-2.dll 播放内核".to_string());
+        };
+        let ck = CString::new(key).map_err(|e| e.to_string())?;
+        let rc = unsafe {
+            (api.set_property)(
+                ctx.0,
+                ck.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                &mut val as *mut f64 as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            Err(format!("设置 {key}={val} 失败: {}", api.err_msg(rc)))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn set_prop_flag(&self, key: &str, flag: bool) -> Result<(), String> {
+        let (Some(api), Some(ctx)) = (&self.api, &self.ctx) else {
+            return Err("未检测到 libmpv-2.dll 播放内核".to_string());
+        };
+        let ck = CString::new(key).map_err(|e| e.to_string())?;
+        let mut v: c_int = if flag { 1 } else { 0 };
+        let rc = unsafe {
+            (api.set_property)(
+                ctx.0,
+                ck.as_ptr(),
+                MPV_FORMAT_FLAG,
+                &mut v as *mut c_int as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            Err(format!("设置 {key}={flag} 失败: {}", api.err_msg(rc)))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn command(&self, args: &[&str]) -> Result<(), String> {
+        let (Some(api), Some(ctx)) = (&self.api, &self.ctx) else {
+            return Err("未检测到 libmpv-2.dll 播放内核".to_string());
+        };
+        let cstrings: Vec<CString> = args
+            .iter()
+            .map(|s| CString::new(*s).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|cs| cs.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+
+        let rc = unsafe { (api.command)(ctx.0, ptrs.as_ptr()) };
+        if rc < 0 {
+            Err(format!("mpv 指令 {:?} 失败: {}", args.first(), api.err_msg(rc)))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn apply_hdr_and_audio_settings(&self, settings: &PlayerSettings) {
+        if !self.is_available() {
+            return;
+        }
+        let monitor_hdr = self.compositor.probe_hdr_status();
+        let enable_passthrough = match settings.hdr_mode.as_str() {
+            "passthrough" => true,
+            "tonemap_sdr" => false,
+            _ => monitor_hdr.hdr_active,
+        };
+
+        if enable_passthrough {
+            let _ = self.set_prop_str("target-colorspace-hint", "yes");
+            let _ = self.set_prop_str("tone-mapping", "auto");
+            let _ = self.set_prop_str("sub-hdr-peak", "203");
+        } else {
+            let _ = self.set_prop_str("target-colorspace-hint", "no");
+            let _ = self.set_prop_str("tone-mapping", "spline");
+            let _ = self.set_prop_str("hdr-compute-peak", "yes");
+            let _ = self.set_prop_str("gamut-mapping-mode", "perceptual");
+        }
+
+        let _ = self.set_prop_str("hwdec", &settings.hwdec_mode);
+        let _ = self.set_prop_str(
+            "demuxer-max-bytes",
+            &format!("{}MiB", settings.buffer_size_mb.max(64)),
+        );
+
+        if settings.audio_exclusive_passthrough {
+            let _ = self.set_prop_str("audio-exclusive", "yes");
+            let _ = self.set_prop_str("audio-spdif", "ac3,eac3,dts-hd,truehd");
+            let _ = self.set_prop_str("af", "");
+        } else {
+            let _ = self.set_prop_str("audio-exclusive", "no");
+            let _ = self.set_prop_str("audio-spdif", "");
+            // Pre-mount lightweight WSOLA scaletempo permanently in the filter chain so
+            // switching between 1.0x and 2.5x updates tempo in-place without rebuilding
+            // the audio filter graph or flushing WASAPI (eliminating the 1-frame freeze!)
+            if settings.audio_night_mode {
+                let _ = self.set_prop_str(
+                    "af",
+                    "scaletempo=stride=25:overlap=0.20:search=12,acompressor=ratio=4:makeup=2",
+                );
+            } else {
+                let _ = self.set_prop_str("af", "scaletempo=stride=25:overlap=0.20:search=12");
+            }
+        }
+
+        let mut st = self.state.lock();
+        st.monitor_hdr = monitor_hdr;
+        st.hdr_pipeline_label = compute_hdr_pipeline_label(
+            &st.color_gamma,
+            enable_passthrough,
+        );
+    }
+
+    pub fn load_stream(
+        &self,
+        stream_url: &str,
+        user_agent: &str,
+        start_sec: f64,
+        known_duration_sec: f64,
+        settings: &PlayerSettings,
+    ) -> Result<(), String> {
+        if !self.is_available() {
+            return Err("未找到 libmpv-2.dll，请确认动态库已放置在应用目录或 resources 中".to_string());
+        }
+        self.apply_hdr_and_audio_settings(settings);
+        let _ = self.set_prop_str("user-agent", user_agent);
+        let _ = self.set_prop_double("sub-delay", 0.0);
+        if start_sec > 1.0 {
+            let _ = self.set_prop_str("start", &format!("{start_sec:.2}"));
+        } else {
+            let _ = self.set_prop_str("start", "none");
+        }
+        let _ = self.set_prop_flag("pause", false);
+
+        {
+            let mut st = self.state.lock();
+            st.playing = true;
+            st.paused = false;
+            st.buffering = true;
+            st.time_pos = start_sec.max(0.0);
+            st.duration = known_duration_sec.max(0.0);
+            st.sub_delay = 0.0;
+            st.cache_duration_sec = 0.0;
+            st.cache_speed_bps = 0;
+            st.dropped_frames = 0;
+            st.tracks.clear();
+        }
+
+        self.compositor.set_video_layer_visible(true);
+        self.command(&["loadfile", stream_url, "replace"])?;
+        Ok(())
+    }
+
+    pub fn stop_playback(&self) {
+        if self.is_available() {
+            let _ = self.command(&["stop"]);
+        }
+        self.compositor.set_video_layer_visible(false);
+        let mut st = self.state.lock();
+        st.playing = false;
+        st.paused = false;
+        st.buffering = false;
+        st.time_pos = 0.0;
+        st.duration = 0.0;
+        st.cache_duration_sec = 0.0;
+        st.cache_speed_bps = 0;
+        st.tracks.clear();
+    }
+
+    pub fn add_external_subtitle(&self, path_or_url: &str, select: bool) -> Result<(), String> {
+        let flag = if select { "select" } else { "auto" };
+        self.command(&["sub-add", path_or_url, flag])
+    }
+}
+
+impl Drop for MpvEngine {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let (Some(api), Some(ctx)) = (&self.api, &self.ctx) {
+            unsafe {
+                (api.wakeup)(ctx.0);
+            }
+        }
+    }
+}
+
+fn compute_hdr_pipeline_label(gamma: &str, passthrough_enabled: bool) -> String {
+    let is_hdr_source = matches!(gamma, "pq" | "hlg" | "dolbyvision");
+    if !is_hdr_source {
+        return "SDR 原生直出 (BT.709)".to_string();
+    }
+    if gamma == "dolbyvision" {
+        if passthrough_enabled {
+            "DoVi RPU 重塑 -> HDR10 D3D11 直通".to_string()
+        } else {
+            "DoVi RPU 重塑 -> SDR Spline 动态映射".to_string()
+        }
+    } else if passthrough_enabled {
+        "HDR10 10-bit PQ 原生硬件直通".to_string()
+    } else {
+        "HDR -> SDR libplacebo 动态峰值映射".to_string()
+    }
+}
+
+fn spawn_mpv_event_loop(
+    app: AppHandle,
+    api: Arc<LibMpvApi>,
+    ctx: MpvHandlePtr,
+    state: Arc<Mutex<MpvTelemetryState>>,
+    compositor: Arc<WindowCompositor>,
+    shutdown: Arc<AtomicBool>,
+    initial_hdr_mode: String,
+) {
+    std::thread::spawn(move || {
+        let ctx = ctx;
+        let observe = |name: &str, fmt: c_int| {
+            if let Ok(cname) = CString::new(name) {
+                unsafe {
+                    let _ = (api.observe_property)(ctx.0, 0, cname.as_ptr(), fmt);
+                }
+            }
+        };
+
+        observe("time-pos", MPV_FORMAT_DOUBLE);
+        observe("duration", MPV_FORMAT_DOUBLE);
+        observe("pause", MPV_FORMAT_FLAG);
+        observe("mute", MPV_FORMAT_FLAG);
+        observe("volume", MPV_FORMAT_DOUBLE);
+        observe("speed", MPV_FORMAT_DOUBLE);
+        observe("sub-delay", MPV_FORMAT_DOUBLE);
+        observe("core-idle", MPV_FORMAT_FLAG);
+        observe("demuxer-cache-duration", MPV_FORMAT_DOUBLE);
+        observe("cache-speed", MPV_FORMAT_INT64);
+        observe("video-codec", MPV_FORMAT_STRING);
+        observe("audio-codec-name", MPV_FORMAT_STRING);
+        observe("hwdec-current", MPV_FORMAT_STRING);
+        observe("width", MPV_FORMAT_INT64);
+        observe("height", MPV_FORMAT_INT64);
+        observe("estimated-vf-fps", MPV_FORMAT_DOUBLE);
+        observe("frame-drop-count", MPV_FORMAT_INT64);
+        observe("video-params/primaries", MPV_FORMAT_STRING);
+        observe("video-params/gamma", MPV_FORMAT_STRING);
+        observe("track-list", MPV_FORMAT_NONE);
+
+        let mut last_emit = Instant::now();
+        let hdr_mode = initial_hdr_mode;
+
+        while !shutdown.load(Ordering::Relaxed) {
+            // Check if user toggled Windows HDR (Win + Alt + B) or moved to HDR monitor
+            if compositor.display_changed_flag.swap(false, Ordering::SeqCst) {
+                let hdr_info = compositor.probe_hdr_status();
+                let passthrough = match hdr_mode.as_str() {
+                    "passthrough" => true,
+                    "tonemap_sdr" => false,
+                    _ => hdr_info.hdr_active,
+                };
+                let c_k = CString::new("target-colorspace-hint").unwrap();
+                let c_v = CString::new(if passthrough { "yes" } else { "no" }).unwrap();
+                unsafe {
+                    let _ = (api.set_property_string)(ctx.0, c_k.as_ptr(), c_v.as_ptr());
+                }
+                let mut st = state.lock();
+                st.monitor_hdr = hdr_info.clone();
+                st.hdr_pipeline_label = compute_hdr_pipeline_label(&st.color_gamma, passthrough);
+                let _ = app.emit("hdr-state-changed", &hdr_info);
+            }
+
+            let ev_ptr = unsafe { (api.wait_event)(ctx.0, 0.05) };
+            if ev_ptr.is_null() {
+                continue;
+            }
+            let ev = unsafe { &*ev_ptr };
+            if ev.event_id == MPV_EVENT_NONE {
+                continue;
+            }
+            if ev.event_id == MPV_EVENT_SHUTDOWN {
+                break;
+            }
+
+            let mut force_emit = false;
+
+            match ev.event_id {
+                MPV_EVENT_FILE_LOADED => {
+                    refresh_tracks(&api, ctx.0, &state);
+                    let mut st = state.lock();
+                    st.buffering = false;
+                    st.playing = true;
+                    force_emit = true;
+                    let _ = app.emit("mpv-file-loaded", ());
+                }
+                MPV_EVENT_END_FILE => {
+                    let mut reason = 0;
+                    if !ev.data.is_null() {
+                        let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                        reason = end.reason;
+                    }
+                    // reason 0 == natural EOF
+                    if reason == 0 {
+                        let _ = app.emit("mpv-eof", ());
+                    }
+                    force_emit = true;
+                }
+                MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
+                    let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
+                    if !prop.name.is_null() {
+                        let name = unsafe { CStr::from_ptr(prop.name).to_string_lossy() };
+                        if name == "track-list" {
+                            refresh_tracks(&api, ctx.0, &state);
+                            force_emit = true;
+                        } else {
+                            update_property_state(&mut state.lock(), &name, prop);
+                            if matches!(
+                                name.as_ref(),
+                                "pause" | "speed" | "volume" | "mute" | "video-params/gamma"
+                            ) {
+                                force_emit = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if force_emit || last_emit.elapsed() >= Duration::from_millis(65) {
+                let snapshot = state.lock().clone();
+                let _ = app.emit("mpv-state", &snapshot);
+                last_emit = Instant::now();
+            }
+        }
+
+        unsafe {
+            (api.terminate_destroy)(ctx.0);
+        }
+    });
+}
+
+fn refresh_tracks(api: &LibMpvApi, ctx: *mut c_void, state: &Mutex<MpvTelemetryState>) {
+    let Ok(ck) = CString::new("track-list") else {
+        return;
+    };
+    unsafe {
+        let raw_ptr = (api.get_property_string)(ctx, ck.as_ptr());
+        if raw_ptr.is_null() {
+            return;
+        }
+        let json_str = CStr::from_ptr(raw_ptr).to_string_lossy().into_owned();
+        (api.free)(raw_ptr as *mut c_void);
+
+        if let Ok(parsed) = serde_json::from_str::<Vec<RawMpvTrack>>(&json_str) {
+            let mapped = parsed
+                .into_iter()
+                .map(|t| MpvTrackItem {
+                    id: t.id,
+                    track_type: t.track_type,
+                    title: t.title,
+                    lang: t.lang,
+                    codec: t.codec,
+                    selected: t.selected,
+                    external: t.external,
+                    default: t.default,
+                    channels: t.channels,
+                    width: t.width,
+                    height: t.height,
+                })
+                .collect();
+            state.lock().tracks = mapped;
+        }
+    }
+}
+
+fn update_property_state(st: &mut MpvTelemetryState, name: &str, prop: &MpvEventProperty) {
+    if prop.data.is_null() {
+        return;
+    }
+    unsafe {
+        match (name, prop.format) {
+            ("time-pos", MPV_FORMAT_DOUBLE) => st.time_pos = *(prop.data as *const f64),
+            ("duration", MPV_FORMAT_DOUBLE) => {
+                let d = *(prop.data as *const f64);
+                if d.is_finite() && d > 0.5 {
+                    st.duration = d;
+                }
+            }
+            ("volume", MPV_FORMAT_DOUBLE) => st.volume = *(prop.data as *const f64),
+            ("speed", MPV_FORMAT_DOUBLE) => st.speed = *(prop.data as *const f64),
+            ("sub-delay", MPV_FORMAT_DOUBLE) => st.sub_delay = *(prop.data as *const f64),
+            ("demuxer-cache-duration", MPV_FORMAT_DOUBLE) => {
+                st.cache_duration_sec = *(prop.data as *const f64)
+            }
+            ("estimated-vf-fps", MPV_FORMAT_DOUBLE) => st.fps = *(prop.data as *const f64),
+            ("pause", MPV_FORMAT_FLAG) => st.paused = *(prop.data as *const c_int) != 0,
+            ("mute", MPV_FORMAT_FLAG) => st.muted = *(prop.data as *const c_int) != 0,
+            ("core-idle", MPV_FORMAT_FLAG) => {
+                let idle = *(prop.data as *const c_int) != 0;
+                st.buffering = st.playing && !st.paused && idle;
+            }
+            ("cache-speed", MPV_FORMAT_INT64) => st.cache_speed_bps = *(prop.data as *const i64),
+            ("width", MPV_FORMAT_INT64) => st.video_width = *(prop.data as *const i64),
+            ("height", MPV_FORMAT_INT64) => st.video_height = *(prop.data as *const i64),
+            ("frame-drop-count", MPV_FORMAT_INT64) => {
+                st.dropped_frames = *(prop.data as *const i64)
+            }
+            (k, MPV_FORMAT_STRING) => {
+                let cstr_ptr = *(prop.data as *const *const c_char);
+                if !cstr_ptr.is_null() {
+                    let s = CStr::from_ptr(cstr_ptr).to_string_lossy().into_owned();
+                    match k {
+                        "video-codec" => st.video_codec = s,
+                        "audio-codec-name" => st.audio_codec = s,
+                        "hwdec-current" => st.hwdec_current = s,
+                        "video-params/primaries" => st.color_primaries = s,
+                        "video-params/gamma" => {
+                            st.color_gamma = s;
+                            st.hdr_pipeline_label = compute_hdr_pipeline_label(
+                                &st.color_gamma,
+                                st.monitor_hdr.hdr_active,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn locate_libmpv_dll(app: &AppHandle) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("libmpv-2.dll"));
+            candidates.push(dir.join("resources").join("libmpv-2.dll"));
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("libmpv-2.dll"));
+        candidates.push(cwd.join("resources").join("libmpv-2.dll"));
+        candidates.push(cwd.join("src-tauri").join("resources").join("libmpv-2.dll"));
+    }
+
+    use tauri::Manager;
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("libmpv-2.dll"));
+        candidates.push(res_dir.join("resources").join("libmpv-2.dll"));
+    }
+
+    for c in candidates {
+        if c.exists() {
+            return Some(c);
+        }
+    }
+
+    // Fallback to system PATH search if installed globally
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|p| p.join("libmpv-2.dll"))
+            .find(|p| p.exists())
+    })
+}

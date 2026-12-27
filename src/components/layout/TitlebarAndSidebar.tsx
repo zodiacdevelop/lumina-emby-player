@@ -1,0 +1,354 @@
+import React from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  ChevronLeft,
+  Film,
+  Folder,
+  Heart,
+  Home,
+  Layers,
+  Maximize2,
+  Minus,
+  MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Search,
+  Settings,
+  Tv,
+  X,
+} from "lucide-react";
+import { useAppStore } from "../../stores/useAppStore";
+
+export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
+  children,
+}) => {
+  const {
+    servers,
+    activeServerId,
+    currentRoute,
+    historyStack,
+    sidebarCollapsed,
+    dashboardByServer,
+    navigate,
+    goBack,
+    setSidebarCollapsed,
+    setShowAddServerModal,
+    setShowRouteSwitcherModal,
+    setShowSearchModal,
+    switchServer,
+  } = useAppStore();
+
+  const activeServer = servers.find((s) => s.id === activeServerId) ?? null;
+  const activeRoute = activeServer?.routes.find(
+    (r) => r.id === activeServer.activeRouteId
+  );
+  const libraries = activeServerId
+    ? dashboardByServer[activeServerId]?.libraries ?? []
+    : [];
+
+  const appWin = getCurrentWindow();
+
+  const handleHeaderDrag = (e: React.MouseEvent) => {
+    if (
+      e.button === 0 &&
+      !(e.target as HTMLElement).closest("button, input, select, a")
+    ) {
+      if (e.detail === 2) {
+        void appWin.toggleMaximize();
+      } else {
+        void appWin.startDragging();
+      }
+    }
+  };
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden rounded-xl border border-white/[0.07] bg-[#0b0b0e] text-zinc-100">
+      {/* Full-Height Matte Sidebar */}
+      <aside
+        className={`flex h-full flex-shrink-0 flex-col justify-between border-r border-white/[0.05] bg-[#101014] transition-[width] duration-250 ease-out ${
+          sidebarCollapsed ? "w-15" : "w-56"
+        }`}
+      >
+        {/* Top Brand & Drag Header */}
+        <div
+          onMouseDown={handleHeaderDrag}
+          className={`flex h-12 flex-shrink-0 items-center px-3.5 ${
+            sidebarCollapsed ? "justify-center" : "justify-between"
+          }`}
+        >
+          {!sidebarCollapsed && (
+            <div className="flex items-center gap-2.5">
+              <img
+                src="/app-icon.png"
+                alt="Lumina"
+                className="h-5 w-5 rounded-[5px] object-cover shadow-sm"
+                onError={(e) => {
+                  (e.currentTarget as HTMLImageElement).style.display = "none";
+                }}
+              />
+              <span className="text-[13.5px] font-semibold tracking-tight text-zinc-100">
+                Lumina
+              </span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-white/[0.06] hover:text-zinc-200"
+            title={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4 stroke-[1.75]" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4 stroke-[1.75]" />
+            )}
+          </button>
+        </div>
+
+        {/* Scrollable Navigation Body */}
+        <div className="flex flex-1 flex-col gap-5 overflow-y-auto px-2.5 py-2 no-scrollbar">
+          {/* Server Switcher */}
+          <div className="space-y-1">
+            {servers.map((srv) => {
+              const isActive = srv.id === activeServerId;
+              return (
+                <div key={srv.id} className="group flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void switchServer(srv.id)}
+                    className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                      isActive
+                        ? "bg-white/[0.08] text-white"
+                        : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                    } ${sidebarCollapsed ? "justify-center px-0" : ""}`}
+                    title={`${srv.name} (${srv.username})`}
+                  >
+                    <span
+                      className={`h-2 w-2 flex-shrink-0 rounded-full ${
+                        isActive ? "bg-emerald-400" : "bg-zinc-600"
+                      }`}
+                    />
+                    {!sidebarCollapsed && (
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12.5px] font-medium">
+                          {srv.name}
+                        </div>
+                        <div className="truncate text-[10.5px] text-zinc-500">
+                          {activeRoute && isActive
+                            ? `${activeRoute.label}${
+                                activeRoute.lastPingMs != null
+                                  ? ` · ${activeRoute.lastPingMs}ms`
+                                  : ""
+                              }`
+                            : srv.username}
+                        </div>
+                      </div>
+                    )}
+                  </button>
+
+                  {!sidebarCollapsed && isActive && (
+                    <button
+                      type="button"
+                      onClick={() => setShowRouteSwitcherModal(true)}
+                      className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.07] hover:text-zinc-200"
+                      title="线路与连接设置"
+                    >
+                      <MoreHorizontal className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+            {servers.length === 0 && (
+              <button
+                type="button"
+                onClick={() => setShowAddServerModal(true)}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.07]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {!sidebarCollapsed && <span>添加服务器</span>}
+              </button>
+            )}
+          </div>
+
+          {/* Primary Navigation */}
+          <nav className="space-y-0.5">
+            <SidebarNavItem
+              icon={<Home className="h-4 w-4 stroke-[1.75]" />}
+              label="首页"
+              collapsed={sidebarCollapsed}
+              active={currentRoute.kind === "home"}
+              onClick={() => navigate({ kind: "home" })}
+            />
+            <SidebarNavItem
+              icon={<Heart className="h-4 w-4 stroke-[1.75]" />}
+              label="收藏"
+              collapsed={sidebarCollapsed}
+              active={currentRoute.kind === "favorites"}
+              onClick={() => navigate({ kind: "favorites" })}
+            />
+          </nav>
+
+          {/* Media Libraries */}
+          {libraries.length > 0 && (
+            <div>
+              {!sidebarCollapsed && (
+                <div className="mb-1.5 px-2.5 text-[11px] font-medium text-zinc-500">
+                  媒体库
+                </div>
+              )}
+              <nav className="space-y-0.5">
+                {libraries.map((lib) => {
+                  const isLibActive =
+                    currentRoute.kind === "library" &&
+                    currentRoute.libraryId === lib.Id;
+                  const icon =
+                    lib.CollectionType === "movies" ? (
+                      <Film className="h-4 w-4 stroke-[1.75]" />
+                    ) : lib.CollectionType === "tvshows" ? (
+                      <Tv className="h-4 w-4 stroke-[1.75]" />
+                    ) : lib.CollectionType === "boxsets" ? (
+                      <Layers className="h-4 w-4 stroke-[1.75]" />
+                    ) : (
+                      <Folder className="h-4 w-4 stroke-[1.75]" />
+                    );
+                  return (
+                    <SidebarNavItem
+                      key={lib.Id}
+                      icon={icon}
+                      label={lib.Name}
+                      collapsed={sidebarCollapsed}
+                      active={isLibActive}
+                      onClick={() =>
+                        navigate({
+                          kind: "library",
+                          libraryId: lib.Id,
+                          libraryName: lib.Name,
+                        })
+                      }
+                    />
+                  );
+                })}
+              </nav>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Footer Actions */}
+        <div className="space-y-0.5 border-t border-white/[0.045] p-2.5">
+          {servers.length > 0 && (
+            <SidebarNavItem
+              icon={<Plus className="h-4 w-4 stroke-[1.75]" />}
+              label="添加服务器"
+              collapsed={sidebarCollapsed}
+              active={false}
+              onClick={() => setShowAddServerModal(true)}
+            />
+          )}
+          <SidebarNavItem
+            icon={<Settings className="h-4 w-4 stroke-[1.75]" />}
+            label="设置"
+            collapsed={sidebarCollapsed}
+            active={currentRoute.kind === "settings"}
+            onClick={() => navigate({ kind: "settings" })}
+          />
+        </div>
+      </aside>
+
+      {/* Edge-to-Edge Main Content Stage with Floating Seamless Top Bar */}
+      <div className="relative flex flex-1 flex-col overflow-hidden bg-[#0b0b0e]">
+        {/* Seamless Floating Overlay Header (No hard border box!) */}
+        <header
+          onMouseDown={handleHeaderDrag}
+          className="absolute inset-x-0 top-0 z-30 flex h-12 items-center justify-between px-5"
+        >
+          {/* Left: Subtle Floating Back Button */}
+          <div>
+            {historyStack.length > 0 && (
+              <button
+                type="button"
+                onClick={goBack}
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-black/45 text-zinc-200 backdrop-blur-md transition-colors hover:bg-black/70 hover:text-white"
+                title="返回"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Right: Quiet Search Pill + Clean Windows Controls */}
+          <div className="flex items-center gap-2.5">
+            {servers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowSearchModal(true)}
+                className="flex h-7.5 items-center gap-2 rounded-full border border-white/[0.09] bg-black/40 px-3 text-xs text-zinc-300 backdrop-blur-md transition-colors hover:border-white/20 hover:bg-black/65 hover:text-white"
+                title="搜索 (Ctrl + K)"
+              >
+                <Search className="h-3.5 w-3.5 text-zinc-400" />
+                <span>搜索</span>
+                <kbd className="ml-1 hidden sm:inline text-[10px] text-zinc-500">
+                  Ctrl K
+                </kbd>
+              </button>
+            )}
+
+            <div className="flex items-center rounded-full border border-white/[0.07] bg-black/35 p-0.5 backdrop-blur-md">
+              <button
+                type="button"
+                onClick={() => void appWin.minimize()}
+                className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void appWin.toggleMaximize()}
+                className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <Maximize2 className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void appWin.close()}
+                className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-rose-500/90 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Scrollable Content Viewport */}
+        <main className="relative flex-1 overflow-y-auto overflow-x-hidden">
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+};
+
+const SidebarNavItem: React.FC<{
+  icon: React.ReactNode;
+  label: string;
+  collapsed: boolean;
+  active: boolean;
+  onClick: () => void;
+}> = ({ icon, label, collapsed, active, onClick }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    title={collapsed ? label : undefined}
+    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
+      active
+        ? "bg-white/[0.09] font-medium text-white"
+        : "font-normal text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+    } ${collapsed ? "justify-center px-0" : ""}`}
+  >
+    <span className={active ? "text-white" : "text-zinc-400"}>{icon}</span>
+    {!collapsed && <span className="truncate">{label}</span>}
+  </button>
+);
