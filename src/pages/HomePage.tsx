@@ -3,9 +3,12 @@ import {
   AlertCircle,
   ChevronLeft,
   ChevronRight,
+  FolderOpen,
+  HardDrive,
   Loader2,
   Play,
   Plus,
+  Radio,
   RefreshCw,
 } from "lucide-react";
 import { useAppStore } from "../stores/useAppStore";
@@ -30,6 +33,7 @@ export const HomePage: React.FC = () => {
     loadDashboard,
     navigate,
     playMedia,
+    openAndPlayLocalVideo,
     setShowAddServerModal,
     setShowRouteSwitcherModal,
   } = useAppStore();
@@ -81,19 +85,50 @@ export const HomePage: React.FC = () => {
           }}
         />
         <h1 className="text-xl font-semibold tracking-tight text-white">
-          尚未添加媒体服务器
+          开始使用 Lumina
         </h1>
-        <p className="mt-2 max-w-sm text-[13px] leading-relaxed text-zinc-500">
-          连接你的 Emby 服务器以浏览海报墙并同步观看进度
+        <p className="mt-2 max-w-md text-[13px] leading-relaxed text-zinc-500">
+          支持 Emby / Jellyfin 免转码直连、WebDAV 与 SMB
+          目录刮削、电视直播以及本地视频直接拖入播放
         </p>
-        <button
-          type="button"
-          onClick={() => setShowAddServerModal(true)}
-          className="mt-6 inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          添加服务器
-        </button>
+
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowAddServerModal(true)}
+            className="inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            连接 Emby / Jellyfin
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void openAndPlayLocalVideo()}
+            className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.05] px-4 py-2.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.1] hover:text-white"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            打开本地视频
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate({ kind: "sources" })}
+            className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.05] px-4 py-2.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.1] hover:text-white"
+          >
+            <HardDrive className="h-3.5 w-3.5" />
+            挂载 WebDAV / SMB
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate({ kind: "livetv" })}
+            className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.05] px-4 py-2.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.1] hover:text-white"
+          >
+            <Radio className="h-3.5 w-3.5" />
+            电视直播
+          </button>
+        </div>
       </div>
     );
   }

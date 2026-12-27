@@ -6,8 +6,17 @@ import type {
   DanmakuComment,
   DanmakuEpisodeCandidate,
   DanmakuLoadResult,
+  DownloadTask,
   EmbyMediaItem,
+  ExternalPlaybackLaunchResult,
+  ExternalSourcesPayload,
+  ExternalStorageSource,
   HomeDashboardData,
+  LiveChannel,
+  LiveSubscription,
+  LiveTvStatePayload,
+  LocalPlaybackLaunchResult,
+  LocalPlaybackRecord,
   MonitorHdrInfo,
   MpvTelemetryState,
   PlayerSettings,
@@ -15,7 +24,9 @@ import type {
   PublicServerProfile,
   ResolvedPlaybackSession,
   RoutePingResult,
+  ScrapedMediaGroup,
   SeriesSkipRule,
+  TrickplayMeta,
 } from "../types/emby";
 
 export type ViewRoute =
@@ -23,9 +34,20 @@ export type ViewRoute =
   | { kind: "library"; libraryId: string; libraryName: string }
   | { kind: "favorites" }
   | { kind: "detail"; itemId: string }
+  | { kind: "downloads" }
+  | { kind: "livetv" }
+  | { kind: "sources" }
+  | { kind: "sourceDetail"; groupId: string }
   | { kind: "settings" };
 
+export interface LivePlaybackContext {
+  channel: LiveChannel;
+  sourceIndex: number;
+  channelList: LiveChannel[];
+}
+
 export interface ActivePlaybackContext {
+  mode: "server" | "local" | "external" | "live";
   serverId: string;
   item: EmbyMediaItem;
   seasons: EmbyMediaItem[];
@@ -33,6 +55,10 @@ export interface ActivePlaybackContext {
   episodeQueue: EmbyMediaItem[];
   episodesLoading?: boolean;
   session: ResolvedPlaybackSession;
+  trickplay?: TrickplayMeta | null;
+  externalGroup?: ScrapedMediaGroup | null;
+  externalEpisodeId?: string | null;
+  liveContext?: LivePlaybackContext | null;
 }
 
 export interface ToastNotice {
@@ -42,6 +68,44 @@ export interface ToastNotice {
   onAction?: () => void;
 }
 
+function makeSyntheticMediaItem(params: {
+  id: string;
+  name: string;
+  type: "Movie" | "Episode";
+  seriesName?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  overview?: string | null;
+  year?: number | null;
+  durationSec?: number;
+}): EmbyMediaItem {
+  return {
+    Id: params.id,
+    Name: params.name,
+    Type: params.type,
+    SeriesName: params.seriesName,
+    ParentIndexNumber: params.seasonNumber,
+    IndexNumber: params.episodeNumber,
+    Overview: params.overview ?? undefined,
+    ProductionYear: params.year ?? undefined,
+    RunTimeTicks:
+      params.durationSec && params.durationSec > 0
+        ? Math.round(params.durationSec * 10_000_000)
+        : undefined,
+    ImageTags: {},
+    BackdropImageTags: [],
+    UserData: {
+      PlaybackPositionTicks: 0,
+      PlayCount: 0,
+      IsFavorite: false,
+      Played: false,
+    },
+    MediaSources: [],
+    Chapters: [],
+    People: [],
+  };
+}
+
 interface AppStoreState {
   initialized: boolean;
   servers: PublicServerProfile[];
@@ -49,10 +113,23 @@ interface AppStoreState {
   settings: PlayerSettings;
   proxyStatus: ProxyStatusInfo;
   seriesSkipRules: Record<string, SeriesSkipRule>;
+  localHistory: LocalPlaybackRecord[];
+  downloads: DownloadTask[];
+  pendingSyncCount: number;
   mpvAvailable: boolean;
   mpvDllPath: string | null;
   monitorHdr: MonitorHdrInfo;
   cacheSizeBytes: number;
+
+  // IPTV Live State
+  liveSubscriptions: LiveSubscription[];
+  liveChannels: LiveChannel[];
+  liveGroups: string[];
+
+  // External Storage (WebDAV / Local / SMB + TMDB) State
+  externalSources: ExternalStorageSource[];
+  scrapedGroups: ScrapedMediaGroup[];
+  externalScanning: boolean;
 
   // Navigation & UI state
   currentRoute: ViewRoute;
@@ -91,6 +168,7 @@ interface AppStoreState {
   loginServer: (payload: {
     name: string;
     primaryUrl: string;
+    serverType?: string;
     extraRoutes: { label: string; url: string }[];
     username: string;
     password: string;
@@ -114,10 +192,11 @@ interface AppStoreState {
   ) => Promise<void>;
   clearCache: () => Promise<void>;
 
-  // Playback & Danmaku
+  // Server Playback & Danmaku
   playMedia: (
     item: EmbyMediaItem,
     options?: {
+      serverIdOverride?: string;
       mediaSourceId?: string;
       startFromBeginning?: boolean;
       overrideStartSec?: number;
@@ -130,6 +209,62 @@ interface AppStoreState {
   setMpvTelemetry: (telemetry: MpvTelemetryState) => void;
   setMonitorHdr: (hdr: MonitorHdrInfo) => void;
   loadDanmakuByEpisode: (episodeId: number, titleLabel: string) => Promise<void>;
+
+  // Standalone Local File Playback
+  openAndPlayLocalVideo: (
+    filePath?: string,
+    startFromBeginning?: boolean
+  ) => Promise<void>;
+  removeLocalHistory: (filePath: string) => Promise<void>;
+
+  // Offline Downloads
+  setDownloadsSnapshot: (tasks: DownloadTask[]) => void;
+  enqueueDownload: (
+    itemId: string,
+    mediaSourceId?: string,
+    serverIdOverride?: string
+  ) => Promise<void>;
+  pauseDownload: (taskId: string) => Promise<void>;
+  resumeDownload: (taskId: string) => Promise<void>;
+  deleteDownload: (taskId: string) => Promise<void>;
+  playOfflineTask: (task: DownloadTask) => Promise<void>;
+
+  // IPTV Live Streams
+  loadIptvState: () => Promise<void>;
+  addOrRefreshIptvSubscription: (params: {
+    existingId?: string | null;
+    name: string;
+    kind: "url" | "file" | "emby_livetv";
+    sourceUrlOrPath: string;
+    epgUrl?: string | null;
+  }) => Promise<void>;
+  removeIptvSubscription: (subscriptionId: string) => Promise<void>;
+  toggleIptvFavorite: (channelId: string) => Promise<void>;
+  refreshIptvEpg: () => Promise<void>;
+  playLiveChannel: (
+    channel: LiveChannel,
+    sourceIndex?: number,
+    channelList?: LiveChannel[]
+  ) => Promise<void>;
+  playDirectLiveUrl: (rawUrl: string, title?: string) => Promise<void>;
+
+  // External Storage (WebDAV / Local / SMB) + TMDB Scraper
+  loadExternalSources: () => Promise<void>;
+  addExternalSource: (params: {
+    name: string;
+    kind: "webdav" | "local_or_smb";
+    endpoint: string;
+    username?: string | null;
+    password?: string | null;
+  }) => Promise<void>;
+  removeExternalSource: (sourceId: string) => Promise<void>;
+  rescanExternalSource: (sourceId: string) => Promise<void>;
+  rescrapeExternalTmdb: () => Promise<void>;
+  playExternalMedia: (
+    groupId: string,
+    episodeId?: string,
+    startFromBeginning?: boolean
+  ) => Promise<void>;
 }
 
 const DEFAULT_SETTINGS: PlayerSettings = {
@@ -142,6 +277,9 @@ const DEFAULT_SETTINGS: PlayerSettings = {
   bufferSizeMb: 256,
   skipIntroMode: "button",
   holdSpeedMultiplier: 2.5,
+  hdrSubtitlePeakNits: 150,
+  pgsHdrGrayDimming: true,
+  subtitleScale: 1.0,
   danmakuEnabled: true,
   danmakuOpacity: 0.82,
   danmakuArea: 0.5,
@@ -149,6 +287,7 @@ const DEFAULT_SETTINGS: PlayerSettings = {
   danmakuSpeed: 1.0,
   danmakuOffsetSec: 0,
   assrtApiToken: null,
+  tmdbApiKey: null,
 };
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
@@ -163,6 +302,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     summaryLabel: "系统代理检测中",
   },
   seriesSkipRules: {},
+  localHistory: [],
+  downloads: [],
+  pendingSyncCount: 0,
   mpvAvailable: false,
   mpvDllPath: null,
   monitorHdr: {
@@ -174,6 +316,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     colorSpaceLabel: "SDR",
   },
   cacheSizeBytes: 0,
+
+  liveSubscriptions: [],
+  liveChannels: [],
+  liveGroups: [],
+
+  externalSources: [],
+  scrapedGroups: [],
+  externalScanning: false,
 
   currentRoute: { kind: "home" },
   historyStack: [],
@@ -197,22 +347,44 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   bootstrap: async () => {
     try {
-      const data = await invoke<BootstrapPayload>("get_bootstrap_state");
+      const [data, iptvData, extData] = await Promise.all([
+        invoke<BootstrapPayload>("get_bootstrap_state"),
+        invoke<LiveTvStatePayload>("get_iptv_state").catch(() => ({
+          subscriptions: [],
+          channels: [],
+          groups: [],
+        })),
+        invoke<ExternalSourcesPayload>("get_external_sources_state").catch(() => ({
+          sources: [],
+          groups: [],
+        })),
+      ]);
+
       set({
         initialized: true,
         servers: data.servers,
         activeServerId: data.activeServerId ?? data.servers[0]?.id ?? null,
-        settings: data.settings,
+        settings: { ...DEFAULT_SETTINGS, ...data.settings },
         proxyStatus: data.proxyStatus,
         seriesSkipRules: data.seriesSkipRules,
+        localHistory: data.localHistory ?? [],
+        downloads: data.downloads ?? [],
+        pendingSyncCount: data.pendingSyncCount ?? 0,
         mpvAvailable: data.mpvAvailable,
         mpvDllPath: data.mpvDllPath ?? null,
         monitorHdr: data.monitorHdr,
         cacheSizeBytes: data.cacheSizeBytes,
-        showAddServerModal: data.servers.length === 0,
+        liveSubscriptions: iptvData.subscriptions,
+        liveChannels: iptvData.channels,
+        liveGroups: iptvData.groups,
+        externalSources: extData.sources,
+        scrapedGroups: extData.groups,
+        showAddServerModal: false,
       });
 
-      if (data.activeServerId || data.servers[0]?.id) {
+      if (data.startupVideoPath) {
+        void get().openAndPlayLocalVideo(data.startupVideoPath, false);
+      } else if (data.activeServerId || data.servers[0]?.id) {
         void get().loadDashboard(true);
       }
     } catch (err) {
@@ -272,7 +444,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       currentRoute: { kind: "home" },
       historyStack: [],
     }));
-    get().showToast(`已成功连接 ${profile.name}`);
+    const kindLabel =
+      profile.serverType === "jellyfin" ? "Jellyfin" : "Emby";
+    get().showToast(`已连接 ${kindLabel} 服务器：${profile.name}`);
     await get().loadDashboard(true);
   },
 
@@ -289,7 +463,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   removeServer: async (serverId) => {
-    const nextActive = await invoke<string | null>("remove_server", { serverId });
+    const nextActive = await invoke<string | null>("remove_server", {
+      serverId,
+    });
     set((s) => {
       const nextServers = s.servers.filter((srv) => srv.id !== serverId);
       const copyDash = { ...s.dashboardByServer };
@@ -336,7 +512,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }));
     const routeName =
       updated.routes.find((r) => r.id === routeId)?.label ?? "新线路";
-    get().showToast(`已无感切换至「${routeName}」`);
+    get().showToast(`已切换至「${routeName}」`);
     void get().loadDashboard(true);
   },
 
@@ -353,10 +529,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   updateServerIdentity: async (serverId, identity) => {
-    const updated = await invoke<PublicServerProfile>("update_server_identity", {
-      serverId,
-      identity,
-    });
+    const updated = await invoke<PublicServerProfile>(
+      "update_server_identity",
+      {
+        serverId,
+        identity,
+      }
+    );
     set((s) => ({
       servers: s.servers.map((srv) => (srv.id === serverId ? updated : srv)),
     }));
@@ -369,7 +548,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     const cached = get().dashboardByServer[serverId];
     if (cached && !forceRefresh) {
-      // Stale-while-revalidate silent refresh
       void invoke<HomeDashboardData>("fetch_home_dashboard", { serverId })
         .then((fresh) => {
           set((s) => ({
@@ -432,30 +610,34 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
     );
     set({ seriesSkipRules: rules });
-    get().showToast("已记住本剧专属片头/片尾跳过规则");
+    get().showToast("已保存本剧片头/片尾跳过规则");
   },
 
   clearCache: async () => {
     const bytes = await invoke<number>("clear_local_cache");
     set({ cacheSizeBytes: bytes });
-    get().showToast("已清理本地海报与字幕缓存");
+    get().showToast("已清理本地海报、缩略图与字幕缓存");
   },
 
   playMedia: async (item, options) => {
-    const serverId = get().activeServerId;
+    const serverId = options?.serverIdOverride ?? get().activeServerId;
     if (!serverId) return;
 
     try {
       const prevPb = get().activePlayback;
       const inheritedSeasons =
         options?.seasons ??
-        (prevPb && prevPb.item.SeriesId && prevPb.item.SeriesId === item.SeriesId
+        (prevPb &&
+        prevPb.mode === "server" &&
+        prevPb.item.SeriesId &&
+        prevPb.item.SeriesId === item.SeriesId
           ? prevPb.seasons
           : []);
       const inheritedQueue =
         options?.episodeQueue && options.episodeQueue.length > 0
           ? options.episodeQueue
           : prevPb &&
+            prevPb.mode === "server" &&
             prevPb.item.SeriesId &&
             prevPb.item.SeriesId === item.SeriesId
           ? prevPb.episodeQueue
@@ -473,6 +655,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       document.documentElement.setAttribute("data-playing", "true");
       set((s) => ({
         activePlayback: {
+          mode: "server",
           serverId,
           item,
           seasons: inheritedSeasons,
@@ -483,6 +666,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             !!item.SeriesId &&
             inheritedQueue.length === 0,
           session,
+          trickplay: null,
         },
         mpvTelemetry: s.mpvTelemetry
           ? {
@@ -503,7 +687,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         danmakuLoading: true,
       }));
 
-      // Automatically load Seasons & Episodes for in-player Episode Switcher if not already loaded
+      // Resolve Trickplay thumbnails asynchronously without delaying playback start
+      void invoke<TrickplayMeta>("fetch_trickplay_info", {
+        serverId,
+        itemId: item.Id,
+        mediaSourceId: session.mediaSourceId,
+      })
+        .then((tp) => {
+          const curr = get().activePlayback;
+          if (curr && curr.mode === "server" && curr.item.Id === item.Id) {
+            set({ activePlayback: { ...curr, trickplay: tp } });
+          }
+        })
+        .catch(() => {});
+
       if (
         item.Type === "Episode" &&
         item.SeriesId &&
@@ -519,13 +716,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         )
           .then((res) => {
             const curr = get().activePlayback;
-            if (curr && curr.item.Id === item.Id) {
+            if (curr && curr.mode === "server" && curr.item.Id === item.Id) {
               set({
                 activePlayback: {
                   ...curr,
                   seasons: res.seasons,
-                  selectedSeasonId:
-                    item.SeasonId ?? res.seasons[0]?.Id ?? "",
+                  selectedSeasonId: item.SeasonId ?? res.seasons[0]?.Id ?? "",
                   episodeQueue:
                     curr.episodeQueue.length > 0
                       ? curr.episodeQueue
@@ -538,14 +734,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           .catch(() => {
             const curr = get().activePlayback;
             if (curr && curr.item.Id === item.Id) {
-              set({
-                activePlayback: { ...curr, episodesLoading: false },
-              });
+              set({ activePlayback: { ...curr, episodesLoading: false } });
             }
           });
       }
 
-      // Parallel automatic Danmaku matching
       const seriesTitle = item.SeriesName || item.Name;
       const seasonNumber = item.ParentIndexNumber ?? null;
       const episodeNumber =
@@ -584,8 +777,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   switchPlaybackSeason: async (seasonId) => {
     const pb = get().activePlayback;
-    if (!pb || !pb.item.SeriesId || pb.selectedSeasonId === seasonId) return;
+    if (!pb || pb.selectedSeasonId === seasonId) return;
 
+    if (pb.mode === "external" && pb.externalGroup) {
+      set({
+        activePlayback: { ...pb, selectedSeasonId: seasonId },
+      });
+      return;
+    }
+
+    if (!pb.item.SeriesId) return;
     set({
       activePlayback: {
         ...pb,
@@ -624,6 +825,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   closePlayback: async () => {
+    const prevMode = get().activePlayback?.mode;
     const finalPos = get().mpvTelemetry?.timePos ?? null;
     document.documentElement.removeAttribute("data-playing");
     set({
@@ -633,10 +835,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     try {
       await invoke("stop_and_close_playback", { finalPositionSec: finalPos });
     } catch {
-      // ignore close errors
+      // ignore
     } finally {
       set((s) => ({ playbackClosedVersion: s.playbackClosedVersion + 1 }));
-      void get().loadDashboard(true);
+      if (prevMode === "local") {
+        void invoke<BootstrapPayload>("get_bootstrap_state")
+          .then((b) => set({ localHistory: b.localHistory }))
+          .catch(() => {});
+      } else if (prevMode === "external") {
+        void get().loadExternalSources();
+      } else if (prevMode === "server") {
+        void get().loadDashboard(true);
+        void invoke<DownloadTask[]>("list_downloads")
+          .then((d) => set({ downloads: d }))
+          .catch(() => {});
+      }
     }
   },
 
@@ -659,6 +872,531 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } catch (err) {
       set({ danmakuLoading: false });
       get().showToast(`加载弹幕失败: ${String(err)}`);
+    }
+  },
+
+  // ==========================================================================
+  // Standalone Local Video Playback
+  // ==========================================================================
+  openAndPlayLocalVideo: async (filePath, startFromBeginning = false) => {
+    try {
+      let targetPath = filePath;
+      if (!targetPath) {
+        const picked = await invoke<string | null>("pick_local_video_file");
+        if (!picked) return;
+        targetPath = picked;
+      }
+
+      const launched = await invoke<LocalPlaybackLaunchResult>(
+        "start_local_file_playback",
+        {
+          filePath: targetPath,
+          startFromBeginning,
+        }
+      );
+
+      const cleanTitle = launched.fileName.replace(/\.[^.]+$/, "");
+      const syntheticItem = makeSyntheticMediaItem({
+        id: `local_${launched.filePath}`,
+        name: cleanTitle,
+        type: "Movie",
+      });
+
+      const syntheticSession: ResolvedPlaybackSession = {
+        playSessionId: "local",
+        mediaSourceId: "local",
+        directStreamUrl: launched.filePath,
+        userAgent: "LuminaLocal/1.0",
+        startPositionSec: launched.startPositionSec,
+        durationSec: 0,
+        fileName: launched.fileName,
+        fileSize: launched.fileSize,
+        mediaSources: [],
+        externalSubtitles: [],
+        chapters: [],
+        segments: {},
+      };
+
+      document.documentElement.setAttribute("data-playing", "true");
+      set({
+        localHistory: launched.localHistory,
+        activePlayback: {
+          mode: "local",
+          serverId: "__local",
+          item: syntheticItem,
+          seasons: [],
+          selectedSeasonId: "",
+          episodeQueue: [],
+          session: syntheticSession,
+          trickplay: null,
+        },
+        danmakuComments: [],
+        danmakuTitle: "正在通过本地文件前 16MB 特征哈希匹配弹幕...",
+        danmakuCandidates: [],
+        danmakuLoading: true,
+      });
+
+      void invoke<DanmakuLoadResult>("auto_load_danmaku", {
+        title: cleanTitle,
+        seasonNumber: null,
+        episodeNumber: null,
+        fileName: launched.fileName,
+        fileSize: launched.fileSize,
+        streamUrl: launched.filePath,
+        userAgent: null,
+      })
+        .then((res) => {
+          set({
+            danmakuLoading: false,
+            danmakuComments: res.comments,
+            danmakuTitle: res.matched
+              ? `${res.matchedTitle} (${res.count} 条)`
+              : res.matchedTitle,
+            danmakuCandidates: res.candidates,
+          });
+        })
+        .catch(() => {
+          set({
+            danmakuLoading: false,
+            danmakuTitle: "未匹配到本地视频弹幕，可手动按片名搜索",
+          });
+        });
+    } catch (err) {
+      document.documentElement.removeAttribute("data-playing");
+      get().showToast(`打开本地视频失败: ${String(err)}`);
+    }
+  },
+
+  removeLocalHistory: async (filePath) => {
+    const next = await invoke<LocalPlaybackRecord[]>(
+      "remove_local_history_item",
+      { filePath }
+    );
+    set({ localHistory: next });
+  },
+
+  // ==========================================================================
+  // Offline Downloads
+  // ==========================================================================
+  setDownloadsSnapshot: (tasks) => set({ downloads: tasks }),
+
+  enqueueDownload: async (itemId, mediaSourceId, serverIdOverride) => {
+    const serverId = serverIdOverride ?? get().activeServerId;
+    if (!serverId) return;
+    try {
+      const task = await invoke<DownloadTask>("enqueue_offline_download", {
+        serverId,
+        itemId,
+        mediaSourceId: mediaSourceId ?? null,
+      });
+      const all = await invoke<DownloadTask[]>("list_downloads");
+      set({ downloads: all });
+      if (task.status === "completed") {
+        get().showToast("该影片已完成离线缓存");
+      } else {
+        get().showToast(`已加入离线缓存队列：${task.title}`);
+      }
+    } catch (err) {
+      get().showToast(`添加离线缓存失败: ${String(err)}`);
+    }
+  },
+
+  pauseDownload: async (taskId) => {
+    const tasks = await invoke<DownloadTask[]>("pause_offline_download", {
+      taskId,
+    });
+    set({ downloads: tasks });
+  },
+
+  resumeDownload: async (taskId) => {
+    const tasks = await invoke<DownloadTask[]>("resume_offline_download", {
+      taskId,
+    });
+    set({ downloads: tasks });
+  },
+
+  deleteDownload: async (taskId) => {
+    const tasks = await invoke<DownloadTask[]>("delete_offline_download", {
+      taskId,
+    });
+    set({ downloads: tasks });
+    get().showToast("已删除离线缓存文件");
+  },
+
+  playOfflineTask: async (task) => {
+    await get().playMedia(task.itemSnapshot, {
+      serverIdOverride: task.serverId,
+      mediaSourceId: task.mediaSourceId,
+    });
+  },
+
+  // ==========================================================================
+  // IPTV Live TV
+  // ==========================================================================
+  loadIptvState: async () => {
+    const res = await invoke<LiveTvStatePayload>("get_iptv_state");
+    set({
+      liveSubscriptions: res.subscriptions,
+      liveChannels: res.channels,
+      liveGroups: res.groups,
+    });
+  },
+
+  addOrRefreshIptvSubscription: async (params) => {
+    const res = await invoke<LiveTvStatePayload>(
+      "add_or_refresh_iptv_subscription",
+      {
+        existingId: params.existingId ?? null,
+        name: params.name,
+        kind: params.kind,
+        sourceUrlOrPath: params.sourceUrlOrPath,
+        epgUrl: params.epgUrl ?? null,
+      }
+    );
+    set({
+      liveSubscriptions: res.subscriptions,
+      liveChannels: res.channels,
+      liveGroups: res.groups,
+    });
+    get().showToast(`直播源已更新，共 ${res.channels.length} 个聚合频道`);
+  },
+
+  removeIptvSubscription: async (subscriptionId) => {
+    const res = await invoke<LiveTvStatePayload>("remove_iptv_subscription", {
+      subscriptionId,
+    });
+    set({
+      liveSubscriptions: res.subscriptions,
+      liveChannels: res.channels,
+      liveGroups: res.groups,
+    });
+    get().showToast("已移除直播订阅源");
+  },
+
+  toggleIptvFavorite: async (channelId) => {
+    const res = await invoke<LiveTvStatePayload>("toggle_iptv_favorite", {
+      channelId,
+    });
+    set((s) => {
+      const updatedCurr =
+        s.activePlayback?.mode === "live" && s.activePlayback.liveContext
+          ? {
+              ...s.activePlayback,
+              liveContext: {
+                ...s.activePlayback.liveContext,
+                channel:
+                  res.channels.find(
+                    (c) => c.id === s.activePlayback!.liveContext!.channel.id
+                  ) ?? s.activePlayback.liveContext.channel,
+                channelList: res.channels,
+              },
+            }
+          : s.activePlayback;
+      return {
+        liveSubscriptions: res.subscriptions,
+        liveChannels: res.channels,
+        liveGroups: res.groups,
+        activePlayback: updatedCurr,
+      };
+    });
+  },
+
+  refreshIptvEpg: async () => {
+    const res = await invoke<LiveTvStatePayload>("refresh_iptv_epg");
+    set({
+      liveSubscriptions: res.subscriptions,
+      liveChannels: res.channels,
+      liveGroups: res.groups,
+    });
+    get().showToast("已刷新电子节目单 (EPG)");
+  },
+
+  playLiveChannel: async (channel, sourceIndex = 0, channelList) => {
+    const safeIdx = Math.min(
+      Math.max(0, sourceIndex),
+      Math.max(0, channel.sources.length - 1)
+    );
+    const src = channel.sources[safeIdx];
+    if (!src) {
+      get().showToast("当前频道没有有效播放源");
+      return;
+    }
+
+    try {
+      await invoke("start_live_channel_playback", {
+        url: src.url,
+        userAgent: src.userAgent ?? null,
+        referrer: src.referrer ?? null,
+      });
+
+      const syntheticItem = makeSyntheticMediaItem({
+        id: `live_${channel.id}`,
+        name: channel.name,
+        type: "Movie",
+        overview: channel.epg?.nowTitle ?? undefined,
+      });
+
+      const syntheticSession: ResolvedPlaybackSession = {
+        playSessionId: "live",
+        mediaSourceId: src.label,
+        directStreamUrl: src.url,
+        userAgent: src.userAgent ?? "LuminaIPTV/1.0",
+        startPositionSec: 0,
+        durationSec: 0,
+        fileName: src.label,
+        fileSize: null,
+        mediaSources: [],
+        externalSubtitles: [],
+        chapters: [],
+        segments: {},
+      };
+
+      document.documentElement.setAttribute("data-playing", "true");
+      set({
+        activePlayback: {
+          mode: "live",
+          serverId: "__live",
+          item: syntheticItem,
+          seasons: [],
+          selectedSeasonId: "",
+          episodeQueue: [],
+          session: syntheticSession,
+          trickplay: null,
+          liveContext: {
+            channel,
+            sourceIndex: safeIdx,
+            channelList: channelList ?? get().liveChannels,
+          },
+        },
+        danmakuComments: [],
+        danmakuTitle: "直播模式",
+        danmakuCandidates: [],
+        danmakuLoading: false,
+      });
+    } catch (err) {
+      document.documentElement.removeAttribute("data-playing");
+      get().showToast(`直播频道连接失败: ${String(err)}`);
+    }
+  },
+
+  playDirectLiveUrl: async (rawUrl, title = "自定义直播流") => {
+    const u = rawUrl.trim();
+    if (!u) return;
+    const tempCh: LiveChannel = {
+      id: "direct_stream",
+      subscriptionId: "direct",
+      name: title.trim() || "自定义直播流",
+      group: "直链播放",
+      sources: [
+        {
+          label: "直连源",
+          url: u,
+          isIpv6: u.includes("["),
+          isLan: false,
+        },
+      ],
+      isFavorite: false,
+    };
+    await get().playLiveChannel(tempCh, 0, get().liveChannels);
+  },
+
+  // ==========================================================================
+  // External Storage (WebDAV / Local / SMB) + Built-in TMDB Scraper
+  // ==========================================================================
+  loadExternalSources: async () => {
+    const res = await invoke<ExternalSourcesPayload>(
+      "get_external_sources_state"
+    );
+    set({
+      externalSources: res.sources,
+      scrapedGroups: res.groups,
+    });
+  },
+
+  addExternalSource: async (params) => {
+    set({ externalScanning: true });
+    try {
+      const res = await invoke<ExternalSourcesPayload>("add_external_source", {
+        name: params.name,
+        kind: params.kind,
+        endpoint: params.endpoint,
+        username: params.username ?? null,
+        password: params.password ?? null,
+      });
+      set({
+        externalSources: res.sources,
+        scrapedGroups: res.groups,
+        externalScanning: false,
+      });
+      get().showToast(`已扫描并归类 ${res.groups.length} 部影视条目`);
+    } catch (err) {
+      set({ externalScanning: false });
+      throw err;
+    }
+  },
+
+  removeExternalSource: async (sourceId) => {
+    const res = await invoke<ExternalSourcesPayload>("remove_external_source", {
+      sourceId,
+    });
+    set({
+      externalSources: res.sources,
+      scrapedGroups: res.groups,
+    });
+    get().showToast("已移除外部存储源");
+  },
+
+  rescanExternalSource: async (sourceId) => {
+    set({ externalScanning: true });
+    try {
+      const res = await invoke<ExternalSourcesPayload>(
+        "rescan_external_source",
+        { sourceId }
+      );
+      set({
+        externalSources: res.sources,
+        scrapedGroups: res.groups,
+        externalScanning: false,
+      });
+      get().showToast("已完成目录重新扫描与元数据更新");
+    } catch (err) {
+      set({ externalScanning: false });
+      get().showToast(`扫描失败: ${String(err)}`);
+    }
+  },
+
+  rescrapeExternalTmdb: async () => {
+    set({ externalScanning: true });
+    try {
+      const res = await invoke<ExternalSourcesPayload>(
+        "rescrape_external_sources_tmdb"
+      );
+      set({
+        externalSources: res.sources,
+        scrapedGroups: res.groups,
+        externalScanning: false,
+      });
+      get().showToast("已完成 TMDB 海报墙刮削更新");
+    } catch (err) {
+      set({ externalScanning: false });
+      get().showToast(String(err));
+    }
+  },
+
+  playExternalMedia: async (groupId, episodeId, startFromBeginning = false) => {
+    try {
+      const launched = await invoke<ExternalPlaybackLaunchResult>(
+        "start_external_source_playback",
+        {
+          groupId,
+          episodeId: episodeId ?? null,
+          startFromBeginning,
+        }
+      );
+
+      const { group, episode } = launched;
+      const isTv = group.mediaType === "tv" && group.episodes.length > 1;
+
+      const syntheticItem = makeSyntheticMediaItem({
+        id: episode.id,
+        name: isTv ? episode.title : group.title,
+        type: isTv ? "Episode" : "Movie",
+        seriesName: isTv ? group.title : undefined,
+        seasonNumber: episode.seasonNumber,
+        episodeNumber: episode.episodeNumber,
+        overview: group.overview,
+        year: group.year,
+        durationSec: episode.durationSec,
+      });
+
+      const seasonNums = Array.from(
+        new Set(group.episodes.map((e) => e.seasonNumber))
+      ).sort((a, b) => a - b);
+
+      const syntheticSeasons: EmbyMediaItem[] = seasonNums.map((sn) =>
+        makeSyntheticMediaItem({
+          id: `season_${sn}`,
+          name: `第 ${sn} 季`,
+          type: "Movie",
+        })
+      );
+
+      const syntheticQueue: EmbyMediaItem[] = group.episodes.map((ep) => ({
+        ...makeSyntheticMediaItem({
+          id: ep.id,
+          name: ep.fileName,
+          type: "Episode",
+          seriesName: group.title,
+          seasonNumber: ep.seasonNumber,
+          episodeNumber: ep.episodeNumber,
+          durationSec: ep.durationSec,
+        }),
+        SeasonId: `season_${ep.seasonNumber}`,
+      }));
+
+      const syntheticSession: ResolvedPlaybackSession = {
+        playSessionId: "external",
+        mediaSourceId: episode.id,
+        directStreamUrl: launched.streamUrlOrPath,
+        userAgent: "Infuse-Direct/8.0.6",
+        startPositionSec: launched.startPositionSec,
+        durationSec: episode.durationSec,
+        fileName: episode.fileName,
+        fileSize: episode.fileSize,
+        mediaSources: [],
+        externalSubtitles: [],
+        chapters: [],
+        segments: {},
+      };
+
+      document.documentElement.setAttribute("data-playing", "true");
+      set({
+        activePlayback: {
+          mode: "external",
+          serverId: "__external",
+          item: syntheticItem,
+          seasons: isTv ? syntheticSeasons : [],
+          selectedSeasonId: `season_${episode.seasonNumber}`,
+          episodeQueue: isTv ? syntheticQueue : [],
+          session: syntheticSession,
+          trickplay: null,
+          externalGroup: group,
+          externalEpisodeId: episode.id,
+        },
+        danmakuComments: [],
+        danmakuTitle: "正在匹配弹弹 Play 弹幕库...",
+        danmakuCandidates: [],
+        danmakuLoading: true,
+      });
+
+      void invoke<DanmakuLoadResult>("auto_load_danmaku", {
+        title: group.title,
+        seasonNumber: isTv ? episode.seasonNumber : null,
+        episodeNumber: isTv ? episode.episodeNumber : null,
+        fileName: episode.fileName,
+        fileSize: episode.fileSize,
+        streamUrl: launched.streamUrlOrPath,
+        userAgent: "Infuse-Direct/8.0.6",
+      })
+        .then((res) => {
+          set({
+            danmakuLoading: false,
+            danmakuComments: res.comments,
+            danmakuTitle: res.matched
+              ? `${res.matchedTitle} (${res.count} 条)`
+              : res.matchedTitle,
+            danmakuCandidates: res.candidates,
+          });
+        })
+        .catch(() => {
+          set({
+            danmakuLoading: false,
+            danmakuTitle: "未自动匹配到弹幕，可手动按片名搜索",
+          });
+        });
+    } catch (err) {
+      document.documentElement.removeAttribute("data-playing");
+      get().showToast(`播放挂载媒体失败: ${String(err)}`);
     }
   },
 }));

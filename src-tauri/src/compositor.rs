@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::{
@@ -14,14 +14,34 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsZoomed,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    GWL_STYLE, HCURSOR, HICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_MOVE, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, EnumChildWindows, GetClassNameW, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, PostMessageW, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, GWL_STYLE, HCURSOR, HICON, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_KEYDOWN, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_VISIBLE,
 };
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetFocus(hWnd: isize) -> isize;
+}
+
+const WM_APP_SET_FULLSCREEN: u32 = WM_APP + 0x42;
+const WM_STYLECHANGING_MSG: u32 = 0x007C;
+const VK_ESCAPE_CODE: usize = 0x1B;
+const VK_F11_CODE: usize = 0x7A;
+
+#[repr(C)]
+struct Win32StyleStruct {
+    style_old: u32,
+    style_new: u32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,7 +69,6 @@ impl Default for MonitorHdrInfo {
 
 #[derive(Debug, Clone)]
 struct SavedFullscreenState {
-    is_fullscreen: bool,
     saved_rect: RECT,
     saved_style: isize,
     was_maximized: bool,
@@ -58,12 +77,11 @@ struct SavedFullscreenState {
 impl Default for SavedFullscreenState {
     fn default() -> Self {
         Self {
-            is_fullscreen: false,
             saved_rect: RECT {
-                left: 100,
-                top: 100,
-                right: 1480,
-                bottom: 960,
+                left: 120,
+                top: 90,
+                right: 1500,
+                bottom: 950,
             },
             saved_style: 0,
             was_maximized: false,
@@ -75,7 +93,9 @@ pub struct WindowCompositor {
     pub main_hwnd_raw: AtomicIsize,
     pub video_hwnd_raw: AtomicIsize,
     pub video_visible: AtomicBool,
+    pub is_fullscreen: AtomicBool,
     pub display_changed_flag: AtomicBool,
+    pub win32_fs_changed_flag: AtomicBool,
     fs_state: Mutex<SavedFullscreenState>,
 }
 
@@ -87,7 +107,9 @@ impl WindowCompositor {
             main_hwnd_raw: AtomicIsize::new(main_hwnd_isize),
             video_hwnd_raw: AtomicIsize::new(video_hwnd.0 as isize),
             video_visible: AtomicBool::new(false),
+            is_fullscreen: AtomicBool::new(false),
             display_changed_flag: AtomicBool::new(false),
+            win32_fs_changed_flag: AtomicBool::new(false),
             fs_state: Mutex::new(SavedFullscreenState::default()),
         });
 
@@ -95,10 +117,30 @@ impl WindowCompositor {
         let ref_ptr = Arc::into_raw(comp.clone()) as usize;
         unsafe {
             let main_hwnd = HWND(main_hwnd_isize as *mut c_void);
-            let ok = SetWindowSubclass(main_hwnd, Some(main_window_subclass_proc), 0x4C55_4D49, ref_ptr);
+            let ok = SetWindowSubclass(
+                main_hwnd,
+                Some(main_window_subclass_proc),
+                0x4C55_4D49,
+                ref_ptr,
+            );
             if !ok.as_bool() {
                 return Err("SetWindowSubclass failed on main Tauri window".to_string());
             }
+            // Force initial WM_NCCALCSIZE pass so non-client caption bar is permanently 0px
+            let _ = SetWindowPos(
+                main_hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED
+                    | SWP_NOACTIVATE
+                    | SWP_NOOWNERZORDER
+                    | SWP_NOZORDER
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+            );
         }
 
         Ok(comp)
@@ -152,96 +194,212 @@ impl WindowCompositor {
     }
 
     pub fn is_borderless_fullscreen(&self) -> bool {
-        self.fs_state.lock().is_fullscreen
+        self.is_fullscreen.load(Ordering::SeqCst)
     }
 
-    /// True Win32 borderless fullscreen covering 100% of the active monitor (`rcMonitor`).
-    /// Explicitly strips `WS_CAPTION` & frame styles so Windows NEVER renders a native
-    /// "Lumina" titlebar at the top of fullscreen playback.
+    /// Dispatches fullscreen enter/exit synchronously onto the Win32 UI thread that owns `main_hwnd`
+    /// so style mutations, `WM_NCCALCSIZE`, normal-placement restoration, and WebView2 focus recovery
+    /// never race with Tauri/tao across threads.
     pub fn set_borderless_fullscreen(&self, target_fs: bool) -> bool {
         let main_raw = self.main_hwnd_raw.load(Ordering::SeqCst);
-        let video_raw = self.video_hwnd_raw.load(Ordering::SeqCst);
         if main_raw == 0 {
             return false;
         }
-
-        let mut st = self.fs_state.lock();
-        if st.is_fullscreen == target_fs {
-            return st.is_fullscreen;
-        }
-
         unsafe {
             let main_hwnd = HWND(main_raw as *mut c_void);
-            let video_hwnd = HWND(video_raw as *mut c_void);
-            let chrome_bits =
-                (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU).0 as isize;
+            let _ = SendMessageW(
+                main_hwnd,
+                WM_APP_SET_FULLSCREEN,
+                WPARAM(if target_fs { 1 } else { 0 }),
+                LPARAM(0),
+            );
+        }
+        self.is_fullscreen.load(Ordering::SeqCst)
+    }
 
-            if target_fs {
+    unsafe fn apply_fullscreen_on_ui_thread(&self, main_hwnd: HWND, target_fs: bool) {
+        let curr_fs = self.is_fullscreen.load(Ordering::SeqCst);
+        if curr_fs == target_fs {
+            restore_webview_focus(main_hwnd);
+            return;
+        }
+
+        let video_raw = self.video_hwnd_raw.load(Ordering::SeqCst);
+        let video_hwnd = HWND(video_raw as *mut c_void);
+
+        let hmon = MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return;
+        }
+
+        let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
+        let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(360);
+
+        if target_fs {
+            {
+                let mut st = self.fs_state.lock();
                 st.was_maximized = IsZoomed(main_hwnd).as_bool();
-                if st.was_maximized {
-                    let _ = ShowWindow(main_hwnd, SW_RESTORE);
-                }
-                let _ = GetWindowRect(main_hwnd, &mut st.saved_rect);
                 st.saved_style = GetWindowLongPtrW(main_hwnd, GWL_STYLE);
 
-                let hmon = MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    let fs_style = (st.saved_style & !chrome_bits)
-                        | ((WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0 as isize);
-                    SetWindowLongPtrW(main_hwnd, GWL_STYLE, fs_style);
-
-                    let w = (mi.rcMonitor.right - mi.rcMonitor.left).max(640);
-                    let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(360);
-                    st.is_fullscreen = true;
-
-                    let _ = SetWindowPos(
-                        main_hwnd,
-                        HWND::default(),
-                        mi.rcMonitor.left,
-                        mi.rcMonitor.top,
-                        w,
-                        h,
-                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-                    );
-                    if self.video_visible.load(Ordering::SeqCst) && video_raw != 0 {
-                        sync_video_bounds(main_hwnd, video_hwnd);
+                let mut normal_rect = RECT::default();
+                let mut got_normal = false;
+                if st.was_maximized {
+                    let mut wp = WINDOWPLACEMENT {
+                        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(main_hwnd, &mut wp).is_ok() {
+                        let rw = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+                        let rh = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+                        if rw >= 640 && rh >= 400 && (rw < mon_w - 16 || rh < mon_h - 16) {
+                            normal_rect = wp.rcNormalPosition;
+                            got_normal = true;
+                        }
                     }
                 }
-            } else {
-                st.is_fullscreen = false;
-                let restored_style = if st.saved_style != 0 {
-                    st.saved_style & !(WS_CAPTION.0 as isize)
-                } else {
-                    (WS_POPUP | WS_THICKFRAME | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0
-                        as isize
-                };
-                SetWindowLongPtrW(main_hwnd, GWL_STYLE, restored_style);
+                if !got_normal {
+                    let _ = GetWindowRect(main_hwnd, &mut normal_rect);
+                }
 
-                let w = (st.saved_rect.right - st.saved_rect.left).max(1024);
-                let h = (st.saved_rect.bottom - st.saved_rect.top).max(640);
-                let _ = SetWindowPos(
-                    main_hwnd,
-                    HWND::default(),
-                    st.saved_rect.left,
-                    st.saved_rect.top,
-                    w,
-                    h,
-                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-                );
-                if st.was_maximized {
-                    let _ = ShowWindow(main_hwnd, SW_MAXIMIZE);
+                let rw = normal_rect.right - normal_rect.left;
+                let rh = normal_rect.bottom - normal_rect.top;
+                if rw < 640 || rh < 400 || (rw >= mon_w - 12 && rh >= mon_h - 12) {
+                    normal_rect = centered_work_rect(&mi.rcWork, 1380, 860);
                 }
-                if self.video_visible.load(Ordering::SeqCst) && video_raw != 0 {
-                    sync_video_bounds(main_hwnd, video_hwnd);
-                }
+                st.saved_rect = normal_rect;
+            }
+
+            // Flip atomic flag BEFORE SetWindowLongPtrW / SetWindowPos so synchronous WM_NCCALCSIZE knows we're fullscreen
+            self.is_fullscreen.store(true, Ordering::SeqCst);
+
+            if IsZoomed(main_hwnd).as_bool() {
+                let _ = ShowWindow(main_hwnd, SW_RESTORE);
+            }
+
+            let chrome_bits = (WS_CAPTION
+                | WS_THICKFRAME
+                | WS_BORDER
+                | WS_DLGFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_MAXIMIZE)
+                .0 as isize;
+            let curr_style = GetWindowLongPtrW(main_hwnd, GWL_STYLE);
+            let fs_style = (curr_style & !chrome_bits)
+                | ((WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0 as isize);
+            SetWindowLongPtrW(main_hwnd, GWL_STYLE, fs_style);
+
+            let _ = SetWindowPos(
+                main_hwnd,
+                HWND::default(),
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mon_w,
+                mon_h,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+        } else {
+            // Flip atomic flag to false FIRST so WM_NCCALCSIZE uses windowed / maximized work-area sizing
+            self.is_fullscreen.store(false, Ordering::SeqCst);
+
+            let (saved_rect, saved_style, was_maximized) = {
+                let st = self.fs_state.lock();
+                (st.saved_rect, st.saved_style, st.was_maximized)
+            };
+
+            // Restore tao's standard resizable window style (clearing WS_POPUP & WS_MAXIMIZE so SW_MAXIMIZE respects rcWork taskbar!)
+            let base_style = if saved_style != 0 {
+                (saved_style & !((WS_POPUP | WS_MAXIMIZE).0 as isize))
+                    | ((WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE)
+                        .0 as isize)
+            } else {
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0 as isize
+            };
+            SetWindowLongPtrW(main_hwnd, GWL_STYLE, base_style);
+
+            let mut target_rect = saved_rect;
+            let rw = target_rect.right - target_rect.left;
+            let rh = target_rect.bottom - target_rect.top;
+            if rw < 640 || rh < 400 || (rw >= mon_w - 12 && rh >= mon_h - 12) {
+                target_rect = centered_work_rect(&mi.rcWork, 1380, 860);
+            }
+
+            let _ = ShowWindow(main_hwnd, SW_RESTORE);
+            let _ = SetWindowPos(
+                main_hwnd,
+                HWND::default(),
+                target_rect.left,
+                target_rect.top,
+                (target_rect.right - target_rect.left).max(1024),
+                (target_rect.bottom - target_rect.top).max(640),
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+
+            if was_maximized {
+                let _ = ShowWindow(main_hwnd, SW_MAXIMIZE);
             }
         }
 
-        st.is_fullscreen
+        if self.video_visible.load(Ordering::SeqCst) && video_raw != 0 {
+            sync_video_bounds(main_hwnd, video_hwnd);
+        }
+        restore_webview_focus(main_hwnd);
+    }
+}
+
+fn centered_work_rect(work: &RECT, pref_w: i32, pref_h: i32) -> RECT {
+    let avail_w = (work.right - work.left).max(800);
+    let avail_h = (work.bottom - work.top).max(600);
+    let w = pref_w.min((avail_w * 88) / 100).max(1024.min(avail_w));
+    let h = pref_h.min((avail_h * 86) / 100).max(640.min(avail_h));
+    let left = work.left + (avail_w - w) / 2;
+    let top = work.top + (avail_h - h) / 2;
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+/// Ensures keyboard focus returns to Tauri's embedded WebView2 (`Chrome_WidgetWin_*`) child HWND
+/// after Win32 fullscreen style transitions so `Esc`, `F`, `Space`, and `→` never drop out.
+unsafe fn restore_webview_focus(main_hwnd: HWND) {
+    let _ = SetForegroundWindow(main_hwnd);
+    let mut best_child: isize = 0;
+
+    unsafe extern "system" fn find_webview_cb(child: HWND, lparam: LPARAM) -> BOOL {
+        let out_ptr = lparam.0 as *mut isize;
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(child, &mut buf) as usize;
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len]);
+            if cls.starts_with("Chrome_WidgetWin") || cls.contains("WebView") {
+                *out_ptr = child.0 as isize;
+                return BOOL(0); // found deepest/primary Chromium host, stop enumeration
+            }
+            if *out_ptr == 0 {
+                *out_ptr = child.0 as isize;
+            }
+        }
+        BOOL(1)
+    }
+
+    let _ = EnumChildWindows(
+        main_hwnd,
+        Some(find_webview_cb),
+        LPARAM(&mut best_child as *mut isize as isize),
+    );
+
+    if best_child != 0 {
+        let _ = SetFocus(best_child);
+    } else {
+        let _ = SetFocus(main_hwnd.0 as isize);
     }
 }
 
@@ -277,10 +435,81 @@ unsafe extern "system" fn main_window_subclass_proc(
 ) -> LRESULT {
     if dw_ref_data != 0 {
         let comp = &*(dw_ref_data as *const WindowCompositor);
+
         match msg {
+            WM_APP_SET_FULLSCREEN => {
+                comp.apply_fullscreen_on_ui_thread(hwnd, wparam.0 != 0);
+                return LRESULT(0);
+            }
+            // Block tao/WebView2/Windows from re-attaching WS_CAPTION while in fullscreen!
+            WM_STYLECHANGING_MSG => {
+                if comp.is_fullscreen.load(Ordering::SeqCst)
+                    && (wparam.0 as i32) == GWL_STYLE.0
+                    && lparam.0 != 0
+                {
+                    let ss = &mut *(lparam.0 as *mut Win32StyleStruct);
+                    let forbidden =
+                        (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU).0;
+                    ss.style_new = (ss.style_new & !forbidden) | WS_POPUP.0;
+                    return LRESULT(0);
+                }
+            }
+            // Permanently eliminate any native Windows "Lumina" non-client titlebar in ALL states!
+            WM_NCCALCSIZE => {
+                if wparam.0 != 0 && lparam.0 != 0 {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let has_mon = GetMonitorInfoW(hmon, &mut mi).as_bool();
+
+                    if comp.is_fullscreen.load(Ordering::SeqCst) {
+                        if has_mon {
+                            params.rgrc[0] = mi.rcMonitor;
+                        }
+                        return LRESULT(0);
+                    } else if IsZoomed(hwnd).as_bool() {
+                        // When maximized (not fullscreen), constrain exactly to monitor work area above taskbar
+                        if has_mon {
+                            params.rgrc[0] = mi.rcWork;
+                        }
+                        return LRESULT(0);
+                    } else {
+                        // Normal frameless window: 100% client area, 0px native caption bar!
+                        return LRESULT(0);
+                    }
+                }
+                return LRESULT(0);
+            }
+            // Prevent DefWindowProcW from blitting a classic "Lumina" titlebar on window activation/focus change!
+            WM_NCACTIVATE => {
+                if comp.is_fullscreen.load(Ordering::SeqCst) {
+                    return LRESULT(1);
+                }
+                return DefWindowProcW(hwnd, msg, wparam, LPARAM(-1));
+            }
+            WM_NCPAINT => {
+                if comp.is_fullscreen.load(Ordering::SeqCst) {
+                    return LRESULT(0);
+                }
+            }
+            // Hardware failsafe: if Win32 outer HWND holds focus directly when user presses Esc or F11 in fullscreen, exit fullscreen immediately!
+            WM_KEYDOWN => {
+                let vk = wparam.0;
+                if comp.is_fullscreen.load(Ordering::SeqCst)
+                    && (vk == VK_ESCAPE_CODE || vk == VK_F11_CODE)
+                {
+                    comp.apply_fullscreen_on_ui_thread(hwnd, false);
+                    comp.win32_fs_changed_flag.store(true, Ordering::SeqCst);
+                    return LRESULT(0);
+                }
+            }
             WM_WINDOWPOSCHANGED | WM_MOVE | WM_SIZE | WM_ACTIVATE | WM_SHOWWINDOW => {
                 if comp.video_visible.load(Ordering::Relaxed) {
-                    let video_hwnd = HWND(comp.video_hwnd_raw.load(Ordering::Relaxed) as *mut c_void);
+                    let video_hwnd =
+                        HWND(comp.video_hwnd_raw.load(Ordering::Relaxed) as *mut c_void);
                     if IsIconic(hwnd).as_bool() {
                         let _ = ShowWindow(video_hwnd, SW_HIDE);
                     } else {
@@ -308,6 +537,22 @@ unsafe extern "system" fn video_host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // If video_hwnd ever receives Esc / F11 directly, forward exit-fullscreen to main window
+    if msg == WM_KEYDOWN && (wparam.0 == VK_ESCAPE_CODE || wparam.0 == VK_F11_CODE) {
+        let owner_raw = GetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+        );
+        if owner_raw != 0 {
+            let _ = PostMessageW(
+                HWND(owner_raw as *mut c_void),
+                WM_KEYDOWN,
+                wparam,
+                lparam,
+            );
+            return LRESULT(0);
+        }
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -354,6 +599,12 @@ unsafe fn create_video_host_hwnd(main_hwnd_isize: isize) -> Result<HWND, String>
         None,
     )
     .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+    SetWindowLongPtrW(
+        video_hwnd,
+        windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+        main_hwnd_isize,
+    );
 
     let _ = ShowWindow(video_hwnd, SW_HIDE);
     Ok(video_hwnd)

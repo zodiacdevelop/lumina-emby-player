@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
   ArrowLeft,
   Captions,
   Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   FastForward,
   Gauge,
   Headphones,
+  Heart,
   Layers,
   ListVideo,
   Loader2,
@@ -20,6 +24,8 @@ import {
   Minus,
   Pause,
   Play,
+  Radio,
+  RefreshCw,
   Rewind,
   Search,
   SkipForward,
@@ -58,12 +64,18 @@ export const PlayerOverlay: React.FC = () => {
     danmakuCandidates,
     danmakuLoading,
     playMedia,
+    playExternalMedia,
+    playLiveChannel,
+    toggleIptvFavorite,
+    openAndPlayLocalVideo,
     switchPlaybackSeason,
     closePlayback,
     updateSettings,
     loadDanmakuByEpisode,
     showToast,
   } = useAppStore();
+
+  const [liveGroupFilter, setLiveGroupFilter] = useState<string>("__all");
 
   const [hudVisible, setHudVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -166,6 +178,22 @@ export const PlayerOverlay: React.FC = () => {
   );
 
   useEffect(() => {
+    const unlistenProm = listen<boolean>("fullscreen-changed", (ev) => {
+      setIsFullscreen(ev.payload);
+    });
+    return () => {
+      void unlistenProm.then((fn) => fn());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activePlayback) {
+      setIsFullscreen(false);
+      return;
+    }
+    void invoke<boolean>("get_player_fullscreen")
+      .then((fs) => setIsFullscreen(fs))
+      .catch(() => {});
     wakeHud();
     setIntroAutoSkipped(false);
     setOnlineSubs([]);
@@ -175,7 +203,7 @@ export const PlayerOverlay: React.FC = () => {
         activePlayback.item.SeriesName || activePlayback.item.Name
       );
     }
-  }, [activePlayback?.item.Id]);
+  }, [activePlayback?.item.Id, !!activePlayback]);
 
   useEffect(() => {
     if (drawer === "episodes") {
@@ -188,20 +216,78 @@ export const PlayerOverlay: React.FC = () => {
     }
   }, [drawer, activePlayback?.selectedSeasonId, activePlayback?.item.Id]);
 
+  const isLiveMode = activePlayback?.mode === "live";
+  const liveCtx = activePlayback?.liveContext ?? null;
+
   const hasEpisodeList =
     activePlayback != null &&
+    !isLiveMode &&
     (activePlayback.item.Type === "Episode" ||
       activePlayback.episodeQueue.length > 0);
 
+  const visibleEpisodeQueue = useMemo(() => {
+    if (!activePlayback) return [];
+    if (
+      activePlayback.mode === "external" &&
+      activePlayback.selectedSeasonId
+    ) {
+      return activePlayback.episodeQueue.filter(
+        (ep) => ep.SeasonId === activePlayback.selectedSeasonId
+      );
+    }
+    return activePlayback.episodeQueue;
+  }, [activePlayback]);
+
   const nextEpisode = useMemo(() => {
-    if (!activePlayback || activePlayback.episodeQueue.length === 0) return null;
+    if (
+      !activePlayback ||
+      isLiveMode ||
+      activePlayback.episodeQueue.length === 0
+    ) {
+      return null;
+    }
     const idx = activePlayback.episodeQueue.findIndex(
       (e) => e.Id === activePlayback.item.Id
     );
     return idx >= 0 && idx + 1 < activePlayback.episodeQueue.length
       ? activePlayback.episodeQueue[idx + 1]
       : null;
-  }, [activePlayback]);
+  }, [activePlayback, isLiveMode]);
+
+  const handlePlayQueuedEpisode = useCallback(
+    (ep: (typeof visibleEpisodeQueue)[number]) => {
+      if (!activePlayback) return;
+      if (activePlayback.mode === "external" && activePlayback.externalGroup) {
+        void playExternalMedia(activePlayback.externalGroup.id, ep.Id, false);
+      } else {
+        void playMedia(ep, {
+          serverIdOverride: activePlayback.serverId,
+          episodeQueue: activePlayback.episodeQueue,
+          seasons: activePlayback.seasons,
+        });
+      }
+    },
+    [activePlayback, playExternalMedia, playMedia]
+  );
+
+  const stepLiveChannel = useCallback(
+    (delta: -1 | 1) => {
+      if (!liveCtx || liveCtx.channelList.length <= 1) return;
+      const idx = liveCtx.channelList.findIndex(
+        (c) => c.id === liveCtx.channel.id
+      );
+      const nextIdx =
+        idx < 0
+          ? 0
+          : (idx + delta + liveCtx.channelList.length) %
+            liveCtx.channelList.length;
+      const target = liveCtx.channelList[nextIdx];
+      if (target) {
+        void playLiveChannel(target, 0, liveCtx.channelList);
+      }
+    },
+    [liveCtx, playLiveChannel]
+  );
 
   const introRange = useMemo(() => {
     const seg = activePlayback?.session.segments;
@@ -284,6 +370,15 @@ export const PlayerOverlay: React.FC = () => {
                 showToast(`已加载字幕：${subFile.split(/[\\/]/).pop()}`)
               )
               .catch((err) => showToast(`字幕加载失败: ${String(err)}`));
+            return;
+          }
+          const videoFile = paths.find((p) =>
+            /\.(mkv|mp4|m4v|mov|avi|ts|m2ts|mts|webm|flv|wmv|mpg|mpeg|rmvb|iso)$/i.test(
+              p
+            )
+          );
+          if (videoFile) {
+            void openAndPlayLocalVideo(videoFile, false);
           }
         }
       })
@@ -300,12 +395,22 @@ export const PlayerOverlay: React.FC = () => {
     setIsFullscreen(nextFs);
   }, []);
 
+  const exitFullscreenExplicit = useCallback(async () => {
+    const nextFs = await invoke<boolean>("set_player_fullscreen", {
+      fullscreen: false,
+    });
+    setIsFullscreen(nextFs);
+  }, []);
+
   const handleExitPlayer = useCallback(async () => {
     if (singleClickTimerRef.current != null) {
       window.clearTimeout(singleClickTimerRef.current);
       singleClickTimerRef.current = null;
     }
     setDrawer(null);
+    await invoke<boolean>("set_player_fullscreen", {
+      fullscreen: false,
+    }).catch(() => {});
     setIsFullscreen(false);
     await closePlayback();
   }, [closePlayback]);
@@ -364,13 +469,23 @@ export const PlayerOverlay: React.FC = () => {
             });
           } else if (inCreditsWindow && nextEpisode) {
             e.preventDefault();
-            void playMedia(nextEpisode, {
-              episodeQueue: activePlayback.episodeQueue,
-              seasons: activePlayback.seasons,
-            });
+            handlePlayQueuedEpisode(nextEpisode);
+          }
+          break;
+        case "PageUp":
+          if (isLiveMode) {
+            e.preventDefault();
+            stepLiveChannel(-1);
+          }
+          break;
+        case "PageDown":
+          if (isLiveMode) {
+            e.preventDefault();
+            stepLiveChannel(1);
           }
           break;
         case "ArrowRight":
+          if (isLiveMode) break;
           e.preventDefault();
           suppressMouseWakeUntilRef.current = performance.now() + 350;
           if (e.repeat) return;
@@ -390,6 +505,7 @@ export const PlayerOverlay: React.FC = () => {
           }, 190);
           break;
         case "ArrowLeft": {
+          if (isLiveMode) break;
           e.preventDefault();
           suppressMouseWakeUntilRef.current = performance.now() + 300;
           const target = Math.max(0, (liveSt?.timePos ?? 0) - 5);
@@ -442,7 +558,7 @@ export const PlayerOverlay: React.FC = () => {
           break;
         case "e":
         case "E":
-          if (hasEpisodeList) {
+          if (hasEpisodeList || isLiveMode) {
             e.preventDefault();
             setDrawer((d) => (d === "episodes" ? null : "episodes"));
           }
@@ -451,10 +567,22 @@ export const PlayerOverlay: React.FC = () => {
           e.preventDefault();
           if (drawer) {
             setDrawer(null);
-          } else if (isFullscreen) {
-            void toggleFullscreen();
           } else {
-            void handleExitPlayer();
+            void invoke<boolean>("get_player_fullscreen")
+              .then((realFs) => {
+                if (realFs || isFullscreen) {
+                  void exitFullscreenExplicit();
+                } else {
+                  void handleExitPlayer();
+                }
+              })
+              .catch(() => {
+                if (isFullscreen) {
+                  void exitFullscreenExplicit();
+                } else {
+                  void handleExitPlayer();
+                }
+              });
           }
           break;
         case "[": {
@@ -509,7 +637,7 @@ export const PlayerOverlay: React.FC = () => {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === "ArrowRight") {
+      if (e.key === "ArrowRight" && !isLiveMode) {
         suppressMouseWakeUntilRef.current = performance.now() + 350;
         if (holdTimerRef.current != null) {
           window.clearTimeout(holdTimerRef.current);
@@ -540,6 +668,7 @@ export const PlayerOverlay: React.FC = () => {
     activePlayback,
     drawer,
     isFullscreen,
+    isLiveMode,
     hasEpisodeList,
     inIntroWindow,
     introRange,
@@ -548,7 +677,10 @@ export const PlayerOverlay: React.FC = () => {
     settings,
     triggerTogglePause,
     toggleFullscreen,
+    exitFullscreenExplicit,
     handleExitPlayer,
+    handlePlayQueuedEpisode,
+    stepLiveChannel,
     flashHudPill,
   ]);
 
@@ -742,10 +874,7 @@ export const PlayerOverlay: React.FC = () => {
           type="button"
           onClick={(e) => {
             e.stopPropagation();
-            void playMedia(nextEpisode, {
-              episodeQueue: activePlayback.episodeQueue,
-              seasons: activePlayback.seasons,
-            });
+            handlePlayQueuedEpisode(nextEpisode);
           }}
           onDoubleClick={(e) => e.stopPropagation()}
           className="glass-capsule absolute bottom-28 right-8 z-30 flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-white/20"
@@ -814,7 +943,17 @@ export const PlayerOverlay: React.FC = () => {
             <span>信息</span>
           </button>
 
-          {!isFullscreen && (
+          {isFullscreen ? (
+            <button
+              type="button"
+              onClick={() => void exitFullscreenExplicit()}
+              className="flex h-7.5 items-center gap-1.5 rounded-full bg-white/10 px-3 text-xs font-medium text-zinc-200 backdrop-blur-md transition-colors hover:bg-white/20 hover:text-white"
+              title="退出全屏 (Esc)"
+            >
+              <Minimize className="h-3.5 w-3.5" />
+              <span>退出全屏</span>
+            </button>
+          ) : (
             <div className="ml-1 flex items-center rounded-full border border-white/[0.08] bg-black/35 p-0.5 backdrop-blur-md">
               <button
                 type="button"
@@ -854,28 +993,88 @@ export const PlayerOverlay: React.FC = () => {
         }`}
       >
         <div className="glass-capsule rounded-2xl px-5 py-3.5">
-          <CustomTimelineScrubber
-            timePos={timePos}
-            duration={duration}
-            bufferedDurationSec={mpvTelemetry?.cacheDurationSec ?? 0}
-            chapters={
-              session.chapters && session.chapters.length > 0
-                ? session.chapters
-                : item.Chapters ?? []
-            }
-            introRange={introRange}
-            onSeekCommit={(targetSec) => {
-              void invoke("mpv_seek", {
-                positionSec: targetSec,
-                relative: false,
-              });
-              void invoke("report_playback_heartbeat", {
-                positionSec: targetSec,
-                isPaused: paused,
-                eventName: "TimeUpdate",
-              });
-            }}
-          />
+          {isLiveMode && liveCtx ? (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-2.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300 ring-1 ring-emerald-400/25">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  LIVE
+                </span>
+                <span className="truncate font-medium text-zinc-100">
+                  {liveCtx.channel.epg
+                    ? `${liveCtx.channel.epg.nowTitle} (${liveCtx.channel.epg.nowStartLabel}-${liveCtx.channel.epg.nowEndLabel})`
+                    : `${liveCtx.channel.group} · 实时直播流`}
+                </span>
+              </div>
+
+              <div className="flex flex-shrink-0 items-center gap-1.5">
+                {liveCtx.channel.sources.length > 1 &&
+                  liveCtx.channel.sources.map((src, sIdx) => (
+                    <button
+                      key={`${src.label}_${sIdx}`}
+                      type="button"
+                      onClick={() =>
+                        void playLiveChannel(
+                          liveCtx.channel,
+                          sIdx,
+                          liveCtx.channelList
+                        )
+                      }
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                        sIdx === liveCtx.sourceIndex
+                          ? "bg-white text-zinc-950"
+                          : "bg-white/[0.07] text-zinc-300 hover:bg-white/[0.15]"
+                      }`}
+                    >
+                      {src.label}
+                    </button>
+                  ))}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void playLiveChannel(
+                      liveCtx.channel,
+                      liveCtx.sourceIndex,
+                      liveCtx.channelList
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-full bg-white/[0.07] px-2.5 py-0.5 text-[11px] text-zinc-300 transition-colors hover:bg-white/[0.15] hover:text-white"
+                  title="重新连接当前直播流"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>重连</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <CustomTimelineScrubber
+              mediaKey={`${activePlayback.mode}_${item.Id}_${session.mediaSourceId}`}
+              timePos={timePos}
+              duration={duration}
+              bufferedDurationSec={mpvTelemetry?.cacheDurationSec ?? 0}
+              videoWidth={mpvTelemetry?.videoWidth}
+              videoHeight={mpvTelemetry?.videoHeight}
+              chapters={
+                session.chapters && session.chapters.length > 0
+                  ? session.chapters
+                  : item.Chapters ?? []
+              }
+              introRange={introRange}
+              trickplay={activePlayback.trickplay}
+              onSeekCommit={(targetSec) => {
+                void invoke("mpv_seek", {
+                  positionSec: targetSec,
+                  relative: false,
+                });
+                void invoke("report_playback_heartbeat", {
+                  positionSec: targetSec,
+                  isPaused: paused,
+                  eventName: "TimeUpdate",
+                });
+              }}
+            />
+          )}
 
           <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
             {/* Left: Volume */}
@@ -913,57 +1112,133 @@ export const PlayerOverlay: React.FC = () => {
 
             {/* Center: Transport */}
             <div className="flex items-center gap-3 justify-self-center">
-              <button
-                type="button"
-                onClick={() =>
-                  void invoke("mpv_seek", { positionSec: -10, relative: true })
-                }
-                className="rounded-full px-2 py-1 text-xs font-medium tabular-nums text-zinc-300 hover:bg-white/10 hover:text-white"
-              >
-                -10s
-              </button>
+              {isLiveMode && liveCtx ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={liveCtx.channelList.length <= 1}
+                    onClick={() => stepLiveChannel(-1)}
+                    className="rounded-full p-2 text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-30"
+                    title="上一频道 (PageUp)"
+                  >
+                    <ChevronUp className="h-4 w-4" />
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => triggerTogglePause()}
-                className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-zinc-950 shadow-md transition-transform hover:scale-105 active:scale-95"
-              >
-                {paused ? (
-                  <Play className="ml-0.5 h-4 w-4 fill-zinc-950" />
-                ) : (
-                  <Pause className="h-4 w-4 fill-zinc-950" />
-                )}
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerTogglePause()}
+                    className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-zinc-950 shadow-md transition-transform hover:scale-105 active:scale-95"
+                  >
+                    {paused ? (
+                      <Play className="ml-0.5 h-4 w-4 fill-zinc-950" />
+                    ) : (
+                      <Pause className="h-4 w-4 fill-zinc-950" />
+                    )}
+                  </button>
 
-              <button
-                type="button"
-                onClick={() =>
-                  void invoke("mpv_seek", { positionSec: 10, relative: true })
-                }
-                className="rounded-full px-2 py-1 text-xs font-medium tabular-nums text-zinc-300 hover:bg-white/10 hover:text-white"
-              >
-                +10s
-              </button>
+                  <button
+                    type="button"
+                    disabled={liveCtx.channelList.length <= 1}
+                    onClick={() => stepLiveChannel(1)}
+                    className="rounded-full p-2 text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-30"
+                    title="下一频道 (PageDown)"
+                  >
+                    <ChevronDown className="h-4 w-4" />
+                  </button>
 
-              {nextEpisode && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void playMedia(nextEpisode, {
-                      episodeQueue: activePlayback.episodeQueue,
-                      seasons: activePlayback.seasons,
-                    })
-                  }
-                  className="rounded-full p-1.5 text-zinc-300 hover:bg-white/10 hover:text-white"
-                  title={`下一集：${nextEpisode.Name}`}
-                >
-                  <SkipForward className="h-4 w-4" />
-                </button>
+                  {liveCtx.channel.subscriptionId !== "direct" && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void toggleIptvFavorite(liveCtx.channel.id)
+                      }
+                      className="rounded-full p-2 text-zinc-300 hover:bg-white/10 hover:text-white"
+                      title={
+                        liveCtx.channel.isFavorite ? "取消收藏频道" : "收藏频道"
+                      }
+                    >
+                      <Heart
+                        className={`h-4 w-4 ${
+                          liveCtx.channel.isFavorite ? "fill-white" : ""
+                        }`}
+                      />
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("mpv_seek", {
+                        positionSec: -10,
+                        relative: true,
+                      })
+                    }
+                    className="rounded-full px-2 py-1 text-xs font-medium tabular-nums text-zinc-300 hover:bg-white/10 hover:text-white"
+                  >
+                    -10s
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => triggerTogglePause()}
+                    className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-zinc-950 shadow-md transition-transform hover:scale-105 active:scale-95"
+                  >
+                    {paused ? (
+                      <Play className="ml-0.5 h-4 w-4 fill-zinc-950" />
+                    ) : (
+                      <Pause className="h-4 w-4 fill-zinc-950" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("mpv_seek", {
+                        positionSec: 10,
+                        relative: true,
+                      })
+                    }
+                    className="rounded-full px-2 py-1 text-xs font-medium tabular-nums text-zinc-300 hover:bg-white/10 hover:text-white"
+                  >
+                    +10s
+                  </button>
+
+                  {nextEpisode && (
+                    <button
+                      type="button"
+                      onClick={() => handlePlayQueuedEpisode(nextEpisode)}
+                      className="rounded-full p-1.5 text-zinc-300 hover:bg-white/10 hover:text-white"
+                      title={`下一集：${nextEpisode.Name}`}
+                    >
+                      <SkipForward className="h-4 w-4" />
+                    </button>
+                  )}
+                </>
               )}
             </div>
 
             {/* Right: Feature Controls */}
             <div className="flex items-center gap-1 justify-self-end">
+              {isLiveMode && liveCtx && liveCtx.channelList.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDrawer(drawer === "episodes" ? null : "episodes")
+                  }
+                  className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    drawer === "episodes"
+                      ? "bg-white text-zinc-950"
+                      : "text-zinc-300 hover:bg-white/10 hover:text-white"
+                  }`}
+                  title="频道列表 (E)"
+                >
+                  <Radio className="h-3.5 w-3.5" />
+                  <span className="hidden md:inline">频道</span>
+                </button>
+              )}
+
               {hasEpisodeList && (
                 <button
                   type="button"
@@ -982,39 +1257,43 @@ export const PlayerOverlay: React.FC = () => {
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={() =>
-                  setDrawer(drawer === "danmaku" ? null : "danmaku")
-                }
-                className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  drawer === "danmaku"
-                    ? "bg-white text-zinc-950"
-                    : settings.danmakuEnabled
-                    ? "bg-white/14 text-white hover:bg-white/20"
-                    : "text-zinc-500 hover:bg-white/10 hover:text-zinc-300"
-                }`}
-                title="弹幕 (D)"
-              >
-                <MessageSquareText className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">弹幕</span>
-              </button>
+              {!isLiveMode && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDrawer(drawer === "danmaku" ? null : "danmaku")
+                  }
+                  className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    drawer === "danmaku"
+                      ? "bg-white text-zinc-950"
+                      : settings.danmakuEnabled
+                      ? "bg-white/14 text-white hover:bg-white/20"
+                      : "text-zinc-500 hover:bg-white/10 hover:text-zinc-300"
+                  }`}
+                  title="弹幕 (D)"
+                >
+                  <MessageSquareText className="h-3.5 w-3.5" />
+                  <span className="hidden md:inline">弹幕</span>
+                </button>
+              )}
 
-              <button
-                type="button"
-                onClick={() =>
-                  setDrawer(drawer === "subtitles" ? null : "subtitles")
-                }
-                className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  drawer === "subtitles"
-                    ? "bg-white text-zinc-950"
-                    : "text-zinc-300 hover:bg-white/10 hover:text-white"
-                }`}
-                title="字幕"
-              >
-                <Captions className="h-4 w-4" />
-                <span className="hidden md:inline">字幕</span>
-              </button>
+              {!isLiveMode && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDrawer(drawer === "subtitles" ? null : "subtitles")
+                  }
+                  className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    drawer === "subtitles"
+                      ? "bg-white text-zinc-950"
+                      : "text-zinc-300 hover:bg-white/10 hover:text-white"
+                  }`}
+                  title="字幕"
+                >
+                  <Captions className="h-4 w-4" />
+                  <span className="hidden md:inline">字幕</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1029,18 +1308,22 @@ export const PlayerOverlay: React.FC = () => {
                 <Headphones className="h-3.5 w-3.5" />
               </button>
 
-              <button
-                type="button"
-                onClick={() => setDrawer(drawer === "source" ? null : "source")}
-                className={`flex w-[64px] items-center justify-center rounded-full py-1.5 text-xs font-medium tabular-nums transition-colors ${
-                  drawer === "source"
-                    ? "bg-white text-zinc-950"
-                    : "text-zinc-300 hover:bg-white/10 hover:text-white"
-                }`}
-                title="倍速与版本"
-              >
-                <span>{speedBadgeText}</span>
-              </button>
+              {!isLiveMode && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDrawer(drawer === "source" ? null : "source")
+                  }
+                  className={`flex w-[64px] items-center justify-center rounded-full py-1.5 text-xs font-medium tabular-nums transition-colors ${
+                    drawer === "source"
+                      ? "bg-white text-zinc-950"
+                      : "text-zinc-300 hover:bg-white/10 hover:text-white"
+                  }`}
+                  title="倍速与版本"
+                >
+                  <span>{speedBadgeText}</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1071,7 +1354,9 @@ export const PlayerOverlay: React.FC = () => {
           <div className="mb-3 flex items-center justify-between border-b border-white/[0.07] pb-2.5">
             <h3 className="text-[13px] font-semibold text-white">
               {drawer === "episodes" &&
-                `选集 (${activePlayback.episodeQueue.length})`}
+                (isLiveMode && liveCtx
+                  ? `频道列表 (${liveCtx.channelList.length})`
+                  : `选集 (${visibleEpisodeQueue.length})`)}
               {drawer === "subtitles" && "字幕"}
               {drawer === "audio" && "音频"}
               {drawer === "danmaku" && "弹幕"}
@@ -1087,8 +1372,94 @@ export const PlayerOverlay: React.FC = () => {
           </div>
 
           <div className="flex-1 space-y-3.5 overflow-y-auto pr-1 text-xs no-scrollbar">
-            {/* EPISODES */}
-            {drawer === "episodes" && (
+            {/* EPISODES OR LIVE CHANNELS */}
+            {drawer === "episodes" && isLiveMode && liveCtx && (
+              <>
+                {(() => {
+                  const groups = Array.from(
+                    new Set(liveCtx.channelList.map((c) => c.group))
+                  );
+                  const visibleChannels = liveCtx.channelList.filter(
+                    (c) =>
+                      liveGroupFilter === "__all" || c.group === liveGroupFilter
+                  );
+                  return (
+                    <>
+                      {groups.length > 1 && (
+                        <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                          <button
+                            type="button"
+                            onClick={() => setLiveGroupFilter("__all")}
+                            className={`flex-shrink-0 rounded-full px-3 py-1 text-[11px] font-medium ${
+                              liveGroupFilter === "__all"
+                                ? "bg-white text-zinc-950"
+                                : "bg-white/[0.06] text-zinc-300 hover:bg-white/12"
+                            }`}
+                          >
+                            全部
+                          </button>
+                          {groups.map((g) => (
+                            <button
+                              key={g}
+                              type="button"
+                              onClick={() => setLiveGroupFilter(g)}
+                              className={`flex-shrink-0 rounded-full px-3 py-1 text-[11px] font-medium ${
+                                liveGroupFilter === g
+                                  ? "bg-white text-zinc-950"
+                                  : "bg-white/[0.06] text-zinc-300 hover:bg-white/12"
+                              }`}
+                            >
+                              {g}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="space-y-1">
+                        {visibleChannels.map((ch) => {
+                          const isCurr = ch.id === liveCtx.channel.id;
+                          return (
+                            <button
+                              key={ch.id}
+                              ref={isCurr ? activeEpisodeRef : null}
+                              type="button"
+                              onClick={() => {
+                                if (!isCurr) {
+                                  void playLiveChannel(
+                                    ch,
+                                    0,
+                                    liveCtx.channelList
+                                  );
+                                }
+                              }}
+                              className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left transition-colors ${
+                                isCurr
+                                  ? "bg-white/[0.14] text-white ring-1 ring-white/25"
+                                  : "bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]"
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-medium">
+                                  {ch.name}
+                                </div>
+                                <div className="mt-0.5 truncate text-[10.5px] text-zinc-500">
+                                  {ch.epg ? ch.epg.nowTitle : ch.group}
+                                </div>
+                              </div>
+                              {isCurr && (
+                                <span className="h-2 w-2 flex-shrink-0 rounded-full bg-emerald-400" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  );
+                })()}
+              </>
+            )}
+
+            {drawer === "episodes" && !isLiveMode && (
               <>
                 {activePlayback.seasons.length > 1 && (
                   <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
@@ -1117,23 +1488,26 @@ export const PlayerOverlay: React.FC = () => {
                   <div className="flex h-40 items-center justify-center">
                     <Loader2 className="h-5 w-5 animate-spin text-zinc-500" />
                   </div>
-                ) : activePlayback.episodeQueue.length === 0 ? (
+                ) : visibleEpisodeQueue.length === 0 ? (
                   <div className="py-12 text-center text-zinc-500">
                     暂无剧集
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {activePlayback.episodeQueue.map((ep) => {
+                    {visibleEpisodeQueue.map((ep) => {
                       const isCurrent = ep.Id === item.Id;
-                      const thumb = ep.ImageTags?.Primary
-                        ? embyImageUrl(
-                            activePlayback.serverId,
-                            ep.Id,
-                            "Primary",
-                            ep.ImageTags.Primary,
-                            320
-                          )
-                        : resolveBackdropUrl(activePlayback.serverId, ep, 320);
+                      const isServerMode = activePlayback.mode === "server";
+                      const thumb = isServerMode
+                        ? ep.ImageTags?.Primary
+                          ? embyImageUrl(
+                              activePlayback.serverId,
+                              ep.Id,
+                              "Primary",
+                              ep.ImageTags.Primary,
+                              320
+                            )
+                          : resolveBackdropUrl(activePlayback.serverId, ep, 320)
+                        : activePlayback.externalGroup?.backdropUrl ?? null;
                       const epPct =
                         ep.UserData?.PlaybackPositionTicks && ep.RunTimeTicks
                           ? Math.min(
@@ -1151,10 +1525,7 @@ export const PlayerOverlay: React.FC = () => {
                           type="button"
                           onClick={() => {
                             if (!isCurrent) {
-                              void playMedia(ep, {
-                                episodeQueue: activePlayback.episodeQueue,
-                                seasons: activePlayback.seasons,
-                              });
+                              handlePlayQueuedEpisode(ep);
                             }
                           }}
                           className={`flex w-full items-center gap-3 rounded-xl p-2 text-left transition-colors ${
@@ -1316,6 +1687,72 @@ export const PlayerOverlay: React.FC = () => {
                     >
                       +0.2s
                     </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 rounded-xl bg-white/[0.04] p-3">
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-zinc-400">
+                      <span>HDR 字幕亮度</span>
+                      <span className="font-mono text-zinc-200">
+                        {settings.hdrSubtitlePeakNits} nits
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {[80, 120, 150, 203].map((nits) => (
+                        <button
+                          key={nits}
+                          type="button"
+                          onClick={() =>
+                            void updateSettings({ hdrSubtitlePeakNits: nits })
+                          }
+                          className={`rounded-md py-1 text-[11px] font-medium tabular-nums ${
+                            settings.hdrSubtitlePeakNits === nits
+                              ? "bg-white text-zinc-950"
+                              : "bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]"
+                          }`}
+                        >
+                          {nits}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between border-t border-white/[0.06] pt-2">
+                    <span className="text-zinc-400">PGS 图形字幕柔化</span>
+                    <DrawerSwitch
+                      checked={settings.pgsHdrGrayDimming}
+                      onChange={(v) =>
+                        void updateSettings({ pgsHdrGrayDimming: v })
+                      }
+                    />
+                  </div>
+
+                  <div className="border-t border-white/[0.06] pt-2">
+                    <div className="mb-1.5 flex items-center justify-between text-zinc-400">
+                      <span>字幕缩放</span>
+                      <span className="font-mono text-zinc-200">
+                        {Math.round(settings.subtitleScale * 100)}%
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {[0.8, 1.0, 1.15, 1.3].map((sc) => (
+                        <button
+                          key={sc}
+                          type="button"
+                          onClick={() =>
+                            void updateSettings({ subtitleScale: sc })
+                          }
+                          className={`rounded-md py-1 text-[11px] font-medium tabular-nums ${
+                            Math.abs(settings.subtitleScale - sc) < 0.02
+                              ? "bg-white text-zinc-950"
+                              : "bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]"
+                          }`}
+                        >
+                          {Math.round(sc * 100)}%
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 

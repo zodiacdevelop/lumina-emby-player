@@ -8,6 +8,9 @@ export const AddServerModal: React.FC = () => {
     useAppStore();
 
   const [name, setName] = useState("");
+  const [serverType, setServerType] = useState<"auto" | "emby" | "jellyfin">(
+    "auto"
+  );
   const [primaryUrl, setPrimaryUrl] = useState("");
   const [extraRoutes, setExtraRoutes] = useState<
     { label: string; url: string }[]
@@ -36,6 +39,7 @@ export const AddServerModal: React.FC = () => {
       await loginServer({
         name: name.trim(),
         primaryUrl: primaryUrl.trim(),
+        serverType,
         extraRoutes,
         username: username.trim(),
         password,
@@ -62,22 +66,45 @@ export const AddServerModal: React.FC = () => {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
       <div className="surface-modal relative w-full max-w-md rounded-2xl p-6">
-        {servers.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setShowAddServerModal(false)}
-            className="absolute right-4 top-4 rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-white/[0.06] hover:text-zinc-200"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => setShowAddServerModal(false)}
+          className="absolute right-4 top-4 rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-white/[0.06] hover:text-zinc-200"
+        >
+          <X className="h-4 w-4" />
+        </button>
 
         <h2 className="text-base font-semibold text-white">添加媒体服务器</h2>
         <p className="mt-1 text-xs text-zinc-400">
-          输入 Emby 服务器地址与账号以建立直连会话
+          支持 Emby 与 Jellyfin 服务端免转码直连
         </p>
 
         <form onSubmit={handleSubmit} className="mt-5 space-y-3.5">
+          <div>
+            <div className="mb-1.5 text-xs text-zinc-400">服务端类型</div>
+            <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/40 p-1">
+              {(
+                [
+                  { id: "auto", label: "自动识别" },
+                  { id: "emby", label: "Emby" },
+                  { id: "jellyfin", label: "Jellyfin" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setServerType(opt.id)}
+                  className={`rounded-lg py-1.5 text-[11.5px] font-medium transition-colors ${
+                    serverType === opt.id
+                      ? "bg-white/15 text-white"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <div>
             <label className="mb-1.5 block text-xs text-zinc-400">
               服务器地址
@@ -234,15 +261,13 @@ export const AddServerModal: React.FC = () => {
           )}
 
           <div className="flex items-center justify-end gap-2 pt-2">
-            {servers.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowAddServerModal(false)}
-                className="rounded-lg px-3.5 py-2 text-xs font-medium text-zinc-400 hover:bg-white/5 hover:text-white"
-              >
-                取消
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setShowAddServerModal(false)}
+              className="rounded-lg px-3.5 py-2 text-xs font-medium text-zinc-400 hover:bg-white/5 hover:text-white"
+            >
+              取消
+            </button>
             <button
               type="submit"
               disabled={submitting}

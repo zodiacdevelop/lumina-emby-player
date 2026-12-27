@@ -2,8 +2,11 @@ import React from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ChevronLeft,
+  Download,
   Film,
   Folder,
+  FolderOpen,
+  HardDrive,
   Heart,
   Home,
   Layers,
@@ -13,6 +16,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Radio,
   Search,
   Settings,
   Tv,
@@ -26,6 +30,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
   const {
     servers,
     activeServerId,
+    downloads,
     currentRoute,
     historyStack,
     sidebarCollapsed,
@@ -37,7 +42,12 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
     setShowRouteSwitcherModal,
     setShowSearchModal,
     switchServer,
+    openAndPlayLocalVideo,
   } = useAppStore();
+
+  const activeDownloadingCount = downloads.filter(
+    (d) => d.status === "downloading" || d.status === "queued"
+  ).length;
 
   const activeServer = servers.find((s) => s.id === activeServerId) ?? null;
   const activeRoute = activeServer?.routes.find(
@@ -132,8 +142,15 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
                     />
                     {!sidebarCollapsed && (
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[12.5px] font-medium">
-                          {srv.name}
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[12.5px] font-medium">
+                            {srv.name}
+                          </span>
+                          {srv.serverType === "jellyfin" && (
+                            <span className="flex-shrink-0 rounded border border-white/12 px-1 text-[9.5px] text-zinc-400">
+                              JF
+                            </span>
+                          )}
                         </div>
                         <div className="truncate text-[10.5px] text-zinc-500">
                           {activeRoute && isActive
@@ -183,12 +200,42 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
               active={currentRoute.kind === "home"}
               onClick={() => navigate({ kind: "home" })}
             />
+            {servers.length > 0 && (
+              <SidebarNavItem
+                icon={<Heart className="h-4 w-4 stroke-[1.75]" />}
+                label="收藏"
+                collapsed={sidebarCollapsed}
+                active={currentRoute.kind === "favorites"}
+                onClick={() => navigate({ kind: "favorites" })}
+              />
+            )}
             <SidebarNavItem
-              icon={<Heart className="h-4 w-4 stroke-[1.75]" />}
-              label="收藏"
+              icon={<HardDrive className="h-4 w-4 stroke-[1.75]" />}
+              label="挂载影库"
               collapsed={sidebarCollapsed}
-              active={currentRoute.kind === "favorites"}
-              onClick={() => navigate({ kind: "favorites" })}
+              active={
+                currentRoute.kind === "sources" ||
+                currentRoute.kind === "sourceDetail"
+              }
+              onClick={() => navigate({ kind: "sources" })}
+            />
+            <SidebarNavItem
+              icon={<Radio className="h-4 w-4 stroke-[1.75]" />}
+              label="电视直播"
+              collapsed={sidebarCollapsed}
+              active={currentRoute.kind === "livetv"}
+              onClick={() => navigate({ kind: "livetv" })}
+            />
+            <SidebarNavItem
+              icon={<Download className="h-4 w-4 stroke-[1.75]" />}
+              label={
+                activeDownloadingCount > 0
+                  ? `本地与缓存 (${activeDownloadingCount})`
+                  : "本地与缓存"
+              }
+              collapsed={sidebarCollapsed}
+              active={currentRoute.kind === "downloads"}
+              onClick={() => navigate({ kind: "downloads" })}
             />
           </nav>
 
@@ -239,6 +286,13 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
 
         {/* Bottom Footer Actions */}
         <div className="space-y-0.5 border-t border-white/[0.045] p-2.5">
+          <SidebarNavItem
+            icon={<FolderOpen className="h-4 w-4 stroke-[1.75]" />}
+            label="打开本地视频"
+            collapsed={sidebarCollapsed}
+            active={false}
+            onClick={() => void openAndPlayLocalVideo()}
+          />
           {servers.length > 0 && (
             <SidebarNavItem
               icon={<Plus className="h-4 w-4 stroke-[1.75]" />}

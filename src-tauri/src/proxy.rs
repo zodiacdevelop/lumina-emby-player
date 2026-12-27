@@ -50,6 +50,7 @@ struct SystemProxySnapshot {
 struct StreamSession {
     original_url: String,
     user_agent: String,
+    auth_header: Option<String>,
     cached_final_url: Option<(String, Instant)>,
 }
 
@@ -177,6 +178,16 @@ impl ProxyManager {
         user_agent: String,
         container_ext: Option<&str>,
     ) -> String {
+        self.register_authenticated_stream(upstream_url, user_agent, None, container_ext)
+    }
+
+    pub fn register_authenticated_stream(
+        &self,
+        upstream_url: String,
+        user_agent: String,
+        auth_header: Option<String>,
+        container_ext: Option<&str>,
+    ) -> String {
         let token = Uuid::new_v4().simple().to_string();
         let ext = container_ext
             .filter(|e| !e.trim().is_empty())
@@ -184,8 +195,7 @@ impl ProxyManager {
 
         {
             let mut map = self.sessions.write();
-            // Keep at most 16 recent sessions to avoid unbounded growth
-            if map.len() >= 16 {
+            if map.len() >= 24 {
                 map.clear();
             }
             map.insert(
@@ -193,6 +203,7 @@ impl ProxyManager {
                 StreamSession {
                     original_url: upstream_url,
                     user_agent,
+                    auth_header,
                     cached_final_url: None,
                 },
             );
@@ -202,6 +213,32 @@ impl ProxyManager {
             "http://127.0.0.1:{}/stream/{}/video.{}",
             self.local_port, token, ext
         )
+    }
+
+    /// Opens a long-lived binary HTTP stream (no total body timeout) following up to 8 302 hops,
+    /// stripping Basic/Bearer auth when redirected across hosts (e.g. Alist -> Cloud Drive CDN).
+    pub async fn open_binary_download_stream(
+        &self,
+        start_url: &str,
+        user_agent: &str,
+        auth_header: Option<&str>,
+        start_byte: u64,
+    ) -> Result<reqwest::Response, String> {
+        let range_val = if start_byte > 0 {
+            Some(format!("bytes={start_byte}-"))
+        } else {
+            None
+        };
+        fetch_with_manual_redirects(
+            self,
+            None,
+            start_url,
+            user_agent,
+            auth_header,
+            range_val.as_deref(),
+            "GET",
+        )
+        .await
     }
 }
 
@@ -467,17 +504,22 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
 
     let mut upstream_resp = fetch_with_manual_redirects(
         mgr,
-        token,
+        Some(token),
         cached_url
             .as_deref()
             .unwrap_or(session.original_url.as_str()),
         &session.user_agent,
+        if cached_url.is_some() {
+            None
+        } else {
+            session.auth_header.as_deref()
+        },
         range_header.as_deref(),
         &method,
     )
     .await;
 
-    // Self-healing fallback: if cached 302 CDN link expired (401/403/410), re-resolve from Emby original_url
+    // Self-healing fallback: if cached 302 CDN link expired (401/403/410), re-resolve from original_url
     if cached_url.is_some() {
         let should_refresh = match &upstream_resp {
             Ok(r) => matches!(r.status().as_u16(), 401 | 403 | 410),
@@ -489,9 +531,10 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
             }
             upstream_resp = fetch_with_manual_redirects(
                 mgr,
-                token,
+                Some(token),
                 &session.original_url,
                 &session.user_agent,
+                session.auth_header.as_deref(),
                 range_header.as_deref(),
                 &method,
             )
@@ -562,14 +605,16 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
 
 async fn fetch_with_manual_redirects(
     mgr: &ProxyManager,
-    token: &str,
+    token: Option<&str>,
     start_url: &str,
     user_agent: &str,
+    initial_auth_header: Option<&str>,
     range: Option<&str>,
     method: &str,
 ) -> Result<reqwest::Response, String> {
-    let mut current_url =
-        Url::parse(start_url).map_err(|e| format!("Invalid stream URL: {e}"))?;
+    let origin_url = Url::parse(start_url).map_err(|e| format!("Invalid stream URL: {e}"))?;
+    let origin_host = origin_url.host_str().unwrap_or("").to_ascii_lowercase();
+    let mut current_url = origin_url;
 
     for _hop in 0..8 {
         let mut headers = HeaderMap::new();
@@ -580,6 +625,15 @@ async fn fetch_with_manual_redirects(
         if let Some(r) = range {
             if let Ok(rv) = HeaderValue::from_str(r) {
                 headers.insert(RANGE, rv);
+            }
+        }
+        // Only send WebDAV Basic/Bearer Authorization to the origin host; strip on cross-host 302 redirects (e.g. Alist -> OSS/S3 CDN)
+        if let Some(auth_val) = initial_auth_header {
+            let curr_host = current_url.host_str().unwrap_or("").to_ascii_lowercase();
+            if curr_host == origin_host {
+                if let Ok(av) = HeaderValue::from_str(auth_val) {
+                    headers.insert(reqwest::header::AUTHORIZATION, av);
+                }
             }
         }
 
@@ -602,9 +656,14 @@ async fn fetch_with_manual_redirects(
                     .or_else(|_| Url::parse(loc))
                     .map_err(|e| format!("无效的 302 重定向地址: {e}"))?;
 
-                // Cache resolved 302 CDN URL so subsequent Range seeks go straight to CDN via proxy
-                if let Some(sess) = mgr.sessions.write().get_mut(token) {
-                    sess.cached_final_url = Some((next_url.to_string(), Instant::now()));
+                if let Some(tok) = token {
+                    let next_host = next_url.host_str().unwrap_or("").to_ascii_lowercase();
+                    // Only cache cross-host CDN redirect URLs when auth is no longer needed
+                    if initial_auth_header.is_none() || next_host != origin_host {
+                        if let Some(sess) = mgr.sessions.write().get_mut(tok) {
+                            sess.cached_final_url = Some((next_url.to_string(), Instant::now()));
+                        }
+                    }
                 }
                 current_url = next_url;
                 continue;

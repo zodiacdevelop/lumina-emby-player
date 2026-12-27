@@ -17,6 +17,7 @@ export interface PublicServerProfile {
   id: string;
   name: string;
   serverSystemName?: string | null;
+  serverType?: "emby" | "jellyfin" | string;
   routes: ServerRoute[];
   activeRouteId: string;
   username: string;
@@ -53,6 +54,9 @@ export interface PlayerSettings {
   bufferSizeMb: number;
   skipIntroMode: "auto" | "button" | "off";
   holdSpeedMultiplier: number;
+  hdrSubtitlePeakNits: number;
+  pgsHdrGrayDimming: boolean;
+  subtitleScale: number;
   danmakuEnabled: boolean;
   danmakuOpacity: number;
   danmakuArea: number;
@@ -60,6 +64,7 @@ export interface PlayerSettings {
   danmakuSpeed: number;
   danmakuOffsetSec: number;
   assrtApiToken?: string | null;
+  tmdbApiKey?: string | null;
 }
 
 export interface MonitorHdrInfo {
@@ -71,12 +76,177 @@ export interface MonitorHdrInfo {
   colorSpaceLabel: string;
 }
 
+export interface LocalPlaybackRecord {
+  filePath: string;
+  fileName: string;
+  fileSize: number;
+  positionSec: number;
+  durationSec: number;
+  lastPlayedMs: number;
+}
+
+export interface LocalPlaybackLaunchResult {
+  filePath: string;
+  fileName: string;
+  fileSize: number;
+  startPositionSec: number;
+  localHistory: LocalPlaybackRecord[];
+}
+
+export type TrickplayMeta =
+  | {
+      kind: "bif";
+      cacheKey: string;
+      frameCount: number;
+      timestampsSec: number[];
+    }
+  | {
+      kind: "tileGrid";
+      serverId: string;
+      itemId: string;
+      mediaSourceId: string;
+      width: number;
+      height: number;
+      tileWidth: number;
+      tileHeight: number;
+      thumbnailCount: number;
+      intervalMs: number;
+    }
+  | {
+      kind: "none";
+    };
+
+export interface DownloadTask {
+  id: string;
+  serverId: string;
+  itemId: string;
+  mediaSourceId: string;
+  title: string;
+  subtitleLabel?: string | null;
+  itemSnapshot: EmbyMediaItem;
+  container: string;
+  localFilePath: string;
+  externalSubtitlePaths: string[];
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  status: "queued" | "downloading" | "paused" | "completed" | "failed" | string;
+  errorMsg?: string | null;
+  createdAtMs: number;
+}
+
+export interface LiveSubscription {
+  id: string;
+  name: string;
+  kind: "url" | "file" | "emby_livetv" | string;
+  sourceUrlOrPath: string;
+  epgUrl?: string | null;
+  channelCount: number;
+  updatedAtMs: number;
+}
+
+export interface LiveChannelSource {
+  label: string;
+  url: string;
+  userAgent?: string | null;
+  referrer?: string | null;
+  isIpv6: boolean;
+  isLan: boolean;
+}
+
+export interface LiveEpgNowNext {
+  nowTitle: string;
+  nowStartLabel: string;
+  nowEndLabel: string;
+  progressPct: number;
+  nextTitle?: string | null;
+  nextStartLabel?: string | null;
+}
+
+export interface LiveChannel {
+  id: string;
+  subscriptionId: string;
+  name: string;
+  group: string;
+  logoUrl?: string | null;
+  tvgId?: string | null;
+  tvgName?: string | null;
+  sources: LiveChannelSource[];
+  isFavorite: boolean;
+  epg?: LiveEpgNowNext | null;
+}
+
+export interface LiveTvStatePayload {
+  subscriptions: LiveSubscription[];
+  channels: LiveChannel[];
+  groups: string[];
+}
+
+export interface ExternalStorageSource {
+  id: string;
+  name: string;
+  kind: "webdav" | "local_or_smb" | string;
+  endpoint: string;
+  username?: string | null;
+  itemCount: number;
+  lastScannedMs: number;
+}
+
+export interface ScrapedEpisodeItem {
+  id: string;
+  title: string;
+  fileName: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  streamTarget: string;
+  fileSize: number;
+  siblingSubtitles: string[];
+  badges: string[];
+  positionSec: number;
+  durationSec: number;
+}
+
+export interface ScrapedMediaGroup {
+  id: string;
+  sourceId: string;
+  sourceName: string;
+  mediaType: "movie" | "tv" | string;
+  cleanQueryTitle: string;
+  title: string;
+  originalTitle?: string | null;
+  year?: number | null;
+  overview?: string | null;
+  rating?: number | null;
+  posterUrl?: string | null;
+  backdropUrl?: string | null;
+  tmdbId?: number | null;
+  badges: string[];
+  episodes: ScrapedEpisodeItem[];
+  updatedAtMs: number;
+}
+
+export interface ExternalSourcesPayload {
+  sources: ExternalStorageSource[];
+  groups: ScrapedMediaGroup[];
+}
+
+export interface ExternalPlaybackLaunchResult {
+  group: ScrapedMediaGroup;
+  episode: ScrapedEpisodeItem;
+  streamUrlOrPath: string;
+  startPositionSec: number;
+}
+
 export interface BootstrapPayload {
   servers: PublicServerProfile[];
   activeServerId?: string | null;
   settings: PlayerSettings;
   proxyStatus: ProxyStatusInfo;
   seriesSkipRules: Record<string, SeriesSkipRule>;
+  localHistory: LocalPlaybackRecord[];
+  downloads: DownloadTask[];
+  pendingSyncCount: number;
+  startupVideoPath?: string | null;
   mpvAvailable: boolean;
   mpvDllPath?: string | null;
   monitorHdr: MonitorHdrInfo;

@@ -93,6 +93,9 @@ pub struct EmbyServerProfile {
     pub id: String,
     pub name: String,
     pub server_system_name: Option<String>,
+    /// "emby" | "jellyfin"
+    #[serde(default = "default_server_type")]
+    pub server_type: String,
     pub routes: Vec<ServerRoute>,
     pub active_route_id: String,
     pub username: String,
@@ -102,7 +105,19 @@ pub struct EmbyServerProfile {
     pub identity: ClientIdentityConfig,
 }
 
+fn default_server_type() -> String {
+    "emby".to_string()
+}
+
 impl EmbyServerProfile {
+    pub fn api_prefix(&self) -> &'static str {
+        if self.server_type.eq_ignore_ascii_case("jellyfin") {
+            ""
+        } else {
+            "/emby"
+        }
+    }
+
     pub fn active_url(&self) -> String {
         self.routes
             .iter()
@@ -124,6 +139,7 @@ pub struct PublicServerProfile {
     pub id: String,
     pub name: String,
     pub server_system_name: Option<String>,
+    pub server_type: String,
     pub routes: Vec<ServerRoute>,
     pub active_route_id: String,
     pub username: String,
@@ -137,6 +153,7 @@ impl From<&EmbyServerProfile> for PublicServerProfile {
             id: p.id.clone(),
             name: p.name.clone(),
             server_system_name: p.server_system_name.clone(),
+            server_type: p.server_type.clone(),
             routes: p.routes.clone(),
             active_route_id: p.active_route_id.clone(),
             username: p.username.clone(),
@@ -151,6 +168,17 @@ impl From<&EmbyServerProfile> for PublicServerProfile {
 pub struct SeriesSkipRule {
     pub intro_skip_sec: u32,
     pub outro_skip_sec: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPlaybackRecord {
+    pub file_path: String,
+    pub file_name: String,
+    pub file_size: u64,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub last_played_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +199,15 @@ pub struct PlayerSettings {
     /// "auto" | "button" | "off"
     pub skip_intro_mode: String,
     pub hold_speed_multiplier: f64,
+    /// HDR subtitle peak luminance in nits (80..300) — tames blinding PGS/ASS white levels
+    #[serde(default = "default_hdr_sub_peak_nits")]
+    pub hdr_subtitle_peak_nits: u32,
+    /// Monochrome de-tint / luminance clamp for graphic bitmap subtitles (PGS/VobSub) in HDR
+    #[serde(default = "default_true_flag")]
+    pub pgs_hdr_gray_dimming: bool,
+    /// Global subtitle scale (0.70..1.40) applied to text & graphic subtitles
+    #[serde(default = "default_subtitle_scale")]
+    pub subtitle_scale: f64,
     pub danmaku_enabled: bool,
     pub danmaku_opacity: f64,
     pub danmaku_area: f64,
@@ -178,6 +215,8 @@ pub struct PlayerSettings {
     pub danmaku_speed: f64,
     pub danmaku_offset_sec: f64,
     pub assrt_api_token: Option<String>,
+    #[serde(default)]
+    pub tmdb_api_key: Option<String>,
 }
 
 fn default_proxy_mode() -> String {
@@ -186,6 +225,18 @@ fn default_proxy_mode() -> String {
 
 fn default_custom_proxy_url() -> String {
     "http://127.0.0.1:7897".to_string()
+}
+
+fn default_hdr_sub_peak_nits() -> u32 {
+    150
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_subtitle_scale() -> f64 {
+    1.0
 }
 
 impl Default for PlayerSettings {
@@ -200,6 +251,9 @@ impl Default for PlayerSettings {
             buffer_size_mb: 256,
             skip_intro_mode: "button".to_string(),
             hold_speed_multiplier: 2.5,
+            hdr_subtitle_peak_nits: default_hdr_sub_peak_nits(),
+            pgs_hdr_gray_dimming: true,
+            subtitle_scale: 1.0,
             danmaku_enabled: true,
             danmaku_opacity: 0.82,
             danmaku_area: 0.5,
@@ -207,6 +261,7 @@ impl Default for PlayerSettings {
             danmaku_speed: 1.0,
             danmaku_offset_sec: 0.0,
             assrt_api_token: None,
+            tmdb_api_key: None,
         }
     }
 }
@@ -219,6 +274,8 @@ pub struct PersistedConfig {
     pub servers: Vec<EmbyServerProfile>,
     pub settings: PlayerSettings,
     pub series_skip_rules: HashMap<String, SeriesSkipRule>,
+    #[serde(default)]
+    pub local_history: Vec<LocalPlaybackRecord>,
 }
 
 impl Default for PersistedConfig {
@@ -229,12 +286,15 @@ impl Default for PersistedConfig {
             servers: Vec::new(),
             settings: PlayerSettings::default(),
             series_skip_rules: HashMap::new(),
+            local_history: Vec::new(),
         }
     }
 }
 
 pub struct StorageManager {
     config_path: PathBuf,
+    pub app_data_dir: PathBuf,
+    pub app_cache_dir: PathBuf,
     pub image_cache_dir: PathBuf,
     pub sub_cache_dir: PathBuf,
     pub config: RwLock<PersistedConfig>,
@@ -260,6 +320,8 @@ impl StorageManager {
         let config = loaded.unwrap_or_default();
         let mgr = Self {
             config_path,
+            app_data_dir,
+            app_cache_dir,
             image_cache_dir,
             sub_cache_dir,
             config: RwLock::new(config),
@@ -310,6 +372,83 @@ impl StorageManager {
             let _ = fs::remove_dir_all(&self.image_cache_dir);
         }
         fs::create_dir_all(&self.image_cache_dir).map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_local_history(
+        &self,
+        file_path: &str,
+        position_sec: f64,
+        duration_sec: f64,
+    ) -> Vec<LocalPlaybackRecord> {
+        let file_name = Path::new(file_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file_path)
+            .to_string();
+        let file_size = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let out = {
+            let mut cfg = self.config.write();
+            let prev_dur = cfg
+                .local_history
+                .iter()
+                .find(|r| r.file_path.eq_ignore_ascii_case(file_path))
+                .map(|r| r.duration_sec)
+                .unwrap_or(0.0);
+            cfg.local_history
+                .retain(|r| !r.file_path.eq_ignore_ascii_case(file_path));
+            cfg.local_history.insert(
+                0,
+                LocalPlaybackRecord {
+                    file_path: file_path.to_string(),
+                    file_name,
+                    file_size,
+                    position_sec: position_sec.max(0.0),
+                    duration_sec: if duration_sec > 0.5 {
+                        duration_sec
+                    } else {
+                        prev_dur
+                    },
+                    last_played_ms: now_ms,
+                },
+            );
+            if cfg.local_history.len() > 60 {
+                cfg.local_history.truncate(60);
+            }
+            cfg.local_history.clone()
+        };
+        self.save();
+        out
+    }
+
+    pub fn get_local_resume_sec(&self, file_path: &str) -> f64 {
+        let cfg = self.config.read();
+        cfg.local_history
+            .iter()
+            .find(|r| r.file_path.eq_ignore_ascii_case(file_path))
+            .map(|r| {
+                if r.duration_sec > 30.0 && r.position_sec >= r.duration_sec * 0.95 {
+                    0.0
+                } else {
+                    r.position_sec
+                }
+            })
+            .unwrap_or(0.0)
+    }
+
+    pub fn remove_local_history(&self, file_path: &str) -> Vec<LocalPlaybackRecord> {
+        let out = {
+            let mut cfg = self.config.write();
+            cfg.local_history
+                .retain(|r| !r.file_path.eq_ignore_ascii_case(file_path));
+            cfg.local_history.clone()
+        };
+        self.save();
+        out
     }
 }
 

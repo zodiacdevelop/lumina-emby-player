@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
+  Download,
   FastForward,
   Heart,
   Loader2,
@@ -28,9 +29,12 @@ interface SeasonsAndEpisodesPayload {
 export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
   const {
     activeServerId,
+    downloads,
     seriesSkipRules,
     playbackClosedVersion,
     playMedia,
+    enqueueDownload,
+    navigate,
     saveSeriesSkip,
     showToast,
   } = useAppStore();
@@ -378,6 +382,58 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
                 />
               </button>
 
+              {(() => {
+                const dlTargetId =
+                  item.Type === "Series" ? targetEpisode?.Id : item.Id;
+                const dlTask = dlTargetId
+                  ? downloads.find(
+                      (d) =>
+                        d.serverId === activeServerId && d.itemId === dlTargetId
+                    )
+                  : undefined;
+                if (!dlTargetId) return null;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (dlTask) {
+                        navigate({ kind: "downloads" });
+                      } else {
+                        void enqueueDownload(
+                          dlTargetId,
+                          item.Type === "Series"
+                            ? undefined
+                            : selectedSourceId || undefined
+                        );
+                      }
+                    }}
+                    className="inline-flex h-9.5 items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.07] px-3.5 text-xs font-medium text-zinc-200 backdrop-blur-md transition-colors hover:bg-white/[0.14] hover:text-white"
+                    title="下载到本地离线观看"
+                  >
+                    {dlTask?.status === "completed" ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        <span>已离线缓存</span>
+                      </>
+                    ) : dlTask ? (
+                      <>
+                        <Download className="h-3.5 w-3.5" />
+                        <span>
+                          {dlTask.status === "downloading"
+                            ? "下载中..."
+                            : "查看队列"}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5" />
+                        <span>离线缓存</span>
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
+
               {item.Type === "Series" && (
                 <div className="relative">
                   <button
@@ -553,11 +609,45 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
                           {ep.IndexNumber != null ? `${ep.IndexNumber}. ` : ""}
                           {ep.Name}
                         </span>
-                        {ep.RunTimeTicks && (
-                          <span className="flex-shrink-0 text-[11px] tabular-nums text-zinc-500">
-                            {formatDurationTicks(ep.RunTimeTicks)}
-                          </span>
-                        )}
+                        <div className="flex flex-shrink-0 items-center gap-1.5">
+                          {ep.RunTimeTicks && (
+                            <span className="text-[11px] tabular-nums text-zinc-500">
+                              {formatDurationTicks(ep.RunTimeTicks)}
+                            </span>
+                          )}
+                          {(() => {
+                            const epDl = downloads.find(
+                              (d) =>
+                                d.serverId === activeServerId &&
+                                d.itemId === ep.Id
+                            );
+                            return (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (epDl) {
+                                    navigate({ kind: "downloads" });
+                                  } else {
+                                    void enqueueDownload(ep.Id);
+                                  }
+                                }}
+                                className="rounded p-1 text-zinc-500 transition-colors hover:bg-white/10 hover:text-white"
+                                title={
+                                  epDl?.status === "completed"
+                                    ? "已离线缓存"
+                                    : "离线缓存本集"
+                                }
+                              >
+                                {epDl?.status === "completed" ? (
+                                  <Check className="h-3 w-3 text-emerald-400" />
+                                ) : (
+                                  <Download className="h-3 w-3" />
+                                )}
+                              </button>
+                            );
+                          })()}
+                        </div>
                       </div>
                       {ep.Overview && (
                         <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-zinc-500">

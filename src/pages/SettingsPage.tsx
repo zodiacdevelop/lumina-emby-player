@@ -223,8 +223,81 @@ export const SettingsPage: React.FC = () => {
         />
       </SettingsGroup>
 
-      {/* 字幕与缓存 */}
-      <SettingsGroup title="字幕与存储">
+      {/* 字幕与外部刮削 */}
+      <SettingsGroup title="字幕、刮削与存储">
+        <SettingsRow
+          label="HDR 字幕峰值亮度"
+          desc="压制 HDR10 直通下内封字幕与 PGS 图形字幕的高亮刺眼感"
+          right={
+            <select
+              value={settings.hdrSubtitlePeakNits}
+              onChange={(e) =>
+                void updateSettings({
+                  hdrSubtitlePeakNits: Number(e.target.value),
+                })
+              }
+              className="rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 outline-none"
+            >
+              <option value={80}>80 nits（暗房柔和）</option>
+              <option value={120}>120 nits（影院舒适）</option>
+              <option value={150}>150 nits（推荐均衡）</option>
+              <option value={203}>203 nits（ITU 参考白）</option>
+              <option value={300}>300 nits（高亮）</option>
+            </select>
+          }
+        />
+
+        <SettingsRow
+          label="HDR 图形字幕灰阶柔化"
+          desc="对蓝光原盘 PGS (.sup) 图形字幕启用亮度钳制与色彩去饱和"
+          right={
+            <ToggleSwitch
+              checked={settings.pgsHdrGrayDimming}
+              onChange={(v) => void updateSettings({ pgsHdrGrayDimming: v })}
+            />
+          }
+        />
+
+        <SettingsRow
+          label="全局字幕缩放"
+          desc="同时作用于文本字幕与图形字幕显示比例"
+          right={
+            <select
+              value={settings.subtitleScale}
+              onChange={(e) =>
+                void updateSettings({
+                  subtitleScale: Number(e.target.value),
+                })
+              }
+              className="rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 outline-none"
+            >
+              <option value={0.8}>80%</option>
+              <option value={0.9}>90%</option>
+              <option value={1.0}>100%</option>
+              <option value={1.15}>115%</option>
+              <option value={1.3}>130%</option>
+            </select>
+          }
+        />
+
+        <SettingsRow
+          label="TMDB API Key / Token"
+          desc="用于 WebDAV 与本地/SMB 挂载目录自动刮削高清海报与中文简介"
+          right={
+            <input
+              type="password"
+              placeholder="选填 v3 Key 或 v4 Token"
+              value={settings.tmdbApiKey ?? ""}
+              onChange={(e) =>
+                void updateSettings({
+                  tmdbApiKey: e.target.value.trim() || null,
+                })
+              }
+              className="w-48 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5 text-xs text-white placeholder-zinc-600 outline-none focus:border-white/30"
+            />
+          }
+        />
+
         <SettingsRow
           label="Assrt 字幕 Token"
           desc="可选，配置后可在播放页额外按关键词搜索射手网（伪）字幕库"

@@ -86,8 +86,9 @@ impl SubtitleService {
         }
 
         let base = server.active_url();
+        let prefix = server.api_prefix();
         let url = format!(
-            "{base}/emby/Videos/{item_id}/{media_source_id}/Subtitles/{stream_index}/Stream.{ext}?api_key={token}"
+            "{base}{prefix}/Videos/{item_id}/{media_source_id}/Subtitles/{stream_index}/Stream.{ext}?api_key={token}"
         );
 
         let resp = self
@@ -95,6 +96,7 @@ impl SubtitleService {
             .get(&url)
             .header(USER_AGENT, &ua)
             .header("X-Emby-Token", &token)
+            .header("X-MediaBrowser-Token", &token)
             .send()
             .await
             .map_err(|e| format!("下载外挂字幕失败: {e}"))?;
@@ -110,10 +112,10 @@ impl SubtitleService {
         Ok(dest)
     }
 
-    /// Searches both Emby Remote Subtitles API (if supported by server) and zero-config Shooter 4-chunk stream hash API
+    /// Searches Emby/Jellyfin Remote Subtitles API (when attached to a server), zero-config Shooter 4-chunk stream/file hash API, and Assrt
     pub async fn search_online_subtitles(
         &self,
-        server: &EmbyServerProfile,
+        server: Option<&EmbyServerProfile>,
         item_id: &str,
         title: &str,
         stream_url: Option<&str>,
@@ -121,86 +123,112 @@ impl SubtitleService {
         assrt_token: Option<&str>,
     ) -> Result<Vec<OnlineSubtitleCandidate>, String> {
         let mut results = Vec::new();
-        let token = server.access_token()?;
-        let (_, _, _, ua) = server.identity.resolve();
-        let base = server.active_url();
+        let ua = server
+            .map(|s| s.identity.resolve().3)
+            .unwrap_or_else(|| "LuminaPlayer/0.2.0 (Windows NT 10.0; Win64; x64)".to_string());
 
-        // 1. Emby Server Remote Subtitle Search (chi)
-        let emby_remote_url =
-            format!("{base}/emby/Items/{item_id}/RemoteSearch/Subtitles/chi?api_key={token}");
-        if let Ok(resp) = self
-            .http()
-            .get(&emby_remote_url)
-            .header(USER_AGENT, &ua)
-            .header("X-Emby-Token", &token)
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(list) = resp.json::<Vec<EmbyRemoteSubtitleInfo>>().await {
-                    for item in list.into_iter().take(12) {
-                        if let Some(sub_id) = item.id {
-                            results.push(OnlineSubtitleCandidate {
-                                id: sub_id,
-                                source: "emby_remote".to_string(),
-                                name: format!(
-                                    "[Emby {}] {}",
-                                    item.provider_name.unwrap_or_else(|| "远程".to_string()),
-                                    item.name.unwrap_or_else(|| title.to_string())
-                                ),
-                                language: item
-                                    .three_letter_i_s_o_language_name
-                                    .unwrap_or_else(|| "chi".to_string()),
-                                format: item.format.unwrap_or_else(|| "srt".to_string()),
-                                download_url: None,
-                                score: item.community_rating,
-                            });
+        // 1. Emby / Jellyfin Server Remote Subtitle Search (chi)
+        if let Some(srv) = server {
+            if let Ok(token) = srv.access_token() {
+                let base = srv.active_url();
+                let prefix = srv.api_prefix();
+                let label_prefix = if srv.server_type.eq_ignore_ascii_case("jellyfin") {
+                    "Jellyfin"
+                } else {
+                    "Emby"
+                };
+                let emby_remote_url = format!(
+                    "{base}{prefix}/Items/{item_id}/RemoteSearch/Subtitles/chi?api_key={token}"
+                );
+                if let Ok(resp) = self
+                    .http()
+                    .get(&emby_remote_url)
+                    .header(USER_AGENT, &ua)
+                    .header("X-Emby-Token", &token)
+                    .header("X-MediaBrowser-Token", &token)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(list) = resp.json::<Vec<EmbyRemoteSubtitleInfo>>().await {
+                            for item in list.into_iter().take(12) {
+                                if let Some(sub_id) = item.id {
+                                    results.push(OnlineSubtitleCandidate {
+                                        id: sub_id,
+                                        source: "emby_remote".to_string(),
+                                        name: format!(
+                                            "[{label_prefix} {}] {}",
+                                            item.provider_name
+                                                .unwrap_or_else(|| "远程".to_string()),
+                                            item.name.unwrap_or_else(|| title.to_string())
+                                        ),
+                                        language: item
+                                            .three_letter_i_s_o_language_name
+                                            .unwrap_or_else(|| "chi".to_string()),
+                                        format: item.format.unwrap_or_else(|| "srt".to_string()),
+                                        download_url: None,
+                                        score: item.community_rating,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 2. Zero-config Shooter 4-point 4KB Stream Hash Match (only 16KB total traffic!)
-        if let (Some(s_url), Some(total_len)) = (stream_url, file_size) {
-            if total_len > 65536 {
-                if let Ok(filehash) = compute_shooter_hash(self.http(), s_url, &ua, total_len).await
-                {
-                    if let Ok(resp) = self
-                        .http()
-                        .post("https://www.shooter.cn/api/subapi.php")
-                        .form(&[
-                            ("filehash", filehash.as_str()),
-                            ("pathinfo", title),
-                            ("format", "json"),
-                            ("lang", "Chn"),
-                        ])
-                        .send()
+        // 2. Zero-config Shooter 4-point 4KB Stream / Local File Hash Match (only 16KB total traffic!)
+        if let Some(s_url) = stream_url {
+            let hash_opt = if s_url.starts_with("http://") || s_url.starts_with("https://") {
+                if let Some(total_len) = file_size.filter(|&l| l > 65536) {
+                    compute_shooter_hash(self.http(), s_url, &ua, total_len)
                         .await
-                    {
-                        if resp.status().is_success() {
-                            if let Ok(items) = resp.json::<Vec<ShooterSubItem>>().await {
-                                for (idx, item) in items.into_iter().enumerate() {
-                                    for (f_idx, f) in item.files.into_iter().enumerate() {
-                                        if let Some(link) = f.link {
-                                            let ext = f.ext.unwrap_or_else(|| "ass".to_string());
-                                            results.push(OnlineSubtitleCandidate {
-                                                id: format!("shooter_{idx}_{f_idx}"),
-                                                source: "shooter_hash".to_string(),
-                                                name: format!(
-                                                    "[哈希精准匹配] {} ({})",
-                                                    item.desc
-                                                        .clone()
-                                                        .filter(|d| !d.is_empty())
-                                                        .unwrap_or_else(|| format!("{title} 中文字幕 #{}", idx + 1)),
-                                                    ext.to_uppercase()
-                                                ),
-                                                language: "zh-CN".to_string(),
-                                                format: ext,
-                                                download_url: Some(link),
-                                                score: None,
-                                            });
-                                        }
+                        .ok()
+                } else {
+                    None
+                }
+            } else {
+                compute_local_file_shooter_hash(s_url).await.ok()
+            };
+
+            if let Some(filehash) = hash_opt {
+                if let Ok(resp) = self
+                    .http()
+                    .post("https://www.shooter.cn/api/subapi.php")
+                    .form(&[
+                        ("filehash", filehash.as_str()),
+                        ("pathinfo", title),
+                        ("format", "json"),
+                        ("lang", "Chn"),
+                    ])
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(items) = resp.json::<Vec<ShooterSubItem>>().await {
+                            for (idx, item) in items.into_iter().enumerate() {
+                                for (f_idx, f) in item.files.into_iter().enumerate() {
+                                    if let Some(link) = f.link {
+                                        let ext = f.ext.unwrap_or_else(|| "ass".to_string());
+                                        results.push(OnlineSubtitleCandidate {
+                                            id: format!("shooter_{idx}_{f_idx}"),
+                                            source: "shooter_hash".to_string(),
+                                            name: format!(
+                                                "[哈希精准匹配] {} ({})",
+                                                item.desc
+                                                    .clone()
+                                                    .filter(|d| !d.is_empty())
+                                                    .unwrap_or_else(|| format!(
+                                                        "{title} 中文字幕 #{}",
+                                                        idx + 1
+                                                    )),
+                                                ext.to_uppercase()
+                                            ),
+                                            language: "zh-CN".to_string(),
+                                            format: ext,
+                                            download_url: Some(link),
+                                            score: None,
+                                        });
                                     }
                                 }
                             }
@@ -259,7 +287,7 @@ impl SubtitleService {
 
     pub async fn download_online_subtitle(
         &self,
-        server: &EmbyServerProfile,
+        server: Option<&EmbyServerProfile>,
         candidate: &OnlineSubtitleCandidate,
         assrt_token: Option<&str>,
         sub_cache_dir: &Path,
@@ -294,11 +322,13 @@ impl SubtitleService {
                 Ok(dest)
             }
             "emby_remote" => {
-                let token = server.access_token()?;
-                let (_, _, _, ua) = server.identity.resolve();
-                let base = server.active_url();
+                let srv = server.ok_or_else(|| "当前未连接媒体服，无法拉取服务端字幕".to_string())?;
+                let token = srv.access_token()?;
+                let (_, _, _, ua) = srv.identity.resolve();
+                let base = srv.active_url();
+                let prefix = srv.api_prefix();
                 let url = format!(
-                    "{base}/emby/Providers/Subtitles/Subtitles/{}?api_key={token}",
+                    "{base}{prefix}/Providers/Subtitles/Subtitles/{}?api_key={token}",
                     candidate.id
                 );
                 let bytes = self
@@ -306,9 +336,10 @@ impl SubtitleService {
                     .get(&url)
                     .header(USER_AGENT, &ua)
                     .header("X-Emby-Token", &token)
+                    .header("X-MediaBrowser-Token", &token)
                     .send()
                     .await
-                    .map_err(|e| format!("获取 Emby 远程字幕失败: {e}"))?
+                    .map_err(|e| format!("获取服务端远程字幕失败: {e}"))?
                     .bytes()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -419,6 +450,43 @@ async fn compute_shooter_hash(
         };
         let mut md5 = Md5::new();
         md5.update(slice);
+        hashes.push(hex::encode(md5.finalize()));
+    }
+    Ok(hashes.join(";"))
+}
+
+async fn compute_local_file_shooter_hash(file_path: &str) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = fs::File::open(file_path).await.map_err(|e| e.to_string())?;
+    let total_len = file.metadata().await.map_err(|e| e.to_string())?.len();
+    if total_len <= 65536 {
+        return Err("File too small for Shooter hash".to_string());
+    }
+    let offsets = [
+        4096u64,
+        total_len / 3 * 2,
+        total_len / 3,
+        total_len.saturating_sub(8192),
+    ];
+    let mut hashes = Vec::with_capacity(4);
+    let mut buf = [0u8; 4096];
+    for off in offsets {
+        file.seek(std::io::SeekFrom::Start(off))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut read_n = 0usize;
+        while read_n < 4096 {
+            let n = file
+                .read(&mut buf[read_n..])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            read_n += n;
+        }
+        let mut md5 = Md5::new();
+        md5.update(&buf[..read_n]);
         hashes.push(hex::encode(md5.finalize()));
     }
     Ok(hashes.join(";"))

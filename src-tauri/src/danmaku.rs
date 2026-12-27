@@ -222,49 +222,60 @@ impl DanmakuService {
             }
         }
 
-        // Strategy 2: First 16MB Stream Hash Match
-        if let (Some(url), Some(size)) = (stream_url, file_size) {
-            if size > 0 {
-                if let Ok(hash) = compute_stream_16mb_md5(
-                    self.http(),
-                    url,
-                    stream_user_agent.unwrap_or("Infuse-Direct/8.0.6"),
-                )
-                .await
+        // Strategy 2: First 16MB Stream or Local File Hash Match
+        if let Some(src_url_or_path) = stream_url {
+            let computed_hash_and_size: Option<(String, u64)> =
+                if src_url_or_path.starts_with("http://") || src_url_or_path.starts_with("https://")
                 {
-                    let body = serde_json::json!({
-                        "fileName": file_name.unwrap_or(series_or_movie_title),
-                        "fileHash": hash,
-                        "fileSize": size,
-                        "matchMode": "hashAndFileName"
-                    });
-                    if let Ok(resp) = self
-                        .http()
-                        .post("https://api.dandanplay.net/api/v2/match")
-                        .json(&body)
-                        .send()
+                    if let Some(size) = file_size.filter(|&s| s > 0) {
+                        compute_stream_16mb_md5(
+                            self.http(),
+                            src_url_or_path,
+                            stream_user_agent.unwrap_or("Infuse-Direct/8.0.6"),
+                        )
                         .await
-                    {
-                        if let Ok(m) = resp.json::<DandanMatchResponse>().await {
-                            if let Some(first) = m.matches.first() {
-                                let label =
-                                    format!("{} · {}", first.anime_title, first.episode_title);
-                                let candidates: Vec<DanmakuEpisodeCandidate> = m
-                                    .matches
-                                    .iter()
-                                    .map(|x| DanmakuEpisodeCandidate {
-                                        episode_id: x.episode_id,
-                                        anime_title: x.anime_title.clone(),
-                                        episode_title: x.episode_title.clone(),
-                                    })
-                                    .collect();
-                                if let Ok(mut loaded) =
-                                    self.load_by_episode_id(first.episode_id, label).await
-                                {
-                                    loaded.matched = m.is_matched || !candidates.is_empty();
-                                    loaded.candidates = candidates;
-                                    return Ok(loaded);
-                                }
+                        .ok()
+                        .map(|h| (h, size))
+                    } else {
+                        None
+                    }
+                } else {
+                    compute_local_file_16mb_md5(src_url_or_path).await.ok()
+                };
+
+            if let Some((hash, size)) = computed_hash_and_size {
+                let body = serde_json::json!({
+                    "fileName": file_name.unwrap_or(series_or_movie_title),
+                    "fileHash": hash,
+                    "fileSize": size,
+                    "matchMode": "hashAndFileName"
+                });
+                if let Ok(resp) = self
+                    .http()
+                    .post("https://api.dandanplay.net/api/v2/match")
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    if let Ok(m) = resp.json::<DandanMatchResponse>().await {
+                        if let Some(first) = m.matches.first() {
+                            let label =
+                                format!("{} · {}", first.anime_title, first.episode_title);
+                            let candidates: Vec<DanmakuEpisodeCandidate> = m
+                                .matches
+                                .iter()
+                                .map(|x| DanmakuEpisodeCandidate {
+                                    episode_id: x.episode_id,
+                                    anime_title: x.anime_title.clone(),
+                                    episode_title: x.episode_title.clone(),
+                                })
+                                .collect();
+                            if let Ok(mut loaded) =
+                                self.load_by_episode_id(first.episode_id, label).await
+                            {
+                                loaded.matched = m.is_matched || !candidates.is_empty();
+                                loaded.candidates = candidates;
+                                return Ok(loaded);
                             }
                         }
                     }
@@ -372,4 +383,32 @@ async fn compute_stream_16mb_md5(
     let mut hasher = Md5::new();
     hasher.update(slice);
     Ok(hex::encode(hasher.finalize()))
+}
+
+async fn compute_local_file_16mb_md5(file_path: &str) -> Result<(String, u64), String> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(file_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().await.map_err(|e| e.to_string())?;
+    let total_size = meta.len();
+    if total_size == 0 {
+        return Err("Empty local video file".to_string());
+    }
+    let to_read = (total_size as usize).min(16 * 1024 * 1024);
+    let mut buf = vec![0u8; to_read];
+    let mut read_total = 0usize;
+    while read_total < to_read {
+        let n = file
+            .read(&mut buf[read_total..to_read])
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    let mut hasher = Md5::new();
+    hasher.update(&buf[..read_total]);
+    Ok((hex::encode(hasher.finalize()), total_size))
 }

@@ -13,6 +13,7 @@ pub struct EmbyAuthResult {
     pub username: String,
     pub access_token: String,
     pub server_name: Option<String>,
+    pub detected_server_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +231,14 @@ impl EmbyClient {
         self.proxy.api_client()
     }
 
+    pub fn build_auth_headers(
+        device_id: &str,
+        identity: &ClientIdentityConfig,
+        token: Option<&str>,
+    ) -> HeaderMap {
+        Self::build_headers(device_id, identity, token)
+    }
+
     fn build_headers(
         device_id: &str,
         identity: &ClientIdentityConfig,
@@ -248,11 +257,13 @@ impl EmbyClient {
             headers.insert(USER_AGENT, v);
         }
         if let Ok(v) = HeaderValue::from_str(&auth) {
-            headers.insert("X-Emby-Authorization", v);
+            headers.insert("X-Emby-Authorization", v.clone());
+            headers.insert(reqwest::header::AUTHORIZATION, v);
         }
         if let Some(tok) = token {
             if let Ok(v) = HeaderValue::from_str(tok) {
-                headers.insert("X-Emby-Token", v);
+                headers.insert("X-Emby-Token", v.clone());
+                headers.insert("X-MediaBrowser-Token", v);
             }
         }
         headers
@@ -265,42 +276,115 @@ impl EmbyClient {
         password: &str,
         device_id: &str,
         identity: &ClientIdentityConfig,
+        preferred_server_type: Option<&str>,
     ) -> Result<EmbyAuthResult, String> {
         let clean_base = normalize_server_url(base_url);
         let headers = Self::build_headers(device_id, identity, None);
-        let auth_url = format!("{clean_base}/emby/Users/AuthenticateByName");
+
+        // Probe server public info to auto-detect Jellyfin vs Emby & prefix
+        let mut detected_type = match preferred_server_type {
+            Some(t) if t.eq_ignore_ascii_case("jellyfin") => "jellyfin".to_string(),
+            _ => "emby".to_string(),
+        };
+        let mut server_name: Option<String> = None;
+
+        let probe_order: &[(&str, &str)] = if detected_type == "jellyfin" {
+            &[("", "jellyfin"), ("/emby", "emby")]
+        } else {
+            &[("/emby", "emby"), ("", "jellyfin")]
+        };
+
+        for (pfx, fallback_kind) in probe_order {
+            let info_url = format!("{clean_base}{pfx}/System/Info/Public");
+            if let Ok(r) = self.http().get(&info_url).headers(headers.clone()).send().await {
+                if r.status().is_success() {
+                    if let Ok(info_json) = r.json::<serde_json::Value>().await {
+                        server_name = info_json
+                            .get("ServerName")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let product = info_json
+                            .get("ProductName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if product.to_ascii_lowercase().contains("jellyfin") {
+                            detected_type = "jellyfin".to_string();
+                        } else if preferred_server_type.is_none() || preferred_server_type == Some("auto") {
+                            detected_type = (*fallback_kind).to_string();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let auth_prefixes: &[(&str, &str)] = if detected_type == "jellyfin" {
+            &[("", "jellyfin"), ("/emby", "jellyfin")]
+        } else {
+            &[("/emby", "emby"), ("", "jellyfin")]
+        };
 
         let body = serde_json::json!({
             "Username": username,
             "Pw": password,
         });
 
-        let resp = self
-            .http()
-            .post(&auth_url)
-            .headers(headers.clone())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("无法连接 Emby 服务器 ({clean_base}): {e}"))?;
+        let mut last_err = String::new();
+        let mut auth_json: Option<serde_json::Value> = None;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!(
-                "登录鉴权失败 (HTTP {status}): {}",
-                if text.is_empty() {
-                    "请检查账号密码、线路域名或客户端兼容标识设置"
-                } else {
-                    text.trim()
+        for (pfx, inferred_kind) in auth_prefixes {
+            let auth_url = format!("{clean_base}{pfx}/Users/AuthenticateByName");
+            match self
+                .http()
+                .post(&auth_url)
+                .headers(headers.clone())
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if pfx.is_empty() && preferred_server_type.unwrap_or("auto") != "emby" {
+                        detected_type = (*inferred_kind).to_string();
+                    } else if pfx.is_empty() {
+                        detected_type = "jellyfin".to_string();
+                    }
+                    auth_json = Some(
+                        resp.json::<serde_json::Value>()
+                            .await
+                            .map_err(|e| format!("解析鉴权响应失败: {e}"))?,
+                    );
+                    break;
                 }
-            ));
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    // If 401 Unauthorized, credentials/UA rejected — no need to retry alternate prefix unless 404/405
+                    last_err = format!(
+                        "登录鉴权失败 (HTTP {status}): {}",
+                        if text.is_empty() {
+                            "请检查账号密码、线路域名或客户端兼容标识设置"
+                        } else {
+                            text.trim()
+                        }
+                    );
+                    if status.as_u16() == 401 || status.as_u16() == 403 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("无法连接媒体服务器 ({clean_base}): {e}");
+                    break;
+                }
+            }
         }
 
-        let val = resp
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| format!("解析鉴权响应失败: {e}"))?;
+        let val = auth_json.ok_or_else(|| {
+            if last_err.is_empty() {
+                format!("无法连接媒体服务器 ({clean_base})")
+            } else {
+                last_err
+            }
+        })?;
 
         let access_token = val
             .get("AccessToken")
@@ -322,32 +406,27 @@ impl EmbyClient {
             .unwrap_or(username)
             .to_string();
 
-        // Try fetching public server name
-        let mut server_name = None;
-        let info_url = format!("{clean_base}/emby/System/Info/Public");
-        if let Ok(info_resp) = self.http().get(&info_url).headers(headers).send().await {
-            if let Ok(info_json) = info_resp.json::<serde_json::Value>().await {
-                server_name = info_json
-                    .get("ServerName")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-            }
-        }
-
         Ok(EmbyAuthResult {
             user_id,
             username: resolved_username,
             access_token,
             server_name,
+            detected_server_type: detected_type,
         })
     }
 
     pub async fn ping_routes(
         &self,
         routes: &[ServerRoute],
+        server_type: &str,
         device_id: &str,
         identity: &ClientIdentityConfig,
     ) -> Vec<RoutePingResult> {
+        let prefix = if server_type.eq_ignore_ascii_case("jellyfin") {
+            ""
+        } else {
+            "/emby"
+        };
         let mut tasks = Vec::with_capacity(routes.len());
         for r in routes {
             let http = self.http().clone();
@@ -356,7 +435,7 @@ impl EmbyClient {
             let headers = Self::build_headers(device_id, identity, None);
 
             tasks.push(tokio::spawn(async move {
-                let url = format!("{clean}/emby/System/Info/Public");
+                let url = format!("{clean}{prefix}/System/Info/Public");
                 let start = Instant::now();
                 match http.get(&url).headers(headers).send().await {
                     Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 401 => {
@@ -400,8 +479,9 @@ impl EmbyClient {
     ) -> Result<Vec<EmbyMediaItem>, String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
         let url = format!(
-            "{}/emby/Users/{}/Views",
+            "{}{prefix}/Users/{}/Views",
             server.active_url(),
             server.user_id
         );
@@ -442,18 +522,19 @@ impl EmbyClient {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
         let base = server.active_url();
+        let prefix = server.api_prefix();
         let uid = &server.user_id;
 
         let views_fut = self.get_views(server, device_id);
 
         let resume_url = format!(
-            "{base}/emby/Users/{uid}/Items/Resume?Limit=16&Recursive=true&Fields={CARD_FIELDS}&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
+            "{base}{prefix}/Users/{uid}/Items/Resume?Limit=16&Recursive=true&Fields={CARD_FIELDS}&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
         );
         let hero_url = format!(
-            "{base}/emby/Users/{uid}/Items?IncludeItemTypes=Movie,Series&Recursive=true&SortBy=DateCreated,CommunityRating&SortOrder=Descending&Limit=8&Fields={CARD_FIELDS}&ImageTypes=Backdrop&EnableImageTypes=Primary,Backdrop,Logo"
+            "{base}{prefix}/Users/{uid}/Items?IncludeItemTypes=Movie,Series&Recursive=true&SortBy=DateCreated,CommunityRating&SortOrder=Descending&Limit=8&Fields={CARD_FIELDS}&ImageTypes=Backdrop&EnableImageTypes=Primary,Backdrop,Logo"
         );
         let nextup_url = format!(
-            "{base}/emby/Shows/NextUp?UserId={uid}&Limit=16&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
+            "{base}{prefix}/Shows/NextUp?UserId={uid}&Limit=16&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
         );
 
         let h1 = headers.clone();
@@ -518,7 +599,7 @@ impl EmbyClient {
             let lib_id = lib.id.clone();
             let lib_name = lib.name.clone();
             let url = format!(
-                "{base}/emby/Users/{uid}/Items/Latest?ParentId={lib_id}&Limit=18&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop,Logo"
+                "{base}{prefix}/Users/{uid}/Items/Latest?ParentId={lib_id}&Limit=18&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop,Logo"
             );
             latest_tasks.push(tokio::spawn(async move {
                 if let Ok(resp) = http.get(&url).headers(hdrs).send().await {
@@ -562,8 +643,9 @@ impl EmbyClient {
     ) -> Result<EmbyItemsEnvelope, String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
         let url = format!(
-            "{}/emby/Users/{}/Items",
+            "{}{prefix}/Users/{}/Items",
             server.active_url(),
             server.user_id
         );
@@ -647,8 +729,9 @@ impl EmbyClient {
     ) -> Result<EmbyMediaItem, String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
         let url = format!(
-            "{}/emby/Users/{}/Items/{}?Fields={ITEM_DETAIL_FIELDS}",
+            "{}{prefix}/Users/{}/Items/{}?Fields={ITEM_DETAIL_FIELDS}",
             server.active_url(),
             server.user_id,
             item_id
@@ -679,8 +762,9 @@ impl EmbyClient {
     ) -> Result<Vec<EmbyMediaItem>, String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
         let url = format!(
-            "{}/emby/Shows/{}/Seasons?UserId={}&Fields=Overview",
+            "{}{prefix}/Shows/{}/Seasons?UserId={}&Fields=Overview",
             server.active_url(),
             series_id,
             server.user_id
@@ -714,8 +798,9 @@ impl EmbyClient {
     ) -> Result<Vec<EmbyMediaItem>, String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
         let mut url = format!(
-            "{}/emby/Shows/{}/Episodes?UserId={}&Fields=Overview,MediaSources,MediaStreams,Chapters",
+            "{}{prefix}/Shows/{}/Episodes?UserId={}&Fields=Overview,MediaSources,MediaStreams,Chapters",
             server.active_url(),
             series_id,
             server.user_id
@@ -759,6 +844,7 @@ impl EmbyClient {
         let (_, _, _, ua) = server.identity.resolve();
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
         let base = server.active_url();
+        let prefix = server.api_prefix();
 
         let item = self.get_item_detail(server, device_id, item_id).await?;
         let start_position_sec = if resume_from_saved && item.user_data.playback_position_ticks > 0 {
@@ -770,7 +856,7 @@ impl EmbyClient {
         let segments = extract_intro_credits_segments(&item.chapters, item.run_time_ticks);
 
         let playback_info_url = format!(
-            "{base}/emby/Items/{item_id}/PlaybackInfo?UserId={}",
+            "{base}{prefix}/Items/{item_id}/PlaybackInfo?UserId={}",
             server.user_id
         );
 
@@ -832,7 +918,8 @@ impl EmbyClient {
         }
         .ok_or_else(|| "当前影片没有可用的媒体源 (MediaSources 为空)".to_string())?;
 
-        let direct_stream_url = build_direct_stream_url(&base, item_id, selected, &token, &play_session_id);
+        let direct_stream_url =
+            build_direct_stream_url(&base, prefix, item_id, selected, &token, &play_session_id);
 
         let external_subtitles = selected
             .media_streams
@@ -882,7 +969,8 @@ impl EmbyClient {
     ) -> Result<(), String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
-        let url = format!("{}/emby/Sessions/Playing", server.active_url());
+        let prefix = server.api_prefix();
+        let url = format!("{}{prefix}/Sessions/Playing", server.active_url());
         let ticks = (position_sec.max(0.0) * 10_000_000.0) as i64;
 
         let body = serde_json::json!({
@@ -895,7 +983,17 @@ impl EmbyClient {
             "IsPaused": false,
         });
 
-        let _ = self.http().post(&url).headers(headers).json(&body).send().await;
+        let resp = self
+            .http()
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Report playing HTTP {}", resp.status()));
+        }
         Ok(())
     }
 
@@ -912,7 +1010,8 @@ impl EmbyClient {
     ) -> Result<(), String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
-        let url = format!("{}/emby/Sessions/Playing/Progress", server.active_url());
+        let prefix = server.api_prefix();
+        let url = format!("{}{prefix}/Sessions/Playing/Progress", server.active_url());
         let ticks = (position_sec.max(0.0) * 10_000_000.0) as i64;
 
         let body = serde_json::json!({
@@ -925,7 +1024,17 @@ impl EmbyClient {
             "EventName": event_name,
         });
 
-        let _ = self.http().post(&url).headers(headers).json(&body).send().await;
+        let resp = self
+            .http()
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Report progress HTTP {}", resp.status()));
+        }
         Ok(())
     }
 
@@ -940,7 +1049,8 @@ impl EmbyClient {
     ) -> Result<(), String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
-        let url = format!("{}/emby/Sessions/Playing/Stopped", server.active_url());
+        let prefix = server.api_prefix();
+        let url = format!("{}{prefix}/Sessions/Playing/Stopped", server.active_url());
         let ticks = (position_sec.max(0.0) * 10_000_000.0) as i64;
 
         let body = serde_json::json!({
@@ -950,7 +1060,40 @@ impl EmbyClient {
             "PositionTicks": ticks,
         });
 
-        let _ = self.http().post(&url).headers(headers).json(&body).send().await;
+        let resp = self
+            .http()
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Report stopped HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    pub async fn report_offline_progress_flush(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+        item_id: &str,
+        media_source_id: &str,
+        position_sec: f64,
+        completed: bool,
+    ) -> Result<(), String> {
+        if completed {
+            self.set_played_status(server, device_id, item_id, true)
+                .await?;
+        } else {
+            let sid = uuid::Uuid::new_v4().simple().to_string();
+            let _ = self
+                .report_playing(server, device_id, item_id, media_source_id, &sid, position_sec)
+                .await;
+            self.report_stopped(server, device_id, item_id, media_source_id, &sid, position_sec)
+                .await?;
+        }
         Ok(())
     }
 
@@ -963,8 +1106,9 @@ impl EmbyClient {
     ) -> Result<(), String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
         let url = format!(
-            "{}/emby/Users/{}/PlayedItems/{}",
+            "{}{prefix}/Users/{}/PlayedItems/{}",
             server.active_url(),
             server.user_id,
             item_id
@@ -987,8 +1131,9 @@ impl EmbyClient {
     ) -> Result<(), String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
         let url = format!(
-            "{}/emby/Users/{}/FavoriteItems/{}",
+            "{}{prefix}/Users/{}/FavoriteItems/{}",
             server.active_url(),
             server.user_id,
             item_id
@@ -1013,8 +1158,9 @@ impl EmbyClient {
     ) -> Result<(Vec<u8>, String), String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
         let mut url = format!(
-            "{}/emby/Items/{item_id}/Images/{image_type}?quality=90",
+            "{}{prefix}/Items/{item_id}/Images/{image_type}?quality=90",
             server.active_url()
         );
         if let Some(w) = max_width {
@@ -1061,6 +1207,7 @@ pub fn normalize_server_url(raw: &str) -> String {
 
 fn build_direct_stream_url(
     base: &str,
+    prefix: &str,
     item_id: &str,
     source: &EmbyMediaSource,
     token: &str,
@@ -1072,24 +1219,28 @@ fn build_direct_stream_url(
         }
         let rel = ds.trim_start_matches('/');
         let sep = if ds.contains('?') { '&' } else { '?' };
-        if ds.contains("api_key=") {
-            return if rel.starts_with("emby/") {
-                format!("{base}/{rel}")
-            } else {
-                format!("{base}/emby/{rel}")
-            };
+        let with_key = if ds.contains("api_key=") {
+            String::new()
         } else {
-            return if rel.starts_with("emby/") {
-                format!("{base}/{rel}{sep}api_key={token}")
-            } else {
-                format!("{base}/emby/{rel}{sep}api_key={token}")
-            };
-        }
+            format!("{sep}api_key={token}")
+        };
+        return if rel.starts_with("emby/") || prefix.is_empty() {
+            format!("{base}/{rel}{with_key}")
+        } else {
+            format!("{base}{prefix}/{rel}{with_key}")
+        };
     }
 
-    let container = source.container.as_deref().unwrap_or("mkv");
+    let container = source
+        .container
+        .as_deref()
+        .unwrap_or("mkv")
+        .split(',')
+        .next()
+        .unwrap_or("mkv")
+        .trim();
     format!(
-        "{base}/emby/Videos/{item_id}/stream.{container}?static=true&MediaSourceId={}&PlaySessionId={play_session_id}&api_key={token}",
+        "{base}{prefix}/Videos/{item_id}/stream.{container}?static=true&MediaSourceId={}&PlaySessionId={play_session_id}&api_key={token}",
         source.id
     )
 }

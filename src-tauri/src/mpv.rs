@@ -1,5 +1,6 @@
 use crate::compositor::{MonitorHdrInfo, WindowCompositor};
 use crate::storage::PlayerSettings;
+use crate::thumbnailer::MpvThumbnailer;
 use libloading::Library;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -16,18 +17,26 @@ const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
-const MPV_EVENT_NONE: c_int = 0;
-const MPV_EVENT_SHUTDOWN: c_int = 1;
-const MPV_EVENT_END_FILE: c_int = 7;
-const MPV_EVENT_FILE_LOADED: c_int = 8;
+pub(crate) const MPV_EVENT_NONE: c_int = 0;
+pub(crate) const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub(crate) const MPV_EVENT_START_FILE: c_int = 6;
+pub(crate) const MPV_EVENT_END_FILE: c_int = 7;
+pub(crate) const MPV_EVENT_FILE_LOADED: c_int = 8;
+pub(crate) const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
 #[repr(C)]
-struct MpvEvent {
-    event_id: c_int,
-    error: c_int,
-    reply_userdata: u64,
-    data: *mut c_void,
+pub(crate) struct MpvEvent {
+    pub event_id: c_int,
+    pub error: c_int,
+    pub reply_userdata: u64,
+    pub data: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct MpvRenderParam {
+    pub param_type: c_int,
+    pub data: *mut c_void,
 }
 
 #[repr(C)]
@@ -46,31 +55,41 @@ struct MpvEventEndFile {
     playlist_insert_num_items: c_int,
 }
 
-struct LibMpvApi {
+pub(crate) struct LibMpvApi {
     _lib: Library,
-    create: unsafe extern "C" fn() -> *mut c_void,
-    initialize: unsafe extern "C" fn(*mut c_void) -> c_int,
-    terminate_destroy: unsafe extern "C" fn(*mut c_void),
-    command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
-    set_option: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
-    set_option_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
-    set_property_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
-    set_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
-    get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+    pub create: unsafe extern "C" fn() -> *mut c_void,
+    pub initialize: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pub terminate_destroy: unsafe extern "C" fn(*mut c_void),
+    pub command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
+    pub set_option: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    pub set_option_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    pub set_property_string:
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    pub set_property:
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    pub get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
     #[allow(dead_code)]
-    get_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
-    observe_property: unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int,
-    wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *mut MpvEvent,
-    wakeup: unsafe extern "C" fn(*mut c_void),
-    free: unsafe extern "C" fn(*mut c_void),
-    error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    pub get_property:
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    pub observe_property: unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int,
+    pub wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *mut MpvEvent,
+    pub wakeup: unsafe extern "C" fn(*mut c_void),
+    pub free: unsafe extern "C" fn(*mut c_void),
+    pub error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    pub render_context_create:
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut MpvRenderParam) -> c_int,
+    pub render_context_set_update_callback:
+        unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void),
+    pub render_context_update: unsafe extern "C" fn(*mut c_void) -> u64,
+    pub render_context_render: unsafe extern "C" fn(*mut c_void, *mut MpvRenderParam) -> c_int,
+    pub render_context_free: unsafe extern "C" fn(*mut c_void),
 }
 
 unsafe impl Send for LibMpvApi {}
 unsafe impl Sync for LibMpvApi {}
 
 impl LibMpvApi {
-    fn load(dll_path: &Path) -> Result<Self, String> {
+    pub(crate) fn load(dll_path: &Path) -> Result<Self, String> {
         #[cfg(windows)]
         if let Some(parent) = dll_path.parent() {
             use windows::core::PCWSTR;
@@ -110,6 +129,21 @@ impl LibMpvApi {
             let wakeup = *lib.get(b"mpv_wakeup\0").map_err(|e| e.to_string())?;
             let free = *lib.get(b"mpv_free\0").map_err(|e| e.to_string())?;
             let error_string = *lib.get(b"mpv_error_string\0").map_err(|e| e.to_string())?;
+            let render_context_create = *lib
+                .get(b"mpv_render_context_create\0")
+                .map_err(|e| e.to_string())?;
+            let render_context_set_update_callback = *lib
+                .get(b"mpv_render_context_set_update_callback\0")
+                .map_err(|e| e.to_string())?;
+            let render_context_update = *lib
+                .get(b"mpv_render_context_update\0")
+                .map_err(|e| e.to_string())?;
+            let render_context_render = *lib
+                .get(b"mpv_render_context_render\0")
+                .map_err(|e| e.to_string())?;
+            let render_context_free = *lib
+                .get(b"mpv_render_context_free\0")
+                .map_err(|e| e.to_string())?;
 
             Ok(Self {
                 _lib: lib,
@@ -128,11 +162,16 @@ impl LibMpvApi {
                 wakeup,
                 free,
                 error_string,
+                render_context_create,
+                render_context_set_update_callback,
+                render_context_update,
+                render_context_render,
+                render_context_free,
             })
         }
     }
 
-    fn err_msg(&self, code: c_int) -> String {
+    pub(crate) fn err_msg(&self, code: c_int) -> String {
         unsafe {
             let ptr = (self.error_string)(code);
             if ptr.is_null() {
@@ -252,6 +291,7 @@ pub struct MpvEngine {
     api: Option<Arc<LibMpvApi>>,
     ctx: Option<MpvHandlePtr>,
     pub state: Arc<Mutex<MpvTelemetryState>>,
+    pub thumbnailer: Option<Arc<MpvThumbnailer>>,
     compositor: Arc<WindowCompositor>,
     shutdown: Arc<AtomicBool>,
 }
@@ -272,6 +312,7 @@ impl MpvEngine {
                 api: None,
                 ctx: None,
                 state,
+                thumbnailer: None,
                 compositor,
                 shutdown: Arc::new(AtomicBool::new(false)),
             }));
@@ -348,10 +389,12 @@ impl MpvEngine {
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let thumbnailer = Some(MpvThumbnailer::new(api.clone()));
         let engine = Arc::new(Self {
             api: Some(api.clone()),
             ctx: Some(MpvHandlePtr(raw_ctx)),
             state: state.clone(),
+            thumbnailer,
             compositor: compositor.clone(),
             shutdown: shutdown.clone(),
         });
@@ -459,16 +502,30 @@ impl MpvEngine {
             _ => monitor_hdr.hdr_active,
         };
 
+        let peak_nits = settings.hdr_subtitle_peak_nits.clamp(60, 400);
         if enable_passthrough {
             let _ = self.set_prop_str("target-colorspace-hint", "yes");
             let _ = self.set_prop_str("tone-mapping", "auto");
-            let _ = self.set_prop_str("sub-hdr-peak", "203");
+            let _ = self.set_prop_str("sub-hdr-peak", &peak_nits.to_string());
+            let _ = self.set_prop_str(
+                "sub-gray",
+                if settings.pgs_hdr_gray_dimming {
+                    "yes"
+                } else {
+                    "no"
+                },
+            );
         } else {
             let _ = self.set_prop_str("target-colorspace-hint", "no");
             let _ = self.set_prop_str("tone-mapping", "spline");
             let _ = self.set_prop_str("hdr-compute-peak", "yes");
             let _ = self.set_prop_str("gamut-mapping-mode", "perceptual");
+            let _ = self.set_prop_str("sub-gray", "no");
         }
+
+        let sub_scale = settings.subtitle_scale.clamp(0.65, 1.50);
+        let _ = self.set_prop_double("sub-scale", sub_scale);
+        let _ = self.set_prop_str("image-subs-video-resolution", "no");
 
         let _ = self.set_prop_str("hwdec", &settings.hwdec_mode);
         let _ = self.set_prop_str(
@@ -516,6 +573,9 @@ impl MpvEngine {
             return Err("未找到 libmpv-2.dll，请确认动态库已放置在应用目录或 resources 中".to_string());
         }
         self.apply_hdr_and_audio_settings(settings);
+        let _ = self.set_prop_str("keep-open", "yes");
+        let _ = self.set_prop_str("http-proxy", "");
+        let _ = self.set_prop_str("referrer", "");
         let _ = self.set_prop_str("user-agent", user_agent);
         let _ = self.set_prop_double("sub-delay", 0.0);
         if start_sec > 1.0 {
@@ -541,10 +601,69 @@ impl MpvEngine {
 
         self.compositor.set_video_layer_visible(true);
         self.command(&["loadfile", stream_url, "replace"])?;
+        if let Some(th) = &self.thumbnailer {
+            th.set_source(stream_url.to_string(), user_agent.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn load_live_stream(
+        &self,
+        stream_url: &str,
+        user_agent: Option<&str>,
+        referrer: Option<&str>,
+        http_proxy: Option<&str>,
+        settings: &PlayerSettings,
+    ) -> Result<(), String> {
+        if !self.is_available() {
+            return Err("未找到 libmpv-2.dll，请确认动态库已放置在应用目录或 resources 中".to_string());
+        }
+        self.apply_hdr_and_audio_settings(settings);
+        // Low-latency live stream buffer tuning (fast channel zapping & anti-drift)
+        let _ = self.set_prop_str("keep-open", "no");
+        let _ = self.set_prop_str("demuxer-max-bytes", "32MiB");
+        let _ = self.set_prop_str("demuxer-max-back-bytes", "8MiB");
+        let _ = self.set_prop_str("rtsp-transport", "tcp");
+        let _ = self.set_prop_str("http-proxy", http_proxy.unwrap_or(""));
+        let _ = self.set_prop_str(
+            "user-agent",
+            user_agent
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) LuminaIPTV/1.0"),
+        );
+        let _ = self.set_prop_str("referrer", referrer.unwrap_or(""));
+        let _ = self.set_prop_str("start", "none");
+        let _ = self.set_prop_double("speed", 1.0);
+        let _ = self.set_prop_double("sub-delay", 0.0);
+        let _ = self.set_prop_flag("pause", false);
+
+        {
+            let mut st = self.state.lock();
+            st.playing = true;
+            st.paused = false;
+            st.buffering = true;
+            st.time_pos = 0.0;
+            st.duration = 0.0;
+            st.speed = 1.0;
+            st.sub_delay = 0.0;
+            st.cache_duration_sec = 0.0;
+            st.cache_speed_bps = 0;
+            st.dropped_frames = 0;
+            st.tracks.clear();
+        }
+
+        if let Some(th) = &self.thumbnailer {
+            th.clear_source();
+        }
+        self.compositor.set_video_layer_visible(true);
+        self.command(&["loadfile", stream_url, "replace"])?;
         Ok(())
     }
 
     pub fn stop_playback(&self) {
+        if let Some(th) = &self.thumbnailer {
+            th.clear_source();
+        }
         if self.is_available() {
             let _ = self.command(&["stop"]);
         }
@@ -639,6 +758,11 @@ fn spawn_mpv_event_loop(
         let hdr_mode = initial_hdr_mode;
 
         while !shutdown.load(Ordering::Relaxed) {
+            if compositor.win32_fs_changed_flag.swap(false, Ordering::SeqCst) {
+                let fs_now = compositor.is_borderless_fullscreen();
+                let _ = app.emit("fullscreen-changed", fs_now);
+            }
+
             // Check if user toggled Windows HDR (Win + Alt + B) or moved to HDR monitor
             if compositor.display_changed_flag.swap(false, Ordering::SeqCst) {
                 let hdr_info = compositor.probe_hdr_status();
@@ -683,13 +807,17 @@ fn spawn_mpv_event_loop(
                 }
                 MPV_EVENT_END_FILE => {
                     let mut reason = 0;
+                    let mut err_code = 0;
                     if !ev.data.is_null() {
                         let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
                         reason = end.reason;
+                        err_code = end.error;
                     }
-                    // reason 0 == natural EOF
+                    // reason 0 == natural EOF, reason 4 == MPV_END_FILE_REASON_ERROR
                     if reason == 0 {
                         let _ = app.emit("mpv-eof", ());
+                    } else if reason == 4 || err_code < 0 {
+                        let _ = app.emit("mpv-load-error", api.err_msg(err_code));
                     }
                     force_emit = true;
                 }
