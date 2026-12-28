@@ -3,18 +3,22 @@ pub mod danmaku;
 pub mod dialogs;
 pub mod downloads;
 pub mod emby;
+pub mod fs_utils;
 pub mod iptv;
 pub mod mpv;
+pub mod protocol;
 pub mod proxy;
 pub mod sources;
 pub mod storage;
 pub mod subtitle;
 pub mod thumbnailer;
 pub mod trickplay;
+pub mod updater;
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use compositor::{MonitorHdrInfo, WindowCompositor};
-use danmaku::{DanmakuEpisodeCandidate, DanmakuLoadResult, DanmakuService};
+use danmaku::{
+    DanmakuEndpointAuth, DanmakuEpisodeCandidate, DanmakuLoadResult, DanmakuService,
+};
 use dialogs::{is_supported_video_path, pick_folder_dialog, pick_open_file_dialog};
 use downloads::{DownloadManager, DownloadTask};
 use emby::{
@@ -23,7 +27,6 @@ use emby::{
     ResolvedPlaybackSession, RoutePingResult,
 };
 use iptv::{IptvManager, LiveTvStatePayload};
-use md5::{Digest, Md5};
 use mpv::{MpvEngine, MpvTelemetryState};
 use parking_lot::Mutex;
 use proxy::{ProxyManager, ProxyStatusInfo};
@@ -34,15 +37,19 @@ use sources::{
 };
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use storage::{
     dpapi_encrypt, ClientIdentityConfig, EmbyServerProfile, LocalPlaybackRecord, PlayerSettings,
     PublicServerProfile, SeriesSkipRule, ServerRoute, StorageManager,
 };
 use subtitle::{OnlineSubtitleCandidate, SubtitleService};
-use tauri::{http, AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Semaphore;
 use trickplay::{TrickplayMeta, TrickplayService};
+use updater::{UpdateApplyRequest, UpdateCheckResult, UpdaterService};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -75,10 +82,17 @@ pub struct AppState {
     pub sources: Arc<ExternalSourceManager>,
     pub compositor: Arc<WindowCompositor>,
     pub mpv: Arc<MpvEngine>,
+    pub updater: Arc<UpdaterService>,
     pub main_hwnd: isize,
     pub image_semaphore: Arc<Semaphore>,
+    pub playback_gen: Arc<AtomicU64>,
+    pub allow_process_exit: Arc<AtomicBool>,
     active_session: Arc<Mutex<Option<ActiveSessionTracker>>>,
     startup_video_consumed: Arc<Mutex<bool>>,
+}
+
+fn bump_playback_gen(state: &AppState) -> u64 {
+    state.playback_gen.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -696,6 +710,7 @@ async fn start_playback(
     override_start_sec: Option<f64>,
 ) -> Result<ResolvedPlaybackSession, String> {
     flush_previous_session_on_switch(&state).await;
+    let expected_gen = bump_playback_gen(&state);
 
     let device_id = state.storage.device_id();
     let settings = state.storage.config.read().settings.clone();
@@ -838,6 +853,7 @@ async fn start_playback(
     let ps_cl = resolved.play_session_id.clone();
     let start_pos = resolved.start_position_sec;
     let ext_subs = resolved.external_subtitles.clone();
+    let gen_cl = state.playback_gen.clone();
 
     tokio::spawn(async move {
         let _ = emby_cl
@@ -845,6 +861,9 @@ async fn start_playback(
             .await;
 
         for (idx, sub) in ext_subs.iter().enumerate() {
+            if gen_cl.load(Ordering::SeqCst) != expected_gen {
+                break;
+            }
             let codec = sub.codec.as_deref().unwrap_or("srt");
             if let Ok(local_path) = sub_svc
                 .fetch_emby_external_subtitle(
@@ -857,6 +876,9 @@ async fn start_playback(
                 )
                 .await
             {
+                if gen_cl.load(Ordering::SeqCst) != expected_gen {
+                    break;
+                }
                 let select_first = idx == 0 && sub.is_default;
                 let _ = mpv_cl.add_external_subtitle(&local_path.display().to_string(), select_first);
             }
@@ -974,6 +996,7 @@ async fn start_local_file_playback(
         return Err(format!("文件不存在：{file_path}"));
     }
     flush_previous_session_on_switch(&state).await;
+    let _ = bump_playback_gen(&state);
 
     let file_name = path
         .file_name()
@@ -1110,6 +1133,7 @@ async fn start_live_channel_playback(
     referrer: Option<String>,
 ) -> Result<(), String> {
     flush_previous_session_on_switch(&state).await;
+    let _ = bump_playback_gen(&state);
 
     let settings = state.storage.config.read().settings.clone();
     let live_proxy = state.iptv.resolve_live_proxy_for_url(&url);
@@ -1181,6 +1205,7 @@ async fn start_external_source_playback(
     start_from_beginning: bool,
 ) -> Result<ExternalPlaybackLaunchResult, String> {
     flush_previous_session_on_switch(&state).await;
+    let expected_gen = bump_playback_gen(&state);
 
     let (kind, group, episode) = state
         .sources
@@ -1220,7 +1245,7 @@ async fn start_external_source_playback(
         &settings,
     )?;
 
-    // Mount sibling subtitles (local files directly, or WebDAV subtitles downloaded to cache)
+    // Mount sibling subtitles (local files directly, or WebDAV subtitles downloaded to cache with generation guard)
     if kind == "webdav" {
         let auth_opt = state.sources.get_source_basic_auth_header(&group.source_id);
         let http = state.proxy.api_client().clone();
@@ -1228,8 +1253,12 @@ async fn start_external_source_playback(
         let sub_cache = state.storage.sub_cache_dir.clone();
         let subs = episode.sibling_subtitles.clone();
         let ep_id_cl = episode.id.clone();
+        let gen_cl = state.playback_gen.clone();
         tokio::spawn(async move {
             for (idx, sub_url) in subs.iter().enumerate() {
+                if gen_cl.load(Ordering::SeqCst) != expected_gen {
+                    break;
+                }
                 let sub_ext = sub_url
                     .rsplit('.')
                     .next()
@@ -1242,12 +1271,19 @@ async fn start_external_source_playback(
                         req = req.header(reqwest::header::AUTHORIZATION, a);
                     }
                     if let Ok(r) = req.send().await {
-                        if r.status().is_success() {
+                        if r.status().is_success()
+                            && r.content_length().unwrap_or(0) <= 25 * 1024 * 1024
+                        {
                             if let Ok(b) = r.bytes().await {
-                                let _ = tokio::fs::write(&dest, &b).await;
+                                if b.len() <= 25 * 1024 * 1024 {
+                                    let _ = tokio::fs::write(&dest, &b).await;
+                                }
                             }
                         }
                     }
+                }
+                if gen_cl.load(Ordering::SeqCst) != expected_gen {
+                    break;
                 }
                 if dest.exists() {
                     let _ = mpv_cl.add_external_subtitle(&dest.display().to_string(), idx == 0);
@@ -1350,6 +1386,223 @@ fn mpv_frame_step(state: State<'_, AppState>, backward: bool) -> Result<(), Stri
 }
 
 #[tauri::command]
+fn mpv_set_aspect_and_panscan(
+    state: State<'_, AppState>,
+    aspect: String,
+    panscan: f64,
+) -> Result<(), String> {
+    state.mpv.set_aspect_and_panscan(&aspect, panscan)
+}
+
+// ============================================================================
+// System Tray, Window Close Lifecycle, Explorer Reveal & GitHub Self-Updater
+// ============================================================================
+
+fn hide_window_to_tray_inner(app: &AppHandle, state: &AppState) {
+    if state.compositor.is_borderless_fullscreen() {
+        state.compositor.set_borderless_fullscreen(false);
+        let _ = app.emit("fullscreen-changed", false);
+    }
+    // Pause active playback & hide video HWND so audio/swapchain never run orphaned while hidden
+    if state.mpv.state.lock().playing {
+        let _ = state.mpv.set_prop_flag("pause", true);
+        state.mpv.state.lock().paused = true;
+    }
+    state.compositor.set_video_layer_visible(false);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+fn restore_window_from_tray_inner(app: &AppHandle, state: &AppState) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    if state.active_session.lock().is_some() {
+        state.compositor.set_video_layer_visible(true);
+    }
+}
+
+fn flush_playback_blocking_before_quit(state: &AppState) {
+    let (last_pos, last_dur) = {
+        let st = state.mpv.state.lock();
+        (st.time_pos, st.duration)
+    };
+    state.mpv.stop_playback();
+    let active = state.active_session.lock().take();
+    match active {
+        Some(ActiveSessionTracker::Server {
+            server_id,
+            item_id,
+            media_source_id,
+            play_session_id,
+        }) => {
+            if let Some(server) = state.storage.get_server(&server_id) {
+                let device_id = state.storage.device_id();
+                let emby = state.emby.clone();
+                let dl = state.downloads.clone();
+                tauri::async_runtime::block_on(async move {
+                    let res = tokio::time::timeout(
+                        std::time::Duration::from_millis(1200),
+                        emby.report_stopped(
+                            &server,
+                            &device_id,
+                            &item_id,
+                            &media_source_id,
+                            &play_session_id,
+                            last_pos,
+                        ),
+                    )
+                    .await;
+                    let offline = !matches!(res, Ok(Ok(())));
+                    dl.record_local_and_queue_sync(
+                        &server_id,
+                        &item_id,
+                        &media_source_id,
+                        last_pos,
+                        offline,
+                    );
+                });
+            }
+        }
+        Some(ActiveSessionTracker::LocalFile { file_path }) => {
+            state
+                .storage
+                .upsert_local_history(&file_path, last_pos, last_dur);
+        }
+        Some(ActiveSessionTracker::ExternalSource {
+            group_id,
+            episode_id,
+        }) => {
+            state
+                .sources
+                .update_watch_progress(&group_id, &episode_id, last_pos, last_dur);
+        }
+        Some(ActiveSessionTracker::LiveTv) | None => {}
+    }
+}
+
+#[tauri::command]
+fn hide_to_tray(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    remember_choice: bool,
+) -> PlayerSettings {
+    if remember_choice {
+        state.storage.config.write().settings.close_behavior = "minimize_to_tray".to_string();
+        state.storage.save();
+    }
+    hide_window_to_tray_inner(&app, &state);
+    state.storage.config.read().settings.clone()
+}
+
+#[tauri::command]
+async fn confirm_quit_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    remember_choice: bool,
+) -> Result<(), String> {
+    if remember_choice {
+        state.storage.config.write().settings.close_behavior = "exit".to_string();
+        state.storage.save();
+    }
+    state.allow_process_exit.store(true, Ordering::SeqCst);
+    flush_previous_session_on_switch(&state).await;
+    state.mpv.stop_playback();
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let p = Path::new(path.trim());
+    if !p.exists() {
+        return Err(format!("本地路径不存在：{path}"));
+    }
+    let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // Strip Windows extended-length `\\?\` prefix for explorer.exe compatibility
+    let display_str = canonical.display().to_string();
+    let clean_path = display_str.strip_prefix(r"\\?\").unwrap_or(&display_str);
+    if canonical.is_dir() {
+        std::process::Command::new("explorer.exe")
+            .arg(clean_path)
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+    } else {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{clean_path}"))
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|e| format!("无效链接: {e}"))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err("仅允许打开 HTTP/HTTPS 网页链接".to_string());
+    }
+    #[cfg(windows)]
+    unsafe {
+        let lib = libloading::Library::new("shell32.dll").map_err(|e| e.to_string())?;
+        let shell_exec: libloading::Symbol<
+            unsafe extern "system" fn(
+                isize,
+                *const u16,
+                *const u16,
+                *const u16,
+                *const u16,
+                i32,
+            ) -> isize,
+        > = lib.get(b"ShellExecuteW\0").map_err(|e| e.to_string())?;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = format!("{}\0", parsed.as_str()).encode_utf16().collect();
+        let rc = shell_exec(
+            0,
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+        if rc <= 32 {
+            return Err(format!("调用默认浏览器失败 (code {rc})"));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_github_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    state.updater.check_latest_release().await
+}
+
+#[tauri::command]
+async fn download_and_apply_github_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: UpdateApplyRequest,
+) -> Result<(), String> {
+    let action = state
+        .updater
+        .download_and_prepare_update(&app, &request)
+        .await?;
+    state.allow_process_exit.store(true, Ordering::SeqCst);
+    flush_previous_session_on_switch(&state).await;
+    state.mpv.stop_playback();
+    action.spawn_detached()?;
+    let app_cl = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        app_cl.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
 async fn report_playback_heartbeat(
     state: State<'_, AppState>,
     position_sec: f64,
@@ -1414,6 +1667,7 @@ async fn stop_and_close_playback(
     state: State<'_, AppState>,
     final_position_sec: Option<f64>,
 ) -> Result<(), String> {
+    let _ = bump_playback_gen(&state);
     let (mpv_pos, mpv_dur) = {
         let st = state.mpv.state.lock();
         (st.time_pos, st.duration)
@@ -1425,6 +1679,11 @@ async fn stop_and_close_playback(
         let _ = app.emit("fullscreen-changed", false);
     }
     state.mpv.stop_playback();
+
+    let storage_for_prune = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = storage_for_prune.prune_caches_to_budget();
+    });
 
     let active = state.active_session.lock().take();
     match active {
@@ -1485,6 +1744,7 @@ async fn auto_load_danmaku(
     stream_url: Option<String>,
     user_agent: Option<String>,
 ) -> Result<DanmakuLoadResult, String> {
+    let auth = DanmakuEndpointAuth::from_settings(&state.storage.config.read().settings);
     state
         .danmaku
         .auto_match_and_load(
@@ -1495,6 +1755,7 @@ async fn auto_load_danmaku(
             file_size,
             stream_url.as_deref(),
             user_agent.as_deref(),
+            &auth,
         )
         .await
 }
@@ -1504,7 +1765,8 @@ async fn search_danmaku_episodes(
     state: State<'_, AppState>,
     keyword: String,
 ) -> Result<Vec<DanmakuEpisodeCandidate>, String> {
-    state.danmaku.search_episodes(&keyword).await
+    let auth = DanmakuEndpointAuth::from_settings(&state.storage.config.read().settings);
+    state.danmaku.search_episodes(&keyword, &auth).await
 }
 
 #[tauri::command]
@@ -1513,7 +1775,11 @@ async fn load_danmaku_by_episode_id(
     episode_id: i64,
     title_label: String,
 ) -> Result<DanmakuLoadResult, String> {
-    state.danmaku.load_by_episode_id(episode_id, title_label).await
+    let auth = DanmakuEndpointAuth::from_settings(&state.storage.config.read().settings);
+    state
+        .danmaku
+        .load_by_episode_id(episode_id, title_label, &auth)
+        .await
 }
 
 #[tauri::command]
@@ -1530,7 +1796,7 @@ async fn search_online_subtitles(
     } else {
         state.storage.get_server(&server_id)
     };
-    let assrt_token = state.storage.config.read().settings.assrt_api_token.clone();
+    let settings = state.storage.config.read().settings.clone();
     state
         .subtitle
         .search_online_subtitles(
@@ -1539,7 +1805,7 @@ async fn search_online_subtitles(
             &title,
             stream_url.as_deref(),
             file_size,
-            assrt_token.as_deref(),
+            &settings,
         )
         .await
 }
@@ -1555,13 +1821,13 @@ async fn download_and_mount_online_subtitle(
     } else {
         state.storage.get_server(&server_id)
     };
-    let assrt_token = state.storage.config.read().settings.assrt_api_token.clone();
+    let settings = state.storage.config.read().settings.clone();
     let local_path = state
         .subtitle
         .download_online_subtitle(
             server.as_ref(),
             &candidate,
-            assrt_token.as_deref(),
+            &settings,
             &state.storage.sub_cache_dir,
         )
         .await?;
@@ -1576,7 +1842,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("embyimg", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn(async move {
-                let response = handle_emby_image_protocol(&app, request).await;
+                let response = protocol::handle_emby_image_protocol(&app, request).await;
                 responder.respond(response);
             });
         })
@@ -1609,6 +1875,7 @@ pub fn run() {
             );
             let iptv = IptvManager::new(storage.clone(), proxy.clone(), emby.clone());
             let sources = ExternalSourceManager::new(storage.clone(), proxy.clone());
+            let updater = UpdaterService::new(proxy.clone());
 
             let main_win = app
                 .get_webview_window("main")
@@ -1629,6 +1896,55 @@ pub fn run() {
                     .expect("Fallback MpvEngine struct creation")
                 });
 
+            // Initialize Windows System Tray Icon & Context Menu
+            if let Ok(show_item) =
+                MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)
+            {
+                if let (Ok(sep), Ok(quit_item)) = (
+                    PredefinedMenuItem::separator(app),
+                    MenuItem::with_id(app, "tray_quit", "退出 Lumina", true, None::<&str>),
+                ) {
+                    if let Ok(tray_menu) = Menu::with_items(app, &[&show_item, &sep, &quit_item]) {
+                        let mut builder = TrayIconBuilder::with_id("lumina-tray")
+                            .tooltip("Lumina Emby Player")
+                            .menu(&tray_menu)
+                            .show_menu_on_left_click(false)
+                            .on_menu_event(|app_handle, ev| match ev.id.as_ref() {
+                                "tray_show" => {
+                                    if let Some(st) = app_handle.try_state::<AppState>() {
+                                        restore_window_from_tray_inner(app_handle, &st);
+                                    }
+                                }
+                                "tray_quit" => {
+                                    if let Some(st) = app_handle.try_state::<AppState>() {
+                                        st.allow_process_exit.store(true, Ordering::SeqCst);
+                                        flush_playback_blocking_before_quit(&st);
+                                    }
+                                    app_handle.exit(0);
+                                }
+                                _ => {}
+                            })
+                            .on_tray_icon_event(|tray, ev| {
+                                if let TrayIconEvent::Click {
+                                    button: MouseButton::Left,
+                                    button_state: MouseButtonState::Up,
+                                    ..
+                                } = ev
+                                {
+                                    let app_handle = tray.app_handle();
+                                    if let Some(st) = app_handle.try_state::<AppState>() {
+                                        restore_window_from_tray_inner(app_handle, &st);
+                                    }
+                                }
+                            });
+                        if let Some(icon) = app.default_window_icon().cloned() {
+                            builder = builder.icon(icon);
+                        }
+                        let _ = builder.build(app);
+                    }
+                }
+            }
+
             app.manage(AppState {
                 storage,
                 proxy,
@@ -1641,8 +1957,11 @@ pub fn run() {
                 sources,
                 compositor,
                 mpv,
+                updater,
                 main_hwnd: main_hwnd_isize,
                 image_semaphore: Arc::new(Semaphore::new(8)),
+                playback_gen: Arc::new(AtomicU64::new(0)),
+                allow_process_exit: Arc::new(AtomicBool::new(false)),
                 active_session: Arc::new(Mutex::new(None)),
                 startup_video_consumed: Arc::new(Mutex::new(false)),
             });
@@ -1650,64 +1969,37 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(state) = window.try_state::<AppState>() {
-                    let (last_pos, last_dur) = {
-                        let st = state.mpv.state.lock();
-                        (st.time_pos, st.duration)
-                    };
-                    state.mpv.stop_playback();
-                    let active = state.active_session.lock().take();
-                    match active {
-                        Some(ActiveSessionTracker::Server {
-                            server_id,
-                            item_id,
-                            media_source_id,
-                            play_session_id,
-                        }) => {
-                            if let Some(server) = state.storage.get_server(&server_id) {
-                                let device_id = state.storage.device_id();
-                                let emby = state.emby.clone();
-                                let dl = state.downloads.clone();
-                                tauri::async_runtime::block_on(async move {
-                                    let res = tokio::time::timeout(
-                                        std::time::Duration::from_millis(1200),
-                                        emby.report_stopped(
-                                            &server,
-                                            &device_id,
-                                            &item_id,
-                                            &media_source_id,
-                                            &play_session_id,
-                                            last_pos,
-                                        ),
-                                    )
-                                    .await;
-                                    let offline = !matches!(res, Ok(Ok(())));
-                                    dl.record_local_and_queue_sync(
-                                        &server_id,
-                                        &item_id,
-                                        &media_source_id,
-                                        last_pos,
-                                        offline,
-                                    );
-                                });
+                    if !state.allow_process_exit.load(Ordering::SeqCst) {
+                        let behavior = state
+                            .storage
+                            .config
+                            .read()
+                            .settings
+                            .close_behavior
+                            .clone();
+                        match behavior.as_str() {
+                            "minimize_to_tray" => {
+                                api.prevent_close();
+                                hide_window_to_tray_inner(window.app_handle(), &state);
+                                return;
+                            }
+                            "exit" => {
+                                // fall through to graceful quit flush
+                            }
+                            _ => {
+                                // "ask" (default): prompt user in UI whether to minimize to tray or quit
+                                api.prevent_close();
+                                let _ = window.show();
+                                let _ = window.unminimize();
+                                let _ = window.set_focus();
+                                let _ = window.emit("request-close-confirm", ());
+                                return;
                             }
                         }
-                        Some(ActiveSessionTracker::LocalFile { file_path }) => {
-                            state
-                                .storage
-                                .upsert_local_history(&file_path, last_pos, last_dur);
-                        }
-                        Some(ActiveSessionTracker::ExternalSource {
-                            group_id,
-                            episode_id,
-                        }) => {
-                            state
-                                .sources
-                                .update_watch_progress(&group_id, &episode_id, last_pos, last_dur);
-                        }
-                        Some(ActiveSessionTracker::LiveTv) | None => {}
                     }
+                    flush_playback_blocking_before_quit(&state);
                 }
             }
         })
@@ -1769,6 +2061,13 @@ pub fn run() {
             mpv_set_sub_delay,
             mpv_add_local_subtitle,
             mpv_frame_step,
+            mpv_set_aspect_and_panscan,
+            hide_to_tray,
+            confirm_quit_app,
+            reveal_in_explorer,
+            open_external_url,
+            check_github_update,
+            download_and_apply_github_update,
             report_playback_heartbeat,
             stop_and_close_playback,
             auto_load_danmaku,
@@ -1779,209 +2078,4 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lumina Emby Player");
-}
-
-async fn handle_emby_image_protocol(
-    app: &AppHandle,
-    request: http::Request<Vec<u8>>,
-) -> http::Response<Vec<u8>> {
-    let Some(state) = app.try_state::<AppState>() else {
-        return empty_response(503);
-    };
-
-    let uri = request.uri();
-    let segs: Vec<&str> = uri
-        .path()
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if segs.is_empty() {
-        return empty_response(400);
-    }
-
-    // Special Route 0: Real-time libmpv offscreen keyframe thumbnail -> /__live_thumb/{cache_key}
-    if segs[0] == "__live_thumb" && segs.len() >= 2 {
-        if let Some(th) = &state.mpv.thumbnailer {
-            if let Some(bmp) = th.get_cached_bmp(segs[1]) {
-                return image_bytes_response(bmp, "image/bmp");
-            }
-        }
-        return empty_response(404);
-    }
-
-    // Special Route 1: Emby .bif Trickplay frame -> /__bif/{cache_key}/{frame_idx}
-    if segs[0] == "__bif" && segs.len() >= 3 {
-        if let Ok(idx) = segs[2].parse::<usize>() {
-            if let Some(jpeg) = state.trickplay.get_bif_frame_jpeg(segs[1], idx).await {
-                return image_bytes_response(jpeg, "image/jpeg");
-            }
-        }
-        return empty_response(404);
-    }
-
-    // Special Route 2: Jellyfin Trickplay tile grid -> /__jftile/{server_id}/{item_id}/{ms_id}/{width}/{tile_idx}
-    if segs[0] == "__jftile" && segs.len() >= 6 {
-        let (Ok(w), Ok(t_idx)) = (segs[4].parse::<u32>(), segs[5].parse::<u32>()) else {
-            return empty_response(400);
-        };
-        if let Some(server) = state.storage.get_server(segs[1]) {
-            let device_id = state.storage.device_id();
-            if let Some(jpeg) = state
-                .trickplay
-                .fetch_jellyfin_tile_jpeg(&server, &device_id, segs[2], segs[3], w, t_idx)
-                .await
-            {
-                return image_bytes_response(jpeg, "image/jpeg");
-            }
-        }
-        return empty_response(404);
-    }
-
-    // Special Route 3: External proxied & disk-cached image (TMDB posters / backdrops) -> /__extimg/{url_safe_b64}
-    if segs[0] == "__extimg" && segs.len() >= 2 {
-        let Ok(raw_url_bytes) = URL_SAFE_NO_PAD.decode(segs[1]) else {
-            return empty_response(400);
-        };
-        let Ok(remote_url) = String::from_utf8(raw_url_bytes) else {
-            return empty_response(400);
-        };
-        if !remote_url.starts_with("http://") && !remote_url.starts_with("https://") {
-            return empty_response(400);
-        }
-
-        let mut hasher = Md5::new();
-        hasher.update(remote_url.as_bytes());
-        let hash_hex = hex::encode(hasher.finalize());
-        let cache_file = state
-            .storage
-            .image_cache_dir
-            .join(format!("ext_{hash_hex}.img"));
-
-        if cache_file.exists() {
-            if let Ok(bytes) = tokio::fs::read(&cache_file).await {
-                if !bytes.is_empty() {
-                    let mime = sniff_image_mime(&bytes);
-                    return image_bytes_response(bytes, mime);
-                }
-            }
-        }
-
-        let _permit = state.image_semaphore.acquire().await;
-        if let Ok(resp) = state.proxy.api_client().get(&remote_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(b) = resp.bytes().await {
-                    let vec = b.to_vec();
-                    if !vec.is_empty() {
-                        let _ = tokio::fs::write(&cache_file, &vec).await;
-                        let mime = sniff_image_mime(&vec);
-                        return image_bytes_response(vec, mime);
-                    }
-                }
-            }
-        }
-        return empty_response(404);
-    }
-
-    if segs.len() < 3 {
-        return empty_response(400);
-    }
-
-    let server_id = segs[0];
-    let item_id = segs[1];
-    let image_type = segs[2];
-
-    let mut tag: Option<String> = None;
-    let mut max_width: Option<u32> = None;
-    if let Some(q) = uri.query() {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "tag" if !v.is_empty() => tag = Some(v.to_string()),
-                    "maxWidth" => max_width = v.parse::<u32>().ok(),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let cache_key_raw = format!(
-        "{server_id}_{item_id}_{image_type}_{}_{}",
-        tag.as_deref().unwrap_or("notag"),
-        max_width.unwrap_or(0)
-    );
-    let mut hasher = Md5::new();
-    hasher.update(cache_key_raw.as_bytes());
-    let hash_hex = hex::encode(hasher.finalize());
-    let cache_file = state.storage.image_cache_dir.join(format!("{hash_hex}.img"));
-
-    if cache_file.exists() {
-        if let Ok(bytes) = tokio::fs::read(&cache_file).await {
-            if !bytes.is_empty() {
-                let mime = sniff_image_mime(&bytes);
-                return image_bytes_response(bytes, mime);
-            }
-        }
-    }
-
-    let Some(server) = state.storage.get_server(server_id) else {
-        return empty_response(404);
-    };
-    let _permit = state.image_semaphore.acquire().await;
-    let device_id = state.storage.device_id();
-
-    match state
-        .emby
-        .fetch_image_bytes(
-            &server,
-            &device_id,
-            item_id,
-            image_type,
-            tag.as_deref(),
-            max_width,
-        )
-        .await
-    {
-        Ok((bytes, content_type)) if !bytes.is_empty() => {
-            let _ = tokio::fs::write(&cache_file, &bytes).await;
-            image_bytes_response(bytes, &content_type)
-        }
-        _ => empty_response(404),
-    }
-}
-
-fn image_bytes_response(bytes: Vec<u8>, content_type: &str) -> http::Response<Vec<u8>> {
-    http::Response::builder()
-        .status(200)
-        .header(http::header::CONTENT_TYPE, content_type)
-        .header(
-            http::header::CACHE_CONTROL,
-            "public, max-age=31536000, immutable",
-        )
-        .header("Access-Control-Allow-Origin", "*")
-        .body(bytes)
-        .unwrap()
-}
-
-fn sniff_image_mime(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"BM") {
-        "image/bmp"
-    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png"
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        "image/jpeg"
-    }
-}
-
-fn empty_response(status: u16) -> http::Response<Vec<u8>> {
-    http::Response::builder()
-        .status(status)
-        .header("Access-Control-Allow-Origin", "*")
-        .body(Vec::new())
-        .unwrap()
 }

@@ -1,11 +1,18 @@
 import React, { useEffect, useState } from "react";
 import { Check, Loader2, Plus, Trash2, X } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../stores/useAppStore";
 import type { ClientIdentityConfig, RoutePingResult } from "../../types/emby";
 
 export const AddServerModal: React.FC = () => {
-  const { showAddServerModal, servers, setShowAddServerModal, loginServer } =
-    useAppStore();
+  const { showAddServerModal, setShowAddServerModal, loginServer } =
+    useAppStore(
+      useShallow((s) => ({
+        showAddServerModal: s.showAddServerModal,
+        setShowAddServerModal: s.setShowAddServerModal,
+        loginServer: s.loginServer,
+      }))
+    );
 
   const [name, setName] = useState("");
   const [serverType, setServerType] = useState<"auto" | "emby" | "jellyfin">(
@@ -294,7 +301,19 @@ export const RouteSwitcherModal: React.FC = () => {
     addRoute,
     removeServer,
     updateServerIdentity,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      showRouteSwitcherModal: s.showRouteSwitcherModal,
+      servers: s.servers,
+      activeServerId: s.activeServerId,
+      setShowRouteSwitcherModal: s.setShowRouteSwitcherModal,
+      pingRoutes: s.pingRoutes,
+      switchRoute: s.switchRoute,
+      addRoute: s.addRoute,
+      removeServer: s.removeServer,
+      updateServerIdentity: s.updateServerIdentity,
+    }))
+  );
 
   const server = servers.find((s) => s.id === activeServerId);
   const [testing, setTesting] = useState(false);

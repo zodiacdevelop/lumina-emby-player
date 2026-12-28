@@ -1,3 +1,4 @@
+use crate::fs_utils::{enforce_dirs_lru_budget, AtomicJsonStore};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -5,6 +6,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,17 +74,17 @@ impl ClientIdentityConfig {
                 self.custom_version
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "0.1.0".to_string()),
+                    .unwrap_or_else(|| "0.2.0".to_string()),
                 self.custom_user_agent
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "LuminaPlayer/0.1.0 (Windows NT 10.0; Win64; x64)".to_string()),
+                    .unwrap_or_else(|| "LuminaPlayer/0.2.0 (Windows NT 10.0; Win64; x64)".to_string()),
             ),
             _ => (
                 "Lumina".to_string(),
                 "Windows 11 PC".to_string(),
-                "0.1.0".to_string(),
-                "LuminaPlayer/0.1.0 (Windows NT 10.0; Win64; x64)".to_string(),
+                "0.2.0".to_string(),
+                "LuminaPlayer/0.2.0 (Windows NT 10.0; Win64; x64)".to_string(),
             ),
         }
     }
@@ -181,6 +184,9 @@ pub struct LocalPlaybackRecord {
     pub last_played_ms: u64,
 }
 
+/// Runtime settings structure (also sent over Tauri IPC).
+/// Note: when persisted to `config.json`, sensitive API keys/secrets are encrypted via Windows DPAPI
+/// inside `PersistedConfig::encrypted_secrets` and stripped from plaintext JSON via `clean_for_disk()`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerSettings {
@@ -199,13 +205,10 @@ pub struct PlayerSettings {
     /// "auto" | "button" | "off"
     pub skip_intro_mode: String,
     pub hold_speed_multiplier: f64,
-    /// HDR subtitle peak luminance in nits (80..300) — tames blinding PGS/ASS white levels
     #[serde(default = "default_hdr_sub_peak_nits")]
     pub hdr_subtitle_peak_nits: u32,
-    /// Monochrome de-tint / luminance clamp for graphic bitmap subtitles (PGS/VobSub) in HDR
     #[serde(default = "default_true_flag")]
     pub pgs_hdr_gray_dimming: bool,
-    /// Global subtitle scale (0.70..1.40) applied to text & graphic subtitles
     #[serde(default = "default_subtitle_scale")]
     pub subtitle_scale: f64,
     pub danmaku_enabled: bool,
@@ -214,8 +217,24 @@ pub struct PlayerSettings {
     pub danmaku_font_size: u32,
     pub danmaku_speed: f64,
     pub danmaku_offset_sec: f64,
-    pub assrt_api_token: Option<String>,
+    /// "ask" | "minimize_to_tray" | "exit"
+    #[serde(default = "default_close_behavior")]
+    pub close_behavior: String,
+    #[serde(default = "default_true_flag")]
+    pub auto_check_updates: bool,
     #[serde(default)]
+    pub keybindings: HashMap<String, String>,
+    #[serde(default = "default_danmaku_api_base")]
+    pub danmaku_api_base_url: String,
+    #[serde(default)]
+    pub danmaku_app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danmaku_app_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assrt_api_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opensubtitles_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmdb_api_key: Option<String>,
 }
 
@@ -239,6 +258,14 @@ fn default_subtitle_scale() -> f64 {
     1.0
 }
 
+fn default_close_behavior() -> String {
+    "ask".to_string()
+}
+
+fn default_danmaku_api_base() -> String {
+    "https://api.dandanplay.net".to_string()
+}
+
 impl Default for PlayerSettings {
     fn default() -> Self {
         Self {
@@ -260,10 +287,27 @@ impl Default for PlayerSettings {
             danmaku_font_size: 23,
             danmaku_speed: 1.0,
             danmaku_offset_sec: 0.0,
+            close_behavior: default_close_behavior(),
+            auto_check_updates: true,
+            keybindings: HashMap::new(),
+            danmaku_api_base_url: default_danmaku_api_base(),
+            danmaku_app_id: None,
+            danmaku_app_secret: None,
             assrt_api_token: None,
+            opensubtitles_api_key: None,
             tmdb_api_key: None,
         }
     }
+}
+
+/// DPAPI-encrypted secret vault persisted on disk in `config.json` (never plaintext!)
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedSettingsSecrets {
+    pub assrt_api_token_enc: Option<String>,
+    pub opensubtitles_api_key_enc: Option<String>,
+    pub tmdb_api_key_enc: Option<String>,
+    pub danmaku_app_secret_enc: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +317,8 @@ pub struct PersistedConfig {
     pub active_server_id: Option<String>,
     pub servers: Vec<EmbyServerProfile>,
     pub settings: PlayerSettings,
+    #[serde(default)]
+    pub encrypted_secrets: EncryptedSettingsSecrets,
     pub series_skip_rules: HashMap<String, SeriesSkipRule>,
     #[serde(default)]
     pub local_history: Vec<LocalPlaybackRecord>,
@@ -285,6 +331,7 @@ impl Default for PersistedConfig {
             active_server_id: None,
             servers: Vec::new(),
             settings: PlayerSettings::default(),
+            encrypted_secrets: EncryptedSettingsSecrets::default(),
             series_skip_rules: HashMap::new(),
             local_history: Vec::new(),
         }
@@ -292,7 +339,7 @@ impl Default for PersistedConfig {
 }
 
 pub struct StorageManager {
-    config_path: PathBuf,
+    store: AtomicJsonStore,
     pub app_data_dir: PathBuf,
     pub app_cache_dir: PathBuf,
     pub image_cache_dir: PathBuf,
@@ -309,35 +356,58 @@ impl StorageManager {
         let _ = fs::create_dir_all(&sub_cache_dir);
 
         let config_path = app_data_dir.join("config.json");
-        let loaded = if config_path.exists() {
-            fs::read_to_string(&config_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<PersistedConfig>(&raw).ok())
-        } else {
-            None
-        };
+        let existed = config_path.exists();
+        let store = AtomicJsonStore::new(config_path);
+        let (mut config, had_corruption): (PersistedConfig, bool) = store.load_or_backup_default();
 
-        let config = loaded.unwrap_or_default();
+        // Hydrate decrypted API keys into runtime memory & auto-migrate any legacy plaintext fields
+        let migrated = hydrate_runtime_secrets(&mut config);
+
+        // Enforce 512 MB mtime LRU cache cap on startup
+        let trickplay_dir = app_cache_dir.join("trickplay");
+        let _ = enforce_dirs_lru_budget(
+            &[
+                image_cache_dir.as_path(),
+                sub_cache_dir.as_path(),
+                trickplay_dir.as_path(),
+            ],
+            DEFAULT_CACHE_BUDGET_BYTES,
+        );
+
         let mgr = Self {
-            config_path,
+            store,
             app_data_dir,
             app_cache_dir,
             image_cache_dir,
             sub_cache_dir,
             config: RwLock::new(config),
         };
-        mgr.save();
+
+        // Only write on boot if creating fresh config, migrating plaintext secrets, or after safely backing up a corrupt file
+        if !existed || migrated || had_corruption {
+            mgr.save();
+        }
         mgr
     }
 
     pub fn save(&self) {
-        let cfg = self.config.read().clone();
-        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            let tmp_path = self.config_path.with_extension("json.tmp");
-            if fs::write(&tmp_path, json).is_ok() {
-                let _ = fs::rename(&tmp_path, &self.config_path);
-            }
+        let mut disk_copy = self.config.read().clone();
+        seal_secrets_for_disk(&mut disk_copy);
+        if let Err(err) = self.store.save_atomic(&disk_copy) {
+            eprintln!("[Lumina] Failed saving config.json: {err}");
         }
+    }
+
+    pub fn prune_caches_to_budget(&self) -> u64 {
+        let trickplay_dir = self.app_cache_dir.join("trickplay");
+        enforce_dirs_lru_budget(
+            &[
+                self.image_cache_dir.as_path(),
+                self.sub_cache_dir.as_path(),
+                trickplay_dir.as_path(),
+            ],
+            DEFAULT_CACHE_BUDGET_BYTES,
+        )
     }
 
     pub fn get_server(&self, server_id: &str) -> Option<EmbyServerProfile> {
@@ -371,6 +441,10 @@ impl StorageManager {
         if self.image_cache_dir.exists() {
             let _ = fs::remove_dir_all(&self.image_cache_dir);
         }
+        if self.sub_cache_dir.exists() {
+            let _ = fs::remove_dir_all(&self.sub_cache_dir);
+        }
+        let _ = fs::create_dir_all(&self.sub_cache_dir);
         fs::create_dir_all(&self.image_cache_dir).map_err(|e| e.to_string())
     }
 
@@ -452,6 +526,64 @@ impl StorageManager {
     }
 }
 
+fn hydrate_runtime_secrets(cfg: &mut PersistedConfig) -> bool {
+    let mut had_legacy_plaintext = false;
+
+    let merge_one = |plain_slot: &mut Option<String>,
+                     enc_slot: &Option<String>,
+                     migrated: &mut bool| {
+        if plain_slot.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            *migrated = true;
+        } else if let Some(enc) = enc_slot {
+            if let Ok(dec) = dpapi_decrypt(enc) {
+                if !dec.trim().is_empty() {
+                    *plain_slot = Some(dec);
+                }
+            }
+        }
+    };
+
+    merge_one(
+        &mut cfg.settings.assrt_api_token,
+        &cfg.encrypted_secrets.assrt_api_token_enc,
+        &mut had_legacy_plaintext,
+    );
+    merge_one(
+        &mut cfg.settings.opensubtitles_api_key,
+        &cfg.encrypted_secrets.opensubtitles_api_key_enc,
+        &mut had_legacy_plaintext,
+    );
+    merge_one(
+        &mut cfg.settings.tmdb_api_key,
+        &cfg.encrypted_secrets.tmdb_api_key_enc,
+        &mut had_legacy_plaintext,
+    );
+    merge_one(
+        &mut cfg.settings.danmaku_app_secret,
+        &cfg.encrypted_secrets.danmaku_app_secret_enc,
+        &mut had_legacy_plaintext,
+    );
+
+    had_legacy_plaintext
+}
+
+fn seal_secrets_for_disk(cfg: &mut PersistedConfig) {
+    let enc_opt = |plain: &mut Option<String>| -> Option<String> {
+        let val = plain.take()?.trim().to_string();
+        if val.is_empty() {
+            None
+        } else {
+            dpapi_encrypt(&val).ok()
+        }
+    };
+
+    cfg.encrypted_secrets.assrt_api_token_enc = enc_opt(&mut cfg.settings.assrt_api_token);
+    cfg.encrypted_secrets.opensubtitles_api_key_enc =
+        enc_opt(&mut cfg.settings.opensubtitles_api_key);
+    cfg.encrypted_secrets.tmdb_api_key_enc = enc_opt(&mut cfg.settings.tmdb_api_key);
+    cfg.encrypted_secrets.danmaku_app_secret_enc = enc_opt(&mut cfg.settings.danmaku_app_secret);
+}
+
 fn dir_size(path: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
@@ -494,8 +626,6 @@ pub fn dpapi_encrypt(plain: &str) -> Result<String, String> {
 
         let encrypted =
             std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        // Free buffer allocated by CryptProtectData via LocalFree semantics
-        // Note: LocalFree on HLOCAL
         #[link(name = "kernel32")]
         extern "system" {
             fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;

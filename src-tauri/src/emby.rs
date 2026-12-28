@@ -847,8 +847,12 @@ impl EmbyClient {
         let prefix = server.api_prefix();
 
         let item = self.get_item_detail(server, device_id, item_id).await?;
-        let start_position_sec = if resume_from_saved && item.user_data.playback_position_ticks > 0 {
-            (item.user_data.playback_position_ticks as f64) / 10_000_000.0
+        let saved_ticks = item.user_data.playback_position_ticks;
+        let total_ticks = item.run_time_ticks.unwrap_or(0);
+        let near_end_finished =
+            total_ticks > 300_000_000 && saved_ticks >= (total_ticks / 100) * 96;
+        let start_position_sec = if resume_from_saved && saved_ticks > 0 && !near_end_finished {
+            (saved_ticks as f64) / 10_000_000.0
         } else {
             0.0
         };

@@ -79,14 +79,13 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
     }
   }, [timePos, paused, playbackSpeed, comments, settings.danmakuOffsetSec]);
 
+  const isActive = settings.danmakuEnabled && comments.length > 0;
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-
-    let rafId = 0;
-    let lastFrameTs = performance.now();
 
     const resize = () => {
       const dpr = window.devicePixelRatio || 1;
@@ -95,9 +94,21 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
       canvas.width = Math.max(1, Math.floor(w * dpr));
       canvas.height = Math.max(1, Math.floor(h * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
     };
     resize();
+
+    if (!isActive) {
+      bulletsRef.current = [];
+      return;
+    }
+
+    const ro = new ResizeObserver(() => resize());
+    ro.observe(canvas);
     window.addEventListener("resize", resize);
+
+    let rafId = 0;
+    let lastFrameTs = performance.now();
 
     const renderFrame = (now: number) => {
       const dt = Math.min(0.1, Math.max(0, (now - lastFrameTs) / 1000));
@@ -213,9 +224,10 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
     rafId = requestAnimationFrame(renderFrame);
     return () => {
       cancelAnimationFrame(rafId);
+      ro.disconnect();
       window.removeEventListener("resize", resize);
     };
-  }, []);
+  }, [isActive]);
 
   return (
     <canvas

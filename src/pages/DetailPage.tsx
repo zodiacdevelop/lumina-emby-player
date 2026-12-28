@@ -10,6 +10,7 @@ import {
   RotateCcw,
   User,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
 import {
   type EmbyMediaItem,
@@ -34,10 +35,24 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
     playbackClosedVersion,
     playMedia,
     enqueueDownload,
+    loadDashboard,
     navigate,
     saveSeriesSkip,
     showToast,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      activeServerId: s.activeServerId,
+      downloads: s.downloads,
+      seriesSkipRules: s.seriesSkipRules,
+      playbackClosedVersion: s.playbackClosedVersion,
+      playMedia: s.playMedia,
+      enqueueDownload: s.enqueueDownload,
+      loadDashboard: s.loadDashboard,
+      navigate: s.navigate,
+      saveSeriesSkip: s.saveSeriesSkip,
+      showToast: s.showToast,
+    }))
+  );
 
   const [item, setItem] = useState<EmbyMediaItem | null>(null);
   const [loading, setLoading] = useState(true);
@@ -62,6 +77,7 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
 
   useEffect(() => {
     if (!activeServerId) return;
+    let cancelled = false;
     const isInitialLoad = !item || item.Id !== itemId;
     if (isInitialLoad) {
       setLoading(true);
@@ -73,6 +89,7 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
       itemId,
     })
       .then((detail) => {
+        if (cancelled) return;
         setItem(detail);
         setSelectedSourceId((prev) =>
           prev && detail.MediaSources?.some((m) => m.Id === prev)
@@ -97,15 +114,26 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
             }
           )
             .then((res) => {
+              if (cancelled) return;
               setSeasons(res.seasons);
               setSelectedSeasonId(keepSeason ?? res.seasons[0]?.Id ?? "");
               setEpisodes(res.episodes);
             })
-            .finally(() => setEpisodesLoading(false));
+            .finally(() => {
+              if (!cancelled) setEpisodesLoading(false);
+            });
         }
       })
-      .catch((err) => showToast(`加载失败: ${String(err)}`))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!cancelled) showToast(`加载失败: ${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeServerId, itemId, playbackClosedVersion]);
 
   const handleSelectSeason = async (seasonId: string) => {
@@ -193,28 +221,38 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
 
   const handleTogglePlayed = async () => {
     const next = !item.UserData.Played;
-    await invoke("toggle_item_played", {
-      serverId: activeServerId,
-      itemId: item.Id,
-      played: next,
-    });
-    setItem({
-      ...item,
-      UserData: { ...item.UserData, Played: next },
-    });
+    try {
+      await invoke("toggle_item_played", {
+        serverId: activeServerId,
+        itemId: item.Id,
+        played: next,
+      });
+      setItem({
+        ...item,
+        UserData: { ...item.UserData, Played: next },
+      });
+      void loadDashboard(false);
+    } catch (err) {
+      showToast(`更新观看状态失败: ${String(err)}`);
+    }
   };
 
   const handleToggleFavorite = async () => {
     const next = !item.UserData.IsFavorite;
-    await invoke("toggle_item_favorite", {
-      serverId: activeServerId,
-      itemId: item.Id,
-      favorite: next,
-    });
-    setItem({
-      ...item,
-      UserData: { ...item.UserData, IsFavorite: next },
-    });
+    try {
+      await invoke("toggle_item_favorite", {
+        serverId: activeServerId,
+        itemId: item.Id,
+        favorite: next,
+      });
+      setItem({
+        ...item,
+        UserData: { ...item.UserData, IsFavorite: next },
+      });
+      void loadDashboard(false);
+    } catch (err) {
+      showToast(`更新收藏状态失败: ${String(err)}`);
+    }
   };
 
   return (

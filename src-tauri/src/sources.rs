@@ -1,9 +1,12 @@
 use crate::dialogs::is_supported_video_path;
+use crate::fs_utils::AtomicJsonStore;
 use crate::proxy::ProxyManager;
 use crate::storage::{dpapi_decrypt, dpapi_encrypt, StorageManager};
 use base64::{engine::general_purpose::STANDARD as BASE64, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use md5::{Digest, Md5};
 use parking_lot::RwLock;
+use quick_xml::events::Event;
+use quick_xml::Reader;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
@@ -79,6 +82,8 @@ pub struct ScrapedMediaGroup {
 pub struct ExternalSourcesPayload {
     pub sources: Vec<ExternalStorageSource>,
     pub groups: Vec<ScrapedMediaGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -149,7 +154,7 @@ struct TmdbScrapedMeta {
 }
 
 pub struct ExternalSourceManager {
-    state_file: PathBuf,
+    store: AtomicJsonStore,
     state: RwLock<PersistedSourcesState>,
     storage: Arc<StorageManager>,
     proxy: Arc<ProxyManager>,
@@ -157,18 +162,11 @@ pub struct ExternalSourceManager {
 
 impl ExternalSourceManager {
     pub fn new(storage: Arc<StorageManager>, proxy: Arc<ProxyManager>) -> Arc<Self> {
-        let state_file = storage.app_data_dir.join("external_sources.json");
-        let loaded: PersistedSourcesState = if state_file.exists() {
-            fs::read_to_string(&state_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            PersistedSourcesState::default()
-        };
+        let store = AtomicJsonStore::new(storage.app_data_dir.join("external_sources.json"));
+        let (loaded, _): (PersistedSourcesState, bool) = store.load_or_backup_default();
 
         Arc::new(Self {
-            state_file,
+            store,
             state: RwLock::new(loaded),
             storage,
             proxy,
@@ -177,19 +175,21 @@ impl ExternalSourceManager {
 
     fn persist(&self) {
         let snap = self.state.read().clone();
-        if let Ok(json) = serde_json::to_string_pretty(&snap) {
-            let tmp = self.state_file.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.state_file);
-            }
+        if let Err(err) = self.store.save_atomic(&snap) {
+            eprintln!("[Lumina] Failed saving external_sources.json: {err}");
         }
     }
 
     pub fn get_payload(&self) -> ExternalSourcesPayload {
+        self.get_payload_with_notice(None)
+    }
+
+    fn get_payload_with_notice(&self, scan_notice: Option<String>) -> ExternalSourcesPayload {
         let guard = self.state.read();
         ExternalSourcesPayload {
             sources: guard.sources.iter().map(ExternalStorageSource::from).collect(),
             groups: guard.groups.clone(),
+            scan_notice,
         }
     }
 
@@ -331,7 +331,7 @@ impl ExternalSourceManager {
             .cloned()
             .ok_or_else(|| "未找到指定的存储源".to_string())?;
 
-        let raw_videos = if src.kind == "webdav" {
+        let (raw_videos, scan_notice) = if src.kind == "webdav" {
             let auth = build_basic_auth(src.username.as_deref(), src.encrypted_password.as_deref());
             scan_webdav_directory(self.proxy.api_client(), &src.endpoint, auth.as_deref()).await?
         } else {
@@ -341,21 +341,74 @@ impl ExternalSourceManager {
                 .map_err(|e| e.to_string())??
         };
 
-        // Preserve any previously recorded watch progress across rescans
-        let prev_progress: HashMap<String, (f64, f64)> = {
+        // Preserve watch progress AND previously scraped TMDB metadata across rescans
+        let (prev_progress, prev_tmdb) = {
             let guard = self.state.read();
-            let mut map = HashMap::new();
+            let mut prog_map = HashMap::new();
+            let mut tmdb_map: HashMap<String, TmdbScrapedMeta> = HashMap::new();
             for g in guard.groups.iter().filter(|g| g.source_id == source_id) {
                 for ep in &g.episodes {
-                    map.insert(ep.stream_target.clone(), (ep.position_sec, ep.duration_sec));
+                    prog_map.insert(ep.stream_target.clone(), (ep.position_sec, ep.duration_sec));
+                }
+                if let Some(tid) = g.tmdb_id {
+                    let meta = TmdbScrapedMeta {
+                        tmdb_id: tid,
+                        title: g.title.clone(),
+                        original_title: g.original_title.clone(),
+                        overview: g.overview.clone(),
+                        year: g.year,
+                        rating: g.rating,
+                        poster_url: g.poster_url.clone(),
+                        backdrop_url: g.backdrop_url.clone(),
+                    };
+                    let exact_key = format!(
+                        "{}::{}::{:?}",
+                        g.media_type,
+                        g.clean_query_title.trim().to_lowercase(),
+                        g.year
+                    );
+                    let loose_key = format!(
+                        "{}::{}",
+                        g.media_type,
+                        g.clean_query_title.trim().to_lowercase()
+                    );
+                    tmdb_map.insert(exact_key, meta.clone());
+                    tmdb_map.entry(loose_key).or_insert(meta);
                 }
             }
-            map
+            (prog_map, tmdb_map)
         };
 
         let mut groups = build_media_groups(&src.id, &src.name, raw_videos, &prev_progress);
 
-        // Optional TMDB Poster & Chinese Metadata Scraping
+        // Reuse existing TMDB metadata first so rescans only query newly added titles
+        for g in &mut groups {
+            let exact_key = format!(
+                "{}::{}::{:?}",
+                g.media_type,
+                g.clean_query_title.trim().to_lowercase(),
+                g.year
+            );
+            let loose_key = format!(
+                "{}::{}",
+                g.media_type,
+                g.clean_query_title.trim().to_lowercase()
+            );
+            if let Some(cached) = prev_tmdb.get(&exact_key).or_else(|| prev_tmdb.get(&loose_key)) {
+                g.tmdb_id = Some(cached.tmdb_id);
+                g.title = cached.title.clone();
+                g.original_title = cached.original_title.clone();
+                g.overview = cached.overview.clone();
+                if cached.year.is_some() {
+                    g.year = cached.year;
+                }
+                g.rating = cached.rating;
+                g.poster_url = cached.poster_url.clone();
+                g.backdrop_url = cached.backdrop_url.clone();
+            }
+        }
+
+        // Incremental TMDB scraping only for groups still missing `tmdb_id`
         let tmdb_key = self
             .storage
             .config
@@ -367,7 +420,7 @@ impl ExternalSourceManager {
             .filter(|s| !s.is_empty());
 
         if let Some(api_key) = tmdb_key {
-            enrich_groups_with_tmdb(self.proxy.api_client(), &api_key, &mut groups).await;
+            enrich_groups_with_tmdb(self.proxy.api_client(), &api_key, &mut groups, true).await;
         }
 
         let group_count = groups.len();
@@ -381,7 +434,7 @@ impl ExternalSourceManager {
             }
         }
         self.persist();
-        Ok(self.get_payload())
+        Ok(self.get_payload_with_notice(scan_notice))
     }
 
     pub async fn rescrape_all_with_tmdb(&self) -> Result<ExternalSourcesPayload, String> {
@@ -400,7 +453,7 @@ impl ExternalSourceManager {
         if groups.is_empty() {
             return Ok(self.get_payload());
         }
-        enrich_groups_with_tmdb(self.proxy.api_client(), &tmdb_key, &mut groups).await;
+        enrich_groups_with_tmdb(self.proxy.api_client(), &tmdb_key, &mut groups, false).await;
         self.state.write().groups = groups;
         self.persist();
         Ok(self.get_payload())
@@ -419,7 +472,9 @@ fn build_basic_auth(username: Option<&str>, encrypted_pw: Option<&str>) -> Optio
     Some(format!("Basic {token}"))
 }
 
-fn scan_local_or_smb_directory(root_str: &str) -> Result<Vec<RawDiscoveredVideo>, String> {
+fn scan_local_or_smb_directory(
+    root_str: &str,
+) -> Result<(Vec<RawDiscoveredVideo>, Option<String>), String> {
     let root = PathBuf::from(root_str);
     if !root.exists() {
         return Err(format!("无法访问路径：{root_str}"));
@@ -441,22 +496,34 @@ fn scan_local_or_smb_directory(root_str: &str) -> Result<Vec<RawDiscoveredVideo>
             .unwrap_or("")
             .to_string();
         let size = fs::metadata(&root).map(|m| m.len()).unwrap_or(0);
-        return Ok(vec![RawDiscoveredVideo {
-            file_name: fname,
-            parent_folder: parent_name,
-            stream_target: root.display().to_string(),
-            file_size: size,
-            sibling_subtitles: find_local_sibling_subtitles(&root),
-        }]);
+        return Ok((
+            vec![RawDiscoveredVideo {
+                file_name: fname,
+                parent_folder: parent_name,
+                stream_target: root.display().to_string(),
+                file_size: size,
+                sibling_subtitles: find_local_sibling_subtitles(&root),
+            }],
+            None,
+        ));
     }
+
+    const MAX_LOCAL_FILES: usize = 1500;
+    const MAX_LOCAL_DEPTH: usize = 5;
 
     let mut discovered = Vec::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut truncated = false;
     queue.push_back((root, 0));
 
     while let Some((dir, depth)) = queue.pop_front() {
-        if discovered.len() >= 1500 || depth > 5 {
+        if discovered.len() >= MAX_LOCAL_FILES {
+            truncated = true;
             break;
+        }
+        if depth > MAX_LOCAL_DEPTH {
+            truncated = true;
+            continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -502,6 +569,10 @@ fn scan_local_or_smb_directory(root_str: &str) -> Result<Vec<RawDiscoveredVideo>
         }
 
         for (vpath, vname, vsize) in dir_videos {
+            if discovered.len() >= MAX_LOCAL_FILES {
+                truncated = true;
+                break;
+            }
             let stem_lower = Path::new(&vname)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -523,7 +594,16 @@ fn scan_local_or_smb_directory(root_str: &str) -> Result<Vec<RawDiscoveredVideo>
         }
     }
 
-    Ok(discovered)
+    let notice = if truncated {
+        Some(format!(
+            "目录层级较深或视频超过 {MAX_LOCAL_FILES} 个上限，当前已加载前 {} 个媒体文件",
+            discovered.len()
+        ))
+    } else {
+        None
+    };
+
+    Ok((discovered, notice))
 }
 
 pub fn find_local_sibling_subtitles(video_path: &Path) -> Vec<String> {
@@ -558,7 +638,11 @@ async fn scan_webdav_directory(
     client: &reqwest::Client,
     endpoint_raw: &str,
     basic_auth: Option<&str>,
-) -> Result<Vec<RawDiscoveredVideo>, String> {
+) -> Result<(Vec<RawDiscoveredVideo>, Option<String>), String> {
+    const MAX_WEBDAV_DIRS: usize = 100;
+    const MAX_WEBDAV_FILES: usize = 1500;
+    const MAX_WEBDAV_DEPTH: usize = 5;
+
     let base_str = if endpoint_raw.ends_with('/') {
         endpoint_raw.to_string()
     } else {
@@ -574,10 +658,16 @@ async fn scan_webdav_directory(
     queue.push_back((root_url, 0));
 
     let mut scanned_dirs = 0usize;
+    let mut truncated = false;
 
     while let Some((dir_url, depth)) = queue.pop_front() {
-        if scanned_dirs >= 75 || discovered.len() >= 1200 || depth > 4 {
+        if scanned_dirs >= MAX_WEBDAV_DIRS || discovered.len() >= MAX_WEBDAV_FILES {
+            truncated = true;
             break;
+        }
+        if depth > MAX_WEBDAV_DEPTH {
+            truncated = true;
+            continue;
         }
         let norm_curr_path = percent_decode_utf8(dir_url.path()).trim_end_matches('/').to_string();
         if !visited_paths.insert(norm_curr_path.clone()) {
@@ -661,6 +751,10 @@ async fn scan_webdav_directory(
         }
 
         for (vname, vurl, vsize) in dir_videos {
+            if discovered.len() >= MAX_WEBDAV_FILES {
+                truncated = true;
+                break;
+            }
             let stem_lower = Path::new(&vname)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -685,62 +779,163 @@ async fn scan_webdav_directory(
     if discovered.is_empty() {
         return Err("连接成功，但未在该目录下扫描到视频文件".to_string());
     }
-    Ok(discovered)
+
+    let notice = if truncated {
+        Some(format!(
+            "WebDAV 目录较大（已扫描 {scanned_dirs} 个目录、加载前 {} 个视频），建议挂载更具体的媒体子目录",
+            discovered.len()
+        ))
+    } else {
+        None
+    };
+
+    Ok((discovered, notice))
 }
 
+/// Namespace-agnostic streaming WebDAV `PROPFIND` XML parser using `quick-xml`.
+/// Supports any DAV prefix (`D:`, `d:`, `dav:`, `ns0:`, `lp1:`, or default namespace) and
+/// properly unescapes XML character/general entity references (`&amp;`, `&#38;`, etc.) in `<href>`.
 fn parse_webdav_propfind_xml(xml: &str) -> Vec<(String, bool, u64)> {
-    let mut out = Vec::new();
-    let lower = xml.to_ascii_lowercase();
-    let mut pos = 0usize;
-
-    while let Some(rel) = find_any_response_open(&lower[pos..]) {
-        let block_start = pos + rel;
-        let Some(end_rel) = find_any_response_close(&lower[block_start..]) else {
-            break;
-        };
-        let block = &xml[block_start..block_start + end_rel];
-        let block_lower = &lower[block_start..block_start + end_rel];
-        pos = block_start + end_rel + 10;
-
-        let Some(href) = extract_xml_tag_value(block, block_lower, "href") else {
-            continue;
-        };
-        let is_dir = block_lower.contains(":collection") || block_lower.contains("<collection");
-        let size = extract_xml_tag_value(block, block_lower, "getcontentlength")
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-
-        out.push((href.trim().to_string(), is_dir, size));
+    #[derive(Default)]
+    struct ResponseAcc {
+        href: String,
+        is_dir: bool,
+        size_raw: String,
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActiveField {
+        None,
+        Href,
+        ContentLength,
+    }
+
+    let mut reader = Reader::from_str(xml);
+    let mut out = Vec::new();
+    let mut current: Option<ResponseAcc> = None;
+    let mut active_field = ActiveField::None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let local = e.local_name();
+                let name: &str = local.as_ref();
+                if name.eq_ignore_ascii_case("response") {
+                    current = Some(ResponseAcc::default());
+                    active_field = ActiveField::None;
+                } else if current.is_some() {
+                    if name.eq_ignore_ascii_case("collection") {
+                        if let Some(acc) = current.as_mut() {
+                            acc.is_dir = true;
+                        }
+                    } else if name.eq_ignore_ascii_case("href") {
+                        active_field = ActiveField::Href;
+                    } else if name.eq_ignore_ascii_case("getcontentlength") {
+                        active_field = ActiveField::ContentLength;
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if let Some(acc) = current.as_mut() {
+                    let local = e.local_name();
+                    let name: &str = local.as_ref();
+                    if name.eq_ignore_ascii_case("collection") {
+                        acc.is_dir = true;
+                    }
+                }
+            }
+            Ok(Event::Text(ref t)) => {
+                if active_field != ActiveField::None {
+                    if let Some(acc) = current.as_mut() {
+                        let decoded: &str = t.as_ref();
+                        let unescaped = quick_xml::escape::unescape(decoded)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| decoded.to_owned());
+                        match active_field {
+                            ActiveField::Href => acc.href.push_str(&unescaped),
+                            ActiveField::ContentLength => acc.size_raw.push_str(&unescaped),
+                            ActiveField::None => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(ref c)) => {
+                if active_field != ActiveField::None {
+                    if let Some(acc) = current.as_mut() {
+                        let decoded: &str = c.as_ref();
+                        match active_field {
+                            ActiveField::Href => acc.href.push_str(decoded),
+                            ActiveField::ContentLength => acc.size_raw.push_str(decoded),
+                            ActiveField::None => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(ref g)) => {
+                if active_field != ActiveField::None {
+                    if let Some(acc) = current.as_mut() {
+                        let ref_name: &str = g.as_ref();
+                        if let Some(ch_str) = resolve_xml_general_ref(ref_name) {
+                            match active_field {
+                                ActiveField::Href => acc.href.push_str(&ch_str),
+                                ActiveField::ContentLength => acc.size_raw.push_str(&ch_str),
+                                ActiveField::None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let local = e.local_name();
+                let name: &str = local.as_ref();
+                if name.eq_ignore_ascii_case("href")
+                    || name.eq_ignore_ascii_case("getcontentlength")
+                {
+                    active_field = ActiveField::None;
+                } else if name.eq_ignore_ascii_case("response") {
+                    if let Some(acc) = current.take() {
+                        let href_trimmed = acc.href.trim().to_string();
+                        if !href_trimmed.is_empty() {
+                            let size = acc.size_raw.trim().parse::<u64>().unwrap_or(0);
+                            out.push((href_trimmed, acc.is_dir, size));
+                        }
+                    }
+                    active_field = ActiveField::None;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
     out
 }
 
-fn find_any_response_open(lower_slice: &str) -> Option<usize> {
-    ["<d:response>", "<d:response ", "<response>", "<response "]
-        .iter()
-        .filter_map(|pat| lower_slice.find(pat))
-        .min()
-}
-
-fn find_any_response_close(lower_slice: &str) -> Option<usize> {
-    ["</d:response>", "</response>"]
-        .iter()
-        .filter_map(|pat| lower_slice.find(pat))
-        .min()
-}
-
-fn extract_xml_tag_value(orig: &str, lower: &str, local_tag: &str) -> Option<String> {
-    let pat1 = format!("<d:{local_tag}");
-    let pat2 = format!("<{local_tag}");
-    let start_idx = lower.find(&pat1).or_else(|| lower.find(&pat2))?;
-    let gt = lower[start_idx..].find('>')? + start_idx + 1;
-    let close1 = format!("</d:{local_tag}>");
-    let close2 = format!("</{local_tag}>");
-    let end_idx = lower[gt..]
-        .find(&close1)
-        .or_else(|| lower[gt..].find(&close2))?
-        + gt;
-    Some(orig[gt..end_idx].to_string())
+fn resolve_xml_general_ref(ref_name: &str) -> Option<String> {
+    if let Some(hex) = ref_name
+        .strip_prefix("#x")
+        .or_else(|| ref_name.strip_prefix("#X"))
+    {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    if let Some(dec) = ref_name.strip_prefix('#') {
+        return dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    match ref_name {
+        "amp" => Some("&".to_string()),
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "quot" => Some("\"".to_string()),
+        "apos" => Some("'".to_string()),
+        _ => None,
+    }
 }
 
 fn percent_decode_utf8(input: &str) -> String {
@@ -948,7 +1143,7 @@ fn parse_media_filename(file_name: &str, parent_folder: &str) -> ParsedFilenameM
         if let Some((s, e)) = parse_sxx_exx_token(tok) {
             season = Some(s);
             episode = Some(e);
-            if idx > 0 && idx < cut_idx {
+            if idx < cut_idx {
                 cut_idx = idx;
             }
             continue;
@@ -958,7 +1153,7 @@ fn parse_media_filename(file_name: &str, parent_folder: &str) -> ParsedFilenameM
         if episode.is_none() {
             if let Some(e) = parse_standalone_ep_token(tok) {
                 episode = Some(e);
-                if idx > 0 && idx < cut_idx {
+                if idx < cut_idx {
                     cut_idx = idx;
                 }
                 continue;
@@ -1148,11 +1343,15 @@ async fn enrich_groups_with_tmdb(
     client: &reqwest::Client,
     api_key_or_bearer: &str,
     groups: &mut [ScrapedMediaGroup],
+    only_missing: bool,
 ) {
     let sem = Arc::new(Semaphore::new(5));
     let mut tasks = Vec::with_capacity(groups.len());
 
     for (idx, g) in groups.iter().enumerate() {
+        if only_missing && g.tmdb_id.is_some() {
+            continue;
+        }
         let http = client.clone();
         let key = api_key_or_bearer.to_string();
         let media_type = g.media_type.clone();
@@ -1289,4 +1488,67 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_webdav_propfind_xml_namespaces_and_entity_unescape() {
+        // Exercises Apache mod_dav (D: + lp1:), Nextcloud/Synology (dav: / ns0:), and &amp; / &#38; in <href>
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<ns0:multistatus xmlns:ns0="DAV:" xmlns:lp1="DAV:">
+  <ns0:response>
+    <ns0:href>/dav/Shows/Tom%20&amp;%20Jerry/</ns0:href>
+    <ns0:propstat>
+      <ns0:prop>
+        <ns0:resourcetype><ns0:collection/></ns0:resourcetype>
+      </ns0:prop>
+    </ns0:propstat>
+  </ns0:response>
+  <dav:response xmlns:dav="DAV:">
+    <dav:href>/dav/Shows/Tom%20&amp;%20Jerry/Tom%20&amp;%20Jerry%20&#38;%20Friends.S01E02.2160p.mkv</dav:href>
+    <dav:propstat>
+      <dav:prop>
+        <dav:resourcetype/>
+        <lp1:getcontentlength>4294967296</lp1:getcontentlength>
+      </dav:prop>
+    </dav:propstat>
+  </dav:response>
+</ns0:multistatus>"#;
+
+        let parsed = parse_webdav_propfind_xml(xml);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "/dav/Shows/Tom%20&%20Jerry/");
+        assert!(parsed[0].1, "First entry must be recognized as collection/dir");
+
+        assert_eq!(
+            parsed[1].0,
+            "/dav/Shows/Tom%20&%20Jerry/Tom%20&%20Jerry%20&%20Friends.S01E02.2160p.mkv"
+        );
+        assert!(!parsed[1].1);
+        assert_eq!(parsed[1].2, 4_294_967_296);
+    }
+
+    #[test]
+    fn test_parse_media_filename_sxxexx_badges_and_folder_fallback() {
+        let m1 = parse_media_filename(
+            "[SubsPlease] Severance.2022.S02E04.2160p.WEB-DL.DoVi.TrueHD.Atmos.H265.mkv",
+            "Season 2",
+        );
+        assert_eq!(m1.clean_title, "Severance");
+        assert_eq!(m1.year, Some(2022));
+        assert_eq!(m1.season, Some(2));
+        assert_eq!(m1.episode, Some(4));
+        assert!(m1.badges.contains(&"4K".to_string()));
+        assert!(m1.badges.contains(&"Dolby Vision".to_string()));
+        assert!(m1.badges.contains(&"HEVC".to_string()));
+        assert!(m1.badges.contains(&"TrueHD".to_string()));
+
+        // Pure episode filename inheriting show title from parent folder
+        let m2 = parse_media_filename("EP07.1080p.mkv", "葬送的芙莉莲 (2023)");
+        assert_eq!(m2.clean_title, "葬送的芙莉莲");
+        assert_eq!(m2.episode, Some(7));
+    }
 }

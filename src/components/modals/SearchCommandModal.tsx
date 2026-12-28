@@ -1,29 +1,50 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Film, Loader2, Play, Search, Tv, X } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../stores/useAppStore";
 import {
   type EmbyItemsEnvelope,
   type EmbyMediaItem,
   resolvePosterUrl,
 } from "../../types/emby";
+import { matchesShortcut, resolveKeybindings } from "../../utils/shortcuts";
 
 export const SearchCommandModal: React.FC = () => {
   const {
     showSearchModal,
     activeServerId,
+    keybindings,
+    hasActivePlayback,
     setShowSearchModal,
     navigate,
     playMedia,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      showSearchModal: s.showSearchModal,
+      activeServerId: s.activeServerId,
+      keybindings: s.settings.keybindings,
+      hasActivePlayback: Boolean(s.activePlayback),
+      setShowSearchModal: s.setShowSearchModal,
+      navigate: s.navigate,
+      playMedia: s.playMedia,
+    }))
+  );
 
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<EmbyMediaItem[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
+    const searchBinding = resolveKeybindings(keybindings).globalSearch;
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (hasActivePlayback) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inInput = tag === "INPUT" || tag === "TEXTAREA";
+      if (!showSearchModal && inInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        return;
+      }
+      if (matchesShortcut(e, searchBinding)) {
         e.preventDefault();
         setShowSearchModal(!showSearchModal);
       } else if (e.key === "Escape" && showSearchModal) {
@@ -32,7 +53,7 @@ export const SearchCommandModal: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showSearchModal]);
+  }, [showSearchModal, keybindings, hasActivePlayback, setShowSearchModal]);
 
   useEffect(() => {
     if (!showSearchModal || !activeServerId || !query.trim()) {

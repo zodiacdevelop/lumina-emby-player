@@ -6,17 +6,17 @@ import {
   Activity,
   ArrowLeft,
   Captions,
-  Check,
   ChevronDown,
   ChevronUp,
-  Download,
+  Copy,
   FastForward,
+  FolderOpen,
   Gauge,
   Headphones,
   Heart,
-  Layers,
   ListVideo,
   Loader2,
+  LogOut,
   Maximize,
   Maximize2,
   MessageSquareText,
@@ -27,76 +27,338 @@ import {
   Radio,
   RefreshCw,
   Rewind,
-  Search,
   SkipForward,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
-import { useAppStore } from "../../stores/useAppStore";
+import { useShallow } from "zustand/react/shallow";
 import {
-  type DanmakuEpisodeCandidate,
-  type OnlineSubtitleCandidate,
-  embyImageUrl,
-  extractMediaBadges,
+  type ActivePlaybackContext,
+  useAppStore,
+} from "../../stores/useAppStore";
+import { useMpvStore } from "../../stores/useMpvStore";
+import {
+  type EmbyMediaItem,
+  type PlayerSettings,
   formatClock,
-  formatDurationTicks,
   formatNetSpeed,
-  resolveBackdropUrl,
 } from "../../types/emby";
+import {
+  formatShortcutDisplay,
+  isBaseKeyReleaseForBinding,
+  matchesShortcut,
+  resolveKeybindings,
+} from "../../utils/shortcuts";
+import {
+  ContextMenu,
+  type ContextMenuEntry,
+} from "../common/ContextMenu";
 import { DanmakuCanvas } from "./DanmakuCanvas";
 import { CustomTimelineScrubber } from "./CustomTimelineScrubber";
-
-type DrawerTab = "episodes" | "subtitles" | "audio" | "danmaku" | "source" | null;
+import { type DrawerTab, PlayerDrawers } from "./PlayerDrawers";
+import { PlayerStatsPanel } from "./PlayerStatsPanel";
 
 interface HudPillData {
   icon: "ff" | "rw" | "vol" | "mute" | "speed";
   label: string;
 }
 
+type AspectPresetId = "auto" | "fill" | "16:9" | "21:9" | "4:3";
+
+const ConnectedDanmakuLayer: React.FC<{ settings: PlayerSettings }> = ({
+  settings,
+}) => {
+  const danmakuComments = useAppStore((s) => s.danmakuComments);
+  const { timePos, paused, speed } = useMpvStore(
+    useShallow((s) => ({
+      timePos: s.telemetry?.timePos ?? 0,
+      paused: s.telemetry?.paused ?? false,
+      speed: s.telemetry?.speed ?? 1.0,
+    }))
+  );
+
+  return (
+    <DanmakuCanvas
+      comments={danmakuComments}
+      timePos={timePos}
+      paused={paused}
+      playbackSpeed={speed}
+      settings={settings}
+    />
+  );
+};
+
+const ConnectedTimelineScrubber: React.FC<{
+  activePlayback: ActivePlaybackContext;
+  fallbackDurationSec: number;
+  introRange: { start: number; end: number } | null;
+}> = ({ activePlayback, fallbackDurationSec, introRange }) => {
+  const { timePos, rawDuration, bufferedDurationSec, videoWidth, videoHeight } =
+    useMpvStore(
+      useShallow((s) => ({
+        timePos: s.telemetry?.timePos ?? 0,
+        rawDuration: s.telemetry?.duration ?? 0,
+        bufferedDurationSec: s.telemetry?.cacheDurationSec ?? 0,
+        videoWidth: s.telemetry?.videoWidth,
+        videoHeight: s.telemetry?.videoHeight,
+      }))
+    );
+
+  const duration = rawDuration > 0.5 ? rawDuration : fallbackDurationSec;
+  const { item, session } = activePlayback;
+
+  return (
+    <CustomTimelineScrubber
+      mediaKey={`${activePlayback.mode}_${item.Id}_${session.mediaSourceId}`}
+      timePos={timePos}
+      duration={duration}
+      bufferedDurationSec={bufferedDurationSec}
+      videoWidth={videoWidth}
+      videoHeight={videoHeight}
+      chapters={
+        session.chapters && session.chapters.length > 0
+          ? session.chapters
+          : item.Chapters ?? []
+      }
+      introRange={introRange}
+      trickplay={activePlayback.trickplay}
+      onSeekCommit={(targetSec) => {
+        void invoke("mpv_seek", {
+          positionSec: targetSec,
+          relative: false,
+        });
+        const isPaused = useMpvStore.getState().telemetry?.paused ?? false;
+        void invoke("report_playback_heartbeat", {
+          positionSec: targetSec,
+          isPaused,
+          eventName: "TimeUpdate",
+        });
+      }}
+    />
+  );
+};
+
+const ConnectedBufferingIndicator: React.FC = () => {
+  const { buffering, cacheSpeedBps } = useMpvStore(
+    useShallow((s) => {
+      const b = s.telemetry?.buffering ?? false;
+      return {
+        buffering: b,
+        cacheSpeedBps: b ? s.telemetry?.cacheSpeedBps ?? 0 : 0,
+      };
+    })
+  );
+
+  if (!buffering) return null;
+
+  return (
+    <div className="pointer-events-none absolute left-1/2 top-1/2 z-30 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-2 rounded-2xl border border-white/10 bg-black/70 px-5 py-3.5 backdrop-blur-xl">
+      <Loader2 className="h-5 w-5 animate-spin text-white" />
+      <span className="text-xs tabular-nums text-zinc-300">
+        缓冲中 · {formatNetSpeed(cacheSpeedBps)}
+      </span>
+    </div>
+  );
+};
+
+const ConnectedHeaderStreamStatus: React.FC<{ visible: boolean }> = ({
+  visible,
+}) => {
+  const { hdrPipelineLabel, cacheSpeedBps } = useMpvStore(
+    useShallow((s) => ({
+      hdrPipelineLabel: s.telemetry?.hdrPipelineLabel ?? "DirectPlay",
+      cacheSpeedBps: visible ? s.telemetry?.cacheSpeedBps ?? 0 : 0,
+    }))
+  );
+
+  return (
+    <div className="flex items-center gap-2 text-[11px] tabular-nums text-zinc-400">
+      <span>{hdrPipelineLabel}</span>
+      {visible && cacheSpeedBps > 0 && (
+        <span>· {formatNetSpeed(cacheSpeedBps)}</span>
+      )}
+    </div>
+  );
+};
+
+const ConnectedSkipCapsule: React.FC<{
+  mediaId: string;
+  skipIntroMode: PlayerSettings["skipIntroMode"];
+  introRange: { start: number; end: number } | null;
+  rawCreditsStartSec: number | null | undefined;
+  fallbackDurationSec: number;
+  nextEpisode: EmbyMediaItem | null;
+  onPlayNextEpisode: (ep: EmbyMediaItem) => void;
+  showToast: (msg: string, actionLabel?: string, onAction?: () => void) => void;
+}> = ({
+  mediaId,
+  skipIntroMode,
+  introRange,
+  rawCreditsStartSec,
+  fallbackDurationSec,
+  nextEpisode,
+  onPlayNextEpisode,
+  showToast,
+}) => {
+  const [introAutoSkipped, setIntroAutoSkipped] = useState(false);
+
+  useEffect(() => {
+    setIntroAutoSkipped(false);
+  }, [mediaId]);
+
+  const { secBucket, durationBucket } = useMpvStore(
+    useShallow((s) => ({
+      secBucket: Math.floor(s.telemetry?.timePos ?? 0),
+      durationBucket: Math.floor(s.telemetry?.duration ?? 0),
+    }))
+  );
+
+  const duration =
+    durationBucket > 0 ? durationBucket : Math.floor(fallbackDurationSec);
+
+  const creditsStartSec = useMemo(() => {
+    if (rawCreditsStartSec == null || duration <= 0) return null;
+    return rawCreditsStartSec < 0
+      ? Math.max(0, duration + rawCreditsStartSec)
+      : rawCreditsStartSec;
+  }, [rawCreditsStartSec, duration]);
+
+  const inIntroWindow =
+    introRange != null &&
+    secBucket >= introRange.start &&
+    secBucket < introRange.end - 1.5;
+
+  const inCreditsWindow =
+    creditsStartSec != null &&
+    duration > 60 &&
+    secBucket >= creditsStartSec &&
+    nextEpisode != null;
+
+  useEffect(() => {
+    if (
+      skipIntroMode === "auto" &&
+      inIntroWindow &&
+      introRange &&
+      !introAutoSkipped
+    ) {
+      setIntroAutoSkipped(true);
+      const prevTime = useMpvStore.getState().telemetry?.timePos ?? secBucket;
+      void invoke("mpv_seek", {
+        positionSec: introRange.end,
+        relative: false,
+      });
+      showToast("已跳过片头", "撤销", () => {
+        void invoke("mpv_seek", { positionSec: prevTime, relative: false });
+      });
+    }
+  }, [
+    inIntroWindow,
+    introRange,
+    introAutoSkipped,
+    skipIntroMode,
+    secBucket,
+    showToast,
+  ]);
+
+  if (inIntroWindow && skipIntroMode === "button" && introRange) {
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          void invoke("mpv_seek", {
+            positionSec: introRange.end,
+            relative: false,
+          });
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+        className="glass-capsule absolute bottom-28 right-8 z-30 flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-white/20"
+      >
+        <FastForward className="h-3.5 w-3.5" />
+        <span>跳过片头</span>
+      </button>
+    );
+  }
+
+  if (inCreditsWindow && nextEpisode) {
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onPlayNextEpisode(nextEpisode);
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+        className="glass-capsule absolute bottom-28 right-8 z-30 flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-white/20"
+      >
+        <SkipForward className="h-3.5 w-3.5" />
+        <span>
+          下一集 · {nextEpisode.IndexNumber}. {nextEpisode.Name}
+        </span>
+      </button>
+    );
+  }
+
+  return null;
+};
+
 export const PlayerOverlay: React.FC = () => {
   const {
     activePlayback,
-    mpvTelemetry,
     settings,
-    danmakuComments,
-    danmakuTitle,
-    danmakuCandidates,
-    danmakuLoading,
     playMedia,
     playExternalMedia,
     playLiveChannel,
     toggleIptvFavorite,
     openAndPlayLocalVideo,
-    switchPlaybackSeason,
     closePlayback,
+    requestWindowClose,
     updateSettings,
-    loadDanmakuByEpisode,
     showToast,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      activePlayback: s.activePlayback,
+      settings: s.settings,
+      playMedia: s.playMedia,
+      playExternalMedia: s.playExternalMedia,
+      playLiveChannel: s.playLiveChannel,
+      toggleIptvFavorite: s.toggleIptvFavorite,
+      openAndPlayLocalVideo: s.openAndPlayLocalVideo,
+      closePlayback: s.closePlayback,
+      requestWindowClose: s.requestWindowClose,
+      updateSettings: s.updateSettings,
+      showToast: s.showToast,
+    }))
+  );
 
-  const [liveGroupFilter, setLiveGroupFilter] = useState<string>("__all");
+  const { paused, volume, muted, speed } = useMpvStore(
+    useShallow((s) => ({
+      paused: s.telemetry?.paused ?? false,
+      volume: s.telemetry?.volume ?? 100,
+      muted: s.telemetry?.muted ?? false,
+      speed: s.telemetry?.speed ?? 1.0,
+    }))
+  );
+
+  const bindings = useMemo(
+    () => resolveKeybindings(settings.keybindings),
+    [settings.keybindings]
+  );
 
   const [hudVisible, setHudVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [drawer, setDrawer] = useState<DrawerTab>(null);
   const [showStatsHud, setShowStatsHud] = useState(false);
   const [holdingFastSpeed, setHoldingFastSpeed] = useState(false);
-  const [introAutoSkipped, setIntroAutoSkipped] = useState(false);
+  const [aspectMode, setAspectMode] = useState<AspectPresetId>("auto");
+  const [stageMenu, setStageMenu] = useState<{ x: number; y: number } | null>(
+    null
+  );
   const [centerFeedback, setCenterFeedback] = useState<"play" | "pause" | null>(
     null
   );
   const [hudPill, setHudPill] = useState<HudPillData | null>(null);
-
-  const [dmSearchInput, setDmSearchInput] = useState("");
-  const [dmSearchResults, setDmSearchResults] = useState<
-    DanmakuEpisodeCandidate[]
-  >([]);
-  const [dmSearching, setDmSearching] = useState(false);
-
-  const [onlineSubs, setOnlineSubs] = useState<OnlineSubtitleCandidate[]>([]);
-  const [subSearching, setSubSearching] = useState(false);
-  const [mountingSubId, setMountingSubId] = useState<string | null>(null);
 
   const hideTimerRef = useRef<number | null>(null);
   const holdTimerRef = useRef<number | null>(null);
@@ -107,20 +369,19 @@ export const PlayerOverlay: React.FC = () => {
   const lastMouseScreenPosRef = useRef<{ x: number; y: number } | null>(null);
   const holdingFastRef = useRef<boolean>(false);
   const suppressMouseWakeUntilRef = useRef<number>(0);
-  const activeEpisodeRef = useRef<HTMLButtonElement | null>(null);
 
-  const timePos = mpvTelemetry?.timePos ?? 0;
-  const duration =
-    mpvTelemetry?.duration && mpvTelemetry.duration > 0.5
-      ? mpvTelemetry.duration
-      : activePlayback?.session.durationSec &&
-        activePlayback.session.durationSec > 0.5
+  // Hover lock refs so control bar NEVER auto-hides while cursor rests inside controls/drawers/menu
+  const pointerInControlsRef = useRef<boolean>(false);
+  const drawerRef = useRef<DrawerTab>(null);
+  drawerRef.current = drawer;
+  const stageMenuOpenRef = useRef<boolean>(false);
+  stageMenuOpenRef.current = stageMenu != null;
+
+  const fallbackDurationSec =
+    activePlayback?.session.durationSec &&
+    activePlayback.session.durationSec > 0.5
       ? activePlayback.session.durationSec
       : (activePlayback?.item.RunTimeTicks ?? 0) / 10_000_000;
-  const paused = mpvTelemetry?.paused ?? false;
-  const volume = mpvTelemetry?.volume ?? 100;
-  const muted = mpvTelemetry?.muted ?? false;
-  const speed = mpvTelemetry?.speed ?? 1.0;
 
   const flashHudPill = useCallback((pill: HudPillData) => {
     setHudPill(pill);
@@ -146,22 +407,57 @@ export const PlayerOverlay: React.FC = () => {
     void invoke<boolean>("mpv_toggle_pause").then((nowPaused) => {
       flashCenterFeedback(nowPaused ? "pause" : "play");
       void invoke("report_playback_heartbeat", {
-        positionSec: useAppStore.getState().mpvTelemetry?.timePos ?? 0,
+        positionSec: useMpvStore.getState().telemetry?.timePos ?? 0,
         isPaused: nowPaused,
         eventName: nowPaused ? "Pause" : "Unpause",
       });
     });
   }, [flashCenterFeedback]);
 
-  const wakeHud = useCallback(() => {
-    setHudVisible(true);
-    if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+  const scheduleHudAutoHide = useCallback(() => {
+    if (hideTimerRef.current) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+    if (
+      pointerInControlsRef.current ||
+      drawerRef.current != null ||
+      stageMenuOpenRef.current
+    ) {
+      return;
+    }
     hideTimerRef.current = window.setTimeout(() => {
-      if (!drawer) {
+      hideTimerRef.current = null;
+      if (
+        !pointerInControlsRef.current &&
+        !drawerRef.current &&
+        !stageMenuOpenRef.current
+      ) {
         setHudVisible(false);
       }
     }, 2600);
-  }, [drawer]);
+  }, []);
+
+  const wakeHud = useCallback(() => {
+    setHudVisible(true);
+    scheduleHudAutoHide();
+  }, [scheduleHudAutoHide]);
+
+  const handleControlsHoverChange = useCallback(
+    (inside: boolean) => {
+      pointerInControlsRef.current = inside;
+      if (inside) {
+        if (hideTimerRef.current) {
+          window.clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = null;
+        }
+        setHudVisible(true);
+      } else {
+        scheduleHudAutoHide();
+      }
+    },
+    [scheduleHudAutoHide]
+  );
 
   const handlePhysicalMouseMove = useCallback(
     (e: React.MouseEvent) => {
@@ -169,6 +465,10 @@ export const PlayerOverlay: React.FC = () => {
       lastMouseScreenPosRef.current = { x: e.screenX, y: e.screenY };
       if (holdingFastRef.current) return;
       if (performance.now() < suppressMouseWakeUntilRef.current) return;
+      if (pointerInControlsRef.current) {
+        setHudVisible(true);
+        return;
+      }
       if (!prev) return;
       const dist = Math.hypot(e.screenX - prev.x, e.screenY - prev.y);
       if (dist < 6) return;
@@ -189,32 +489,26 @@ export const PlayerOverlay: React.FC = () => {
   useEffect(() => {
     if (!activePlayback) {
       setIsFullscreen(false);
+      setStageMenu(null);
+      pointerInControlsRef.current = false;
       return;
     }
+    setAspectMode("auto");
+    setStageMenu(null);
     void invoke<boolean>("get_player_fullscreen")
       .then((fs) => setIsFullscreen(fs))
       .catch(() => {});
     wakeHud();
-    setIntroAutoSkipped(false);
-    setOnlineSubs([]);
-    setDmSearchResults([]);
-    if (activePlayback) {
-      setDmSearchInput(
-        activePlayback.item.SeriesName || activePlayback.item.Name
-      );
-    }
   }, [activePlayback?.item.Id, !!activePlayback]);
 
   useEffect(() => {
-    if (drawer === "episodes") {
-      setTimeout(() => {
-        activeEpisodeRef.current?.scrollIntoView({
-          block: "center",
-          behavior: "smooth",
-        });
-      }, 60);
+    if (!drawer && !stageMenu) {
+      scheduleHudAutoHide();
+    } else if (hideTimerRef.current) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
     }
-  }, [drawer, activePlayback?.selectedSeasonId, activePlayback?.item.Id]);
+  }, [drawer, stageMenu, scheduleHudAutoHide]);
 
   const isLiveMode = activePlayback?.mode === "live";
   const liveCtx = activePlayback?.liveContext ?? null;
@@ -255,7 +549,7 @@ export const PlayerOverlay: React.FC = () => {
   }, [activePlayback, isLiveMode]);
 
   const handlePlayQueuedEpisode = useCallback(
-    (ep: (typeof visibleEpisodeQueue)[number]) => {
+    (ep: EmbyMediaItem) => {
       if (!activePlayback) return;
       if (activePlayback.mode === "external" && activePlayback.externalGroup) {
         void playExternalMedia(activePlayback.externalGroup.id, ep.Id, false);
@@ -289,6 +583,23 @@ export const PlayerOverlay: React.FC = () => {
     [liveCtx, playLiveChannel]
   );
 
+  const applyAspectPreset = useCallback(
+    (preset: AspectPresetId) => {
+      setAspectMode(preset);
+      const mapping: Record<AspectPresetId, { aspect: string; panscan: number }> =
+        {
+          auto: { aspect: "-1", panscan: 0 },
+          fill: { aspect: "-1", panscan: 1.0 },
+          "16:9": { aspect: "16:9", panscan: 0 },
+          "21:9": { aspect: "21:9", panscan: 0 },
+          "4:3": { aspect: "4:3", panscan: 0 },
+        };
+      const cfg = mapping[preset];
+      void invoke("mpv_set_aspect_and_panscan", cfg).catch(() => {});
+    },
+    []
+  );
+
   const introRange = useMemo(() => {
     const seg = activePlayback?.session.segments;
     if (!seg || seg.introEndSec == null) return null;
@@ -297,52 +608,10 @@ export const PlayerOverlay: React.FC = () => {
     return end > start ? { start, end } : null;
   }, [activePlayback]);
 
-  const creditsStartSec = useMemo(() => {
-    const raw = activePlayback?.session.segments.creditsStartSec;
-    if (raw == null || duration <= 0) return null;
-    return raw < 0 ? Math.max(0, duration + raw) : raw;
-  }, [activePlayback, duration]);
-
-  const inIntroWindow =
-    introRange != null &&
-    timePos >= introRange.start &&
-    timePos < introRange.end - 1.5;
-
-  const inCreditsWindow =
-    creditsStartSec != null &&
-    duration > 60 &&
-    timePos >= creditsStartSec &&
-    nextEpisode != null;
-
-  useEffect(() => {
-    if (
-      settings.skipIntroMode === "auto" &&
-      inIntroWindow &&
-      introRange &&
-      !introAutoSkipped
-    ) {
-      setIntroAutoSkipped(true);
-      const prevTime = timePos;
-      void invoke("mpv_seek", {
-        positionSec: introRange.end,
-        relative: false,
-      });
-      showToast("已跳过片头", "撤销", () => {
-        void invoke("mpv_seek", { positionSec: prevTime, relative: false });
-      });
-    }
-  }, [
-    inIntroWindow,
-    introRange,
-    introAutoSkipped,
-    settings.skipIntroMode,
-    timePos,
-  ]);
-
   useEffect(() => {
     if (!activePlayback) return;
     const timer = window.setInterval(() => {
-      const st = useAppStore.getState().mpvTelemetry;
+      const st = useMpvStore.getState().telemetry;
       if (st && st.playing) {
         void invoke("report_playback_heartbeat", {
           positionSec: st.timePos,
@@ -388,7 +657,7 @@ export const PlayerOverlay: React.FC = () => {
     return () => {
       if (unlisten) unlisten();
     };
-  }, [activePlayback?.item.Id]);
+  }, [activePlayback?.item.Id, openAndPlayLocalVideo, showToast]);
 
   const toggleFullscreen = useCallback(async () => {
     const nextFs = await invoke<boolean>("toggle_player_fullscreen");
@@ -407,7 +676,9 @@ export const PlayerOverlay: React.FC = () => {
       window.clearTimeout(singleClickTimerRef.current);
       singleClickTimerRef.current = null;
     }
+    setStageMenu(null);
     setDrawer(null);
+    pointerInControlsRef.current = false;
     await invoke<boolean>("set_player_fullscreen", {
       fullscreen: false,
     }).catch(() => {});
@@ -417,6 +688,11 @@ export const PlayerOverlay: React.FC = () => {
 
   const handleStageClick = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
+
+    if (stageMenu) {
+      setStageMenu(null);
+      return;
+    }
 
     if (e.detail >= 2) {
       if (singleClickTimerRef.current != null) {
@@ -450,199 +726,249 @@ export const PlayerOverlay: React.FC = () => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
-      const liveSt = useAppStore.getState().mpvTelemetry;
+      const liveSt = useMpvStore.getState().telemetry;
+      const liveTime = liveSt?.timePos ?? 0;
+      const liveDur =
+        liveSt?.duration && liveSt.duration > 0.5
+          ? liveSt.duration
+          : fallbackDurationSec;
       const liveSpeed = liveSt?.speed ?? 1.0;
       const liveVol = liveSt?.volume ?? 100;
       const liveSubDelay = liveSt?.subDelay ?? 0;
 
-      switch (e.key) {
-        case " ":
-          e.preventDefault();
-          triggerTogglePause();
-          break;
-        case "Enter":
-          if (inIntroWindow && introRange && settings.skipIntroMode !== "off") {
-            e.preventDefault();
-            void invoke("mpv_seek", {
-              positionSec: introRange.end,
-              relative: false,
+      const rawCred = activePlayback.session.segments.creditsStartSec;
+      const credStart =
+        rawCred == null || liveDur <= 0
+          ? null
+          : rawCred < 0
+          ? Math.max(0, liveDur + rawCred)
+          : rawCred;
+      const liveInIntro =
+        introRange != null &&
+        liveTime >= introRange.start &&
+        liveTime < introRange.end - 1.5;
+      const liveInCredits =
+        credStart != null &&
+        liveDur > 60 &&
+        liveTime >= credStart &&
+        nextEpisode != null;
+
+      // System Escape handling
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (stageMenu) {
+          setStageMenu(null);
+        } else if (drawer) {
+          setDrawer(null);
+        } else {
+          void invoke<boolean>("get_player_fullscreen")
+            .then((realFs) => {
+              if (realFs || isFullscreen) {
+                void exitFullscreenExplicit();
+              } else {
+                void handleExitPlayer();
+              }
+            })
+            .catch(() => {
+              if (isFullscreen) {
+                void exitFullscreenExplicit();
+              } else {
+                void handleExitPlayer();
+              }
             });
-          } else if (inCreditsWindow && nextEpisode) {
-            e.preventDefault();
-            handlePlayQueuedEpisode(nextEpisode);
-          }
-          break;
-        case "PageUp":
-          if (isLiveMode) {
-            e.preventDefault();
-            stepLiveChannel(-1);
-          }
-          break;
-        case "PageDown":
-          if (isLiveMode) {
-            e.preventDefault();
-            stepLiveChannel(1);
-          }
-          break;
-        case "ArrowRight":
-          if (isLiveMode) break;
+        }
+        return;
+      }
+
+      if (e.key === "Enter") {
+        if (liveInIntro && introRange && settings.skipIntroMode !== "off") {
           e.preventDefault();
+          void invoke("mpv_seek", {
+            positionSec: introRange.end,
+            relative: false,
+          });
+          return;
+        }
+        if (liveInCredits && nextEpisode) {
+          e.preventDefault();
+          handlePlayQueuedEpisode(nextEpisode);
+          return;
+        }
+      }
+
+      if (isLiveMode && e.key === "PageUp") {
+        e.preventDefault();
+        stepLiveChannel(-1);
+        return;
+      }
+      if (isLiveMode && e.key === "PageDown") {
+        e.preventDefault();
+        stepLiveChannel(1);
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.togglePlay)) {
+        e.preventDefault();
+        triggerTogglePause();
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.seekForwardHold)) {
+        if (isLiveMode) return;
+        e.preventDefault();
+        suppressMouseWakeUntilRef.current = performance.now() + 350;
+        if (e.repeat) return;
+        normalSpeedBeforeHoldRef.current = liveSpeed;
+        holdTimerRef.current = window.setTimeout(() => {
+          holdTimerRef.current = null;
+          holdingFastRef.current = true;
           suppressMouseWakeUntilRef.current = performance.now() + 350;
-          if (e.repeat) return;
-          normalSpeedBeforeHoldRef.current = liveSpeed;
-          holdTimerRef.current = window.setTimeout(() => {
-            holdTimerRef.current = null;
-            holdingFastRef.current = true;
-            suppressMouseWakeUntilRef.current = performance.now() + 350;
-            setHoldingFastSpeed(true);
-            if (isFullscreen && !drawer) {
-              if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
-              setHudVisible(false);
-            }
-            void invoke("mpv_set_speed", {
-              speed: settings.holdSpeedMultiplier || 2.5,
-            });
-          }, 190);
-          break;
-        case "ArrowLeft": {
-          if (isLiveMode) break;
-          e.preventDefault();
-          suppressMouseWakeUntilRef.current = performance.now() + 300;
-          const target = Math.max(0, (liveSt?.timePos ?? 0) - 5);
-          flashHudPill({ icon: "rw", label: `-5s · ${formatClock(target)}` });
-          void invoke("mpv_seek", { positionSec: -5, relative: true });
-          break;
-        }
-        case "ArrowUp": {
-          e.preventDefault();
-          const nextVol = Math.min(150, Math.round(liveVol + 5));
-          flashHudPill({ icon: "vol", label: `${nextVol}%` });
-          void invoke("mpv_set_volume", {
-            volume: nextVol,
-            muted: false,
-          });
-          break;
-        }
-        case "ArrowDown": {
-          e.preventDefault();
-          const nextVol = Math.max(0, Math.round(liveVol - 5));
-          flashHudPill({
-            icon: nextVol === 0 ? "mute" : "vol",
-            label: `${nextVol}%`,
-          });
-          void invoke("mpv_set_volume", {
-            volume: nextVol,
-            muted: false,
-          });
-          break;
-        }
-        case "m":
-        case "M": {
-          e.preventDefault();
-          const nextMuted = !(liveSt?.muted ?? false);
-          flashHudPill({
-            icon: nextMuted ? "mute" : "vol",
-            label: nextMuted ? "静音" : `${Math.round(liveVol)}%`,
-          });
-          void invoke("mpv_set_volume", {
-            volume: liveVol,
-            muted: nextMuted,
-          });
-          break;
-        }
-        case "f":
-        case "F":
-        case "F11":
-          e.preventDefault();
-          void toggleFullscreen();
-          break;
-        case "e":
-        case "E":
-          if (hasEpisodeList || isLiveMode) {
-            e.preventDefault();
-            setDrawer((d) => (d === "episodes" ? null : "episodes"));
+          setHoldingFastSpeed(true);
+          if (isFullscreen && !drawer) {
+            if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+            setHudVisible(false);
           }
-          break;
-        case "Escape":
+          void invoke("mpv_set_speed", {
+            speed: settings.holdSpeedMultiplier || 2.5,
+          });
+        }, 190);
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.seekBackward)) {
+        if (isLiveMode) return;
+        e.preventDefault();
+        suppressMouseWakeUntilRef.current = performance.now() + 300;
+        const target = Math.max(0, liveTime - 5);
+        flashHudPill({ icon: "rw", label: `-5s · ${formatClock(target)}` });
+        void invoke("mpv_seek", { positionSec: -5, relative: true });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.volumeUp)) {
+        e.preventDefault();
+        const nextVol = Math.min(150, Math.round(liveVol + 5));
+        flashHudPill({ icon: "vol", label: `${nextVol}%` });
+        void invoke("mpv_set_volume", { volume: nextVol, muted: false });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.volumeDown)) {
+        e.preventDefault();
+        const nextVol = Math.max(0, Math.round(liveVol - 5));
+        flashHudPill({
+          icon: nextVol === 0 ? "mute" : "vol",
+          label: `${nextVol}%`,
+        });
+        void invoke("mpv_set_volume", { volume: nextVol, muted: false });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.toggleMute)) {
+        e.preventDefault();
+        const nextMuted = !(liveSt?.muted ?? false);
+        flashHudPill({
+          icon: nextMuted ? "mute" : "vol",
+          label: nextMuted ? "静音" : `${Math.round(liveVol)}%`,
+        });
+        void invoke("mpv_set_volume", { volume: liveVol, muted: nextMuted });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.toggleFullscreen) || e.key === "F11") {
+        e.preventDefault();
+        void toggleFullscreen();
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.toggleEpisodes)) {
+        if (hasEpisodeList || isLiveMode) {
           e.preventDefault();
-          if (drawer) {
-            setDrawer(null);
-          } else {
-            void invoke<boolean>("get_player_fullscreen")
-              .then((realFs) => {
-                if (realFs || isFullscreen) {
-                  void exitFullscreenExplicit();
-                } else {
-                  void handleExitPlayer();
-                }
-              })
-              .catch(() => {
-                if (isFullscreen) {
-                  void exitFullscreenExplicit();
-                } else {
-                  void handleExitPlayer();
-                }
-              });
-          }
-          break;
-        case "[": {
-          const nextSpd = Math.max(
-            0.5,
-            Math.round((liveSpeed - 0.25) * 100) / 100
-          );
-          flashHudPill({ icon: "speed", label: `${nextSpd}×` });
-          void invoke("mpv_set_speed", { speed: nextSpd });
-          break;
+          setDrawer((d) => (d === "episodes" ? null : "episodes"));
         }
-        case "]": {
-          const nextSpd = Math.min(
-            4.0,
-            Math.round((liveSpeed + 0.25) * 100) / 100
-          );
-          flashHudPill({ icon: "speed", label: `${nextSpd}×` });
-          void invoke("mpv_set_speed", { speed: nextSpd });
-          break;
-        }
-        case ",":
-          void invoke("mpv_frame_step", { backward: true });
-          break;
-        case ".":
-          void invoke("mpv_frame_step", { backward: false });
-          break;
-        case "z":
-        case "Z": {
-          const nextDelay = Math.round((liveSubDelay - 0.1) * 10) / 10;
-          void invoke("mpv_set_sub_delay", { delaySec: nextDelay });
-          showToast(`字幕偏移 ${nextDelay >= 0 ? "+" : ""}${nextDelay}s`);
-          break;
-        }
-        case "x":
-        case "X": {
-          const nextDelay = Math.round((liveSubDelay + 0.1) * 10) / 10;
-          void invoke("mpv_set_sub_delay", { delaySec: nextDelay });
-          showToast(`字幕偏移 ${nextDelay >= 0 ? "+" : ""}${nextDelay}s`);
-          break;
-        }
-        case "d":
-        case "D":
-          void updateSettings({ danmakuEnabled: !settings.danmakuEnabled });
-          break;
-        case "Tab":
-        case "i":
-        case "I":
-          e.preventDefault();
-          setShowStatsHud((v) => !v);
-          break;
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.speedDown)) {
+        e.preventDefault();
+        const nextSpd = Math.max(
+          0.5,
+          Math.round((liveSpeed - 0.25) * 100) / 100
+        );
+        flashHudPill({ icon: "speed", label: `${nextSpd}×` });
+        void invoke("mpv_set_speed", { speed: nextSpd });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.speedUp)) {
+        e.preventDefault();
+        const nextSpd = Math.min(
+          4.0,
+          Math.round((liveSpeed + 0.25) * 100) / 100
+        );
+        flashHudPill({ icon: "speed", label: `${nextSpd}×` });
+        void invoke("mpv_set_speed", { speed: nextSpd });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.speedReset)) {
+        e.preventDefault();
+        flashHudPill({ icon: "speed", label: "1×" });
+        void invoke("mpv_set_speed", { speed: 1.0 });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.framePrev)) {
+        e.preventDefault();
+        void invoke("mpv_frame_step", { backward: true });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.frameNext)) {
+        e.preventDefault();
+        void invoke("mpv_frame_step", { backward: false });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.subDelayMinus)) {
+        e.preventDefault();
+        const nextDelay = Math.round((liveSubDelay - 0.1) * 10) / 10;
+        void invoke("mpv_set_sub_delay", { delaySec: nextDelay });
+        showToast(`字幕偏移 ${nextDelay >= 0 ? "+" : ""}${nextDelay}s`);
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.subDelayPlus)) {
+        e.preventDefault();
+        const nextDelay = Math.round((liveSubDelay + 0.1) * 10) / 10;
+        void invoke("mpv_set_sub_delay", { delaySec: nextDelay });
+        showToast(`字幕偏移 ${nextDelay >= 0 ? "+" : ""}${nextDelay}s`);
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.toggleDanmaku)) {
+        e.preventDefault();
+        void updateSettings({ danmakuEnabled: !settings.danmakuEnabled });
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.toggleStats) || e.key === "Tab") {
+        e.preventDefault();
+        setShowStatsHud((v) => !v);
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === "ArrowRight" && !isLiveMode) {
+      if (
+        !isLiveMode &&
+        isBaseKeyReleaseForBinding(e, bindings.seekForwardHold) &&
+        (holdTimerRef.current != null || holdingFastRef.current)
+      ) {
         suppressMouseWakeUntilRef.current = performance.now() + 350;
         if (holdTimerRef.current != null) {
           window.clearTimeout(holdTimerRef.current);
           holdTimerRef.current = null;
-          const liveNow = useAppStore.getState().mpvTelemetry?.timePos ?? 0;
+          const liveNow = useMpvStore.getState().telemetry?.timePos ?? 0;
           flashHudPill({
             icon: "ff",
             label: `+5s · ${formatClock(liveNow + 5)}`,
@@ -666,13 +992,14 @@ export const PlayerOverlay: React.FC = () => {
     };
   }, [
     activePlayback,
+    bindings,
     drawer,
+    stageMenu,
     isFullscreen,
     isLiveMode,
     hasEpisodeList,
-    inIntroWindow,
     introRange,
-    inCreditsWindow,
+    fallbackDurationSec,
     nextEpisode,
     settings,
     triggerTogglePause,
@@ -682,6 +1009,8 @@ export const PlayerOverlay: React.FC = () => {
     handlePlayQueuedEpisode,
     stepLiveChannel,
     flashHudPill,
+    showToast,
+    updateSettings,
   ]);
 
   if (!activePlayback) return null;
@@ -697,53 +1026,209 @@ export const PlayerOverlay: React.FC = () => {
         )}E${String(item.IndexNumber ?? 1).padStart(2, "0")} ${item.Name}`
       : item.Name;
 
-  const audioTracks = (mpvTelemetry?.tracks ?? []).filter(
-    (t) => t.trackType === "audio"
-  );
-  const subTracks = (mpvTelemetry?.tracks ?? []).filter(
-    (t) => t.trackType === "sub"
-  );
-
-  const handleSearchOnlineSubs = async () => {
-    setSubSearching(true);
-    try {
-      const list = await invoke<OnlineSubtitleCandidate[]>(
-        "search_online_subtitles",
-        {
-          serverId: activePlayback.serverId,
-          itemId: item.Id,
-          title: item.SeriesName || item.Name,
-          streamUrl: session.directStreamUrl,
-          fileSize: session.fileSize ?? null,
-        }
-      );
-      setOnlineSubs(list);
-      if (list.length === 0) {
-        showToast("未找到匹配字幕，可直接拖入本地字幕文件");
-      }
-    } catch (err) {
-      showToast(`字幕搜索失败: ${String(err)}`);
-    } finally {
-      setSubSearching(false);
-    }
-  };
-
   const speedBadgeText = `${Number(speed.toFixed(2))}×`;
   const chromeVisible =
-    (hudVisible || !!drawer) && !(isFullscreen && holdingFastSpeed && !drawer);
+    (hudVisible || !!drawer || !!stageMenu) &&
+    !(isFullscreen && holdingFastSpeed && !drawer && !stageMenu);
 
   const activePill: HudPillData | null = holdingFastSpeed
     ? { icon: "ff", label: `${settings.holdSpeedMultiplier}×` }
     : hudPill;
 
+  // Build redesigned right-click context menu entries on demand when stageMenu is open
+  const stageContextEntries: ContextMenuEntry[] = (() => {
+    if (!stageMenu) return [];
+    const liveTracks = useMpvStore.getState().telemetry?.tracks ?? [];
+    const currSub = liveTracks.find((t) => t.trackType === "sub" && t.selected);
+    const currAudio = liveTracks.find(
+      (t) => t.trackType === "audio" && t.selected
+    );
+
+    const entries: ContextMenuEntry[] = [
+      {
+        id: "play_pause",
+        label: paused ? "继续播放" : "暂停播放",
+        icon: paused ? (
+          <Play className="h-3.5 w-3.5" />
+        ) : (
+          <Pause className="h-3.5 w-3.5" />
+        ),
+        shortcut: formatShortcutDisplay(bindings.togglePlay),
+        onSelect: () => triggerTogglePause(),
+      },
+      {
+        id: "toggle_fs",
+        label: isFullscreen ? "退出全屏模式" : "进入全屏模式",
+        icon: isFullscreen ? (
+          <Minimize className="h-3.5 w-3.5" />
+        ) : (
+          <Maximize className="h-3.5 w-3.5" />
+        ),
+        shortcut: formatShortcutDisplay(bindings.toggleFullscreen),
+        onSelect: () => void toggleFullscreen(),
+      },
+    ];
+
+    if (nextEpisode && !isLiveMode) {
+      entries.push({
+        id: "next_ep",
+        label: "播放下一集",
+        sublabel: `${nextEpisode.IndexNumber ?? ""}. ${nextEpisode.Name}`,
+        icon: <SkipForward className="h-3.5 w-3.5" />,
+        onSelect: () => handlePlayQueuedEpisode(nextEpisode),
+      });
+    }
+
+    entries.push({ kind: "divider", id: "div_1" });
+
+    entries.push({
+      kind: "pills",
+      id: "aspect_pills",
+      label: "画面比例与裁切",
+      options: (
+        [
+          { id: "auto", label: "适应" },
+          { id: "fill", label: "铺满" },
+          { id: "16:9", label: "16:9" },
+          { id: "21:9", label: "21:9" },
+          { id: "4:3", label: "4:3" },
+        ] as const
+      ).map((opt) => ({
+        id: opt.id,
+        label: opt.label,
+        active: aspectMode === opt.id,
+        onSelect: () => applyAspectPreset(opt.id),
+      })),
+    });
+
+    if (!isLiveMode) {
+      entries.push({
+        kind: "pills",
+        id: "speed_pills",
+        label: "播放倍速",
+        options: [0.75, 1.0, 1.25, 1.5, 2.0].map((spd) => ({
+          id: `spd_${spd}`,
+          label: `${spd}×`,
+          active: Math.abs(speed - spd) < 0.04,
+          onSelect: () => void invoke("mpv_set_speed", { speed: spd }),
+        })),
+      });
+    }
+
+    entries.push({ kind: "divider", id: "div_2" });
+
+    if (hasEpisodeList || (isLiveMode && liveCtx && liveCtx.channelList.length > 0)) {
+      entries.push({
+        id: "open_episodes",
+        label: isLiveMode ? "频道切换列表" : "选集与分季列表",
+        icon: isLiveMode ? (
+          <Radio className="h-3.5 w-3.5" />
+        ) : (
+          <ListVideo className="h-3.5 w-3.5" />
+        ),
+        shortcut: formatShortcutDisplay(bindings.toggleEpisodes),
+        onSelect: () => setDrawer("episodes"),
+      });
+    }
+
+    if (!isLiveMode) {
+      entries.push({
+        id: "open_subs",
+        label: "字幕轨道与在线搜索",
+        sublabel: currSub
+          ? `当前：${currSub.title || currSub.lang || `轨道 ${currSub.id}`}`
+          : "当前未开启字幕",
+        icon: <Captions className="h-3.5 w-3.5" />,
+        onSelect: () => setDrawer("subtitles"),
+      });
+    }
+
+    entries.push({
+      id: "open_audio",
+      label: "音轨与输出模式",
+      sublabel: currAudio
+        ? `当前：${currAudio.title || currAudio.lang || `音轨 ${currAudio.id}`}`
+        : undefined,
+      icon: <Headphones className="h-3.5 w-3.5" />,
+      onSelect: () => setDrawer("audio"),
+    });
+
+    if (!isLiveMode) {
+      entries.push({
+        id: "toggle_dm",
+        label: "弹幕显示",
+        icon: <MessageSquareText className="h-3.5 w-3.5" />,
+        checked: settings.danmakuEnabled,
+        shortcut: formatShortcutDisplay(bindings.toggleDanmaku),
+        onSelect: () =>
+          void updateSettings({ danmakuEnabled: !settings.danmakuEnabled }),
+      });
+    }
+
+    entries.push({ kind: "divider", id: "div_3" });
+
+    if (activePlayback.mode === "local") {
+      entries.push({
+        id: "reveal_local",
+        label: "在资源管理器中显示文件",
+        icon: <FolderOpen className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          void invoke("reveal_in_explorer", {
+            path: session.directStreamUrl,
+          }).catch((err) => showToast(String(err)));
+        },
+      });
+    } else {
+      entries.push({
+        id: "copy_time",
+        label: isLiveMode ? "复制当前频道名称" : "复制影片名称与当前时间点",
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          const nowPos = useMpvStore.getState().telemetry?.timePos ?? 0;
+          const text = isLiveMode
+            ? titleText
+            : `${titleText} @ ${formatClock(nowPos)}`;
+          void navigator.clipboard?.writeText(text);
+          showToast(`已复制：${text}`);
+        },
+      });
+    }
+
+    entries.push({
+      id: "toggle_stats",
+      label: "播放技术信息面板",
+      icon: <Activity className="h-3.5 w-3.5" />,
+      checked: showStatsHud,
+      shortcut: formatShortcutDisplay(bindings.toggleStats),
+      onSelect: () => setShowStatsHud((v) => !v),
+    });
+
+    entries.push({
+      id: "exit_player",
+      label: "退出播放返回媒体库",
+      icon: <LogOut className="h-3.5 w-3.5" />,
+      shortcut: "Esc",
+      onSelect: () => void handleExitPlayer(),
+    });
+
+    return entries;
+  })();
+
   return (
     <div
       onMouseMove={handlePhysicalMouseMove}
       onClick={handleStageClick}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setHudVisible(true);
+        setStageMenu({ x: e.clientX, y: e.clientY });
+      }}
       onWheel={(e) => {
-        if (drawer) return;
+        if (drawer || stageMenu) return;
         const delta = e.deltaY < 0 ? 5 : -5;
-        const nextVol = Math.max(0, Math.min(150, Math.round(volume + delta)));
+        const liveVol = useMpvStore.getState().telemetry?.volume ?? volume;
+        const nextVol = Math.max(0, Math.min(150, Math.round(liveVol + delta)));
         void invoke("mpv_set_volume", {
           volume: nextVol,
           muted: false,
@@ -757,15 +1242,8 @@ export const PlayerOverlay: React.FC = () => {
         chromeVisible ? "cursor-default" : "cursor-none"
       }`}
     >
-      <DanmakuCanvas
-        comments={danmakuComments}
-        timePos={timePos}
-        paused={paused}
-        playbackSpeed={speed}
-        settings={settings}
-      />
+      <ConnectedDanmakuLayer settings={settings} />
 
-      {/* Center Play / Pause Feedback */}
       {centerFeedback && (
         <div className="pointer-events-none absolute left-1/2 top-1/2 z-30 flex h-16 w-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/15 backdrop-blur-xl">
           {centerFeedback === "pause" ? (
@@ -776,7 +1254,6 @@ export const PlayerOverlay: React.FC = () => {
         </div>
       )}
 
-      {/* Clean Monochrome SVG Top Feedback Pill (Zero Emojis!) */}
       {activePill && (
         <div className="pointer-events-none absolute left-1/2 top-8 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/12 bg-black/70 px-3.5 py-1.5 text-xs font-medium tabular-nums text-white backdrop-blur-xl">
           {activePill.icon === "ff" && <FastForward className="h-3.5 w-3.5" />}
@@ -788,108 +1265,48 @@ export const PlayerOverlay: React.FC = () => {
         </div>
       )}
 
-      {/* Buffering Indicator */}
-      {mpvTelemetry?.buffering && (
-        <div className="pointer-events-none absolute left-1/2 top-1/2 z-30 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-2 rounded-2xl border border-white/10 bg-black/70 px-5 py-3.5 backdrop-blur-xl">
-          <Loader2 className="h-5 w-5 animate-spin text-white" />
-          <span className="text-xs tabular-nums text-zinc-300">
-            缓冲中 · {formatNetSpeed(mpvTelemetry.cacheSpeedBps)}
-          </span>
-        </div>
-      )}
+      <ConnectedBufferingIndicator />
 
-      {/* Clean Apple TV Style Playback Info Panel */}
-      {showStatsHud && mpvTelemetry && (
+      {showStatsHud && (
         <div
-          onClick={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-          className="glass-panel absolute left-6 top-18 z-30 w-88 rounded-2xl p-4 text-xs text-zinc-300"
+          onMouseEnter={() => handleControlsHoverChange(true)}
+          onMouseLeave={() => handleControlsHoverChange(false)}
         >
-          <div className="mb-2.5 flex items-center justify-between border-b border-white/[0.08] pb-2">
-            <span className="font-semibold text-white">播放信息</span>
-            <button
-              type="button"
-              onClick={() => setShowStatsHud(false)}
-              className="text-zinc-500 hover:text-white"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <div className="space-y-1.5 font-mono text-[11px]">
-            <StatsLine label="色彩输出" value={mpvTelemetry.hdrPipelineLabel} />
-            <StatsLine
-              label="显示器"
-              value={mpvTelemetry.monitorHdr.colorSpaceLabel}
-            />
-            <StatsLine
-              label="视频"
-              value={`${mpvTelemetry.videoCodec || "-"} · ${
-                mpvTelemetry.videoWidth
-              }×${mpvTelemetry.videoHeight} @ ${mpvTelemetry.fps.toFixed(
-                2
-              )} fps`}
-            />
-            <StatsLine
-              label="硬解"
-              value={`${mpvTelemetry.hwdecCurrent || "SW"} (D3D11 gpu-next)`}
-            />
-            <StatsLine
-              label="音频"
-              value={`${mpvTelemetry.audioCodec || "-"} · ${
-                settings.audioExclusivePassthrough ? "Exclusive" : "PCM"
-              }`}
-            />
-            <StatsLine
-              label="网络缓冲"
-              value={`${mpvTelemetry.cacheDurationSec.toFixed(
-                1
-              )}s · ${formatNetSpeed(mpvTelemetry.cacheSpeedBps)}`}
-            />
-            <StatsLine label="丢帧" value={String(mpvTelemetry.droppedFrames)} />
-          </div>
+          <PlayerStatsPanel
+            audioExclusivePassthrough={settings.audioExclusivePassthrough}
+            onClose={() => setShowStatsHud(false)}
+          />
         </div>
       )}
 
-      {/* Skip Intro / Next Episode Floating Capsule */}
-      {inIntroWindow && settings.skipIntroMode === "button" && introRange && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            void invoke("mpv_seek", {
-              positionSec: introRange.end,
-              relative: false,
-            });
-          }}
-          onDoubleClick={(e) => e.stopPropagation()}
-          className="glass-capsule absolute bottom-28 right-8 z-30 flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-white/20"
+      {!isLiveMode && (
+        <div
+          onMouseEnter={() => handleControlsHoverChange(true)}
+          onMouseLeave={() => handleControlsHoverChange(false)}
         >
-          <FastForward className="h-3.5 w-3.5" />
-          <span>跳过片头</span>
-        </button>
+          <ConnectedSkipCapsule
+            mediaId={item.Id}
+            skipIntroMode={settings.skipIntroMode}
+            introRange={introRange}
+            rawCreditsStartSec={session.segments.creditsStartSec}
+            fallbackDurationSec={fallbackDurationSec}
+            nextEpisode={nextEpisode}
+            onPlayNextEpisode={handlePlayQueuedEpisode}
+            showToast={showToast}
+          />
+        </div>
       )}
 
-      {inCreditsWindow && nextEpisode && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            handlePlayQueuedEpisode(nextEpisode);
-          }}
-          onDoubleClick={(e) => e.stopPropagation()}
-          className="glass-capsule absolute bottom-28 right-8 z-30 flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-white/20"
-        >
-          <SkipForward className="h-3.5 w-3.5" />
-          <span>
-            下一集 · {nextEpisode.IndexNumber}. {nextEpisode.Name}
-          </span>
-        </button>
-      )}
-
-      {/* Top Header Bar */}
+      {/* Top Header Bar (hover-locked so fullscreen cursor on top bar never auto-hides!) */}
       <div
+        onMouseEnter={() => handleControlsHoverChange(true)}
+        onMouseLeave={() => handleControlsHoverChange(false)}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
         onMouseDown={(e) => {
           if (
             !isFullscreen &&
@@ -920,12 +1337,7 @@ export const PlayerOverlay: React.FC = () => {
             <div className="truncate text-[13.5px] font-semibold text-white drop-shadow">
               {titleText}
             </div>
-            <div className="flex items-center gap-2 text-[11px] tabular-nums text-zinc-400">
-              <span>{mpvTelemetry?.hdrPipelineLabel ?? "DirectPlay"}</span>
-              {mpvTelemetry && mpvTelemetry.cacheSpeedBps > 0 && (
-                <span>· {formatNetSpeed(mpvTelemetry.cacheSpeedBps)}</span>
-              )}
-            </div>
+            <ConnectedHeaderStreamStatus visible={chromeVisible} />
           </div>
         </div>
 
@@ -971,10 +1383,7 @@ export const PlayerOverlay: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  await closePlayback();
-                  await appWin.close();
-                }}
+                onClick={() => void requestWindowClose()}
                 className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-300 transition-colors hover:bg-rose-500 hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
@@ -984,10 +1393,16 @@ export const PlayerOverlay: React.FC = () => {
         </div>
       </div>
 
-      {/* Bottom Floating Capsule Bar */}
+      {/* Bottom Floating Capsule Bar (hover-locked so fullscreen cursor in control bar never auto-hides!) */}
       <div
+        onMouseEnter={() => handleControlsHoverChange(true)}
+        onMouseLeave={() => handleControlsHoverChange(false)}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
         className={`absolute inset-x-0 bottom-6 z-20 mx-auto max-w-4xl px-6 transition-opacity duration-250 ${
           chromeVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
@@ -1048,31 +1463,10 @@ export const PlayerOverlay: React.FC = () => {
               </div>
             </div>
           ) : (
-            <CustomTimelineScrubber
-              mediaKey={`${activePlayback.mode}_${item.Id}_${session.mediaSourceId}`}
-              timePos={timePos}
-              duration={duration}
-              bufferedDurationSec={mpvTelemetry?.cacheDurationSec ?? 0}
-              videoWidth={mpvTelemetry?.videoWidth}
-              videoHeight={mpvTelemetry?.videoHeight}
-              chapters={
-                session.chapters && session.chapters.length > 0
-                  ? session.chapters
-                  : item.Chapters ?? []
-              }
+            <ConnectedTimelineScrubber
+              activePlayback={activePlayback}
+              fallbackDurationSec={fallbackDurationSec}
               introRange={introRange}
-              trickplay={activePlayback.trickplay}
-              onSeekCommit={(targetSec) => {
-                void invoke("mpv_seek", {
-                  positionSec: targetSec,
-                  relative: false,
-                });
-                void invoke("report_playback_heartbeat", {
-                  positionSec: targetSec,
-                  isPaused: paused,
-                  eventName: "TimeUpdate",
-                });
-              }}
             />
           )}
 
@@ -1232,7 +1626,9 @@ export const PlayerOverlay: React.FC = () => {
                       ? "bg-white text-zinc-950"
                       : "text-zinc-300 hover:bg-white/10 hover:text-white"
                   }`}
-                  title="频道列表 (E)"
+                  title={`频道列表 (${formatShortcutDisplay(
+                    bindings.toggleEpisodes
+                  )})`}
                 >
                   <Radio className="h-3.5 w-3.5" />
                   <span className="hidden md:inline">频道</span>
@@ -1250,7 +1646,9 @@ export const PlayerOverlay: React.FC = () => {
                       ? "bg-white text-zinc-950"
                       : "text-zinc-300 hover:bg-white/10 hover:text-white"
                   }`}
-                  title="选集 (E)"
+                  title={`选集 (${formatShortcutDisplay(
+                    bindings.toggleEpisodes
+                  )})`}
                 >
                   <ListVideo className="h-3.5 w-3.5" />
                   <span className="hidden md:inline">选集</span>
@@ -1270,7 +1668,9 @@ export const PlayerOverlay: React.FC = () => {
                       ? "bg-white/14 text-white hover:bg-white/20"
                       : "text-zinc-500 hover:bg-white/10 hover:text-zinc-300"
                   }`}
-                  title="弹幕 (D)"
+                  title={`弹幕 (${formatShortcutDisplay(
+                    bindings.toggleDanmaku
+                  )})`}
                 >
                   <MessageSquareText className="h-3.5 w-3.5" />
                   <span className="hidden md:inline">弹幕</span>
@@ -1329,7 +1729,9 @@ export const PlayerOverlay: React.FC = () => {
                 type="button"
                 onClick={() => void toggleFullscreen()}
                 className="rounded-full p-1.5 text-zinc-300 hover:bg-white/10 hover:text-white"
-                title="全屏 (F)"
+                title={`全屏 (${formatShortcutDisplay(
+                  bindings.toggleFullscreen
+                )})`}
               >
                 {isFullscreen ? (
                   <Minimize className="h-4 w-4" />
@@ -1342,871 +1744,30 @@ export const PlayerOverlay: React.FC = () => {
         </div>
       </div>
 
-      {/* Right Side Glass Drawer */}
       {drawer && (
         <div
-          onClick={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-          className={`glass-panel absolute bottom-26 right-6 top-16 z-30 flex flex-col overflow-hidden rounded-2xl p-4 ${
-            drawer === "episodes" ? "w-92" : "w-84"
-          }`}
+          onMouseEnter={() => handleControlsHoverChange(true)}
+          onMouseLeave={() => handleControlsHoverChange(false)}
         >
-          <div className="mb-3 flex items-center justify-between border-b border-white/[0.07] pb-2.5">
-            <h3 className="text-[13px] font-semibold text-white">
-              {drawer === "episodes" &&
-                (isLiveMode && liveCtx
-                  ? `频道列表 (${liveCtx.channelList.length})`
-                  : `选集 (${visibleEpisodeQueue.length})`)}
-              {drawer === "subtitles" && "字幕"}
-              {drawer === "audio" && "音频"}
-              {drawer === "danmaku" && "弹幕"}
-              {drawer === "source" && "倍速与版本"}
-            </h3>
-            <button
-              type="button"
-              onClick={() => setDrawer(null)}
-              className="rounded-md p-1 text-zinc-500 hover:bg-white/10 hover:text-white"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          <div className="flex-1 space-y-3.5 overflow-y-auto pr-1 text-xs no-scrollbar">
-            {/* EPISODES OR LIVE CHANNELS */}
-            {drawer === "episodes" && isLiveMode && liveCtx && (
-              <>
-                {(() => {
-                  const groups = Array.from(
-                    new Set(liveCtx.channelList.map((c) => c.group))
-                  );
-                  const visibleChannels = liveCtx.channelList.filter(
-                    (c) =>
-                      liveGroupFilter === "__all" || c.group === liveGroupFilter
-                  );
-                  return (
-                    <>
-                      {groups.length > 1 && (
-                        <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-                          <button
-                            type="button"
-                            onClick={() => setLiveGroupFilter("__all")}
-                            className={`flex-shrink-0 rounded-full px-3 py-1 text-[11px] font-medium ${
-                              liveGroupFilter === "__all"
-                                ? "bg-white text-zinc-950"
-                                : "bg-white/[0.06] text-zinc-300 hover:bg-white/12"
-                            }`}
-                          >
-                            全部
-                          </button>
-                          {groups.map((g) => (
-                            <button
-                              key={g}
-                              type="button"
-                              onClick={() => setLiveGroupFilter(g)}
-                              className={`flex-shrink-0 rounded-full px-3 py-1 text-[11px] font-medium ${
-                                liveGroupFilter === g
-                                  ? "bg-white text-zinc-950"
-                                  : "bg-white/[0.06] text-zinc-300 hover:bg-white/12"
-                              }`}
-                            >
-                              {g}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="space-y-1">
-                        {visibleChannels.map((ch) => {
-                          const isCurr = ch.id === liveCtx.channel.id;
-                          return (
-                            <button
-                              key={ch.id}
-                              ref={isCurr ? activeEpisodeRef : null}
-                              type="button"
-                              onClick={() => {
-                                if (!isCurr) {
-                                  void playLiveChannel(
-                                    ch,
-                                    0,
-                                    liveCtx.channelList
-                                  );
-                                }
-                              }}
-                              className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left transition-colors ${
-                                isCurr
-                                  ? "bg-white/[0.14] text-white ring-1 ring-white/25"
-                                  : "bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]"
-                              }`}
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate font-medium">
-                                  {ch.name}
-                                </div>
-                                <div className="mt-0.5 truncate text-[10.5px] text-zinc-500">
-                                  {ch.epg ? ch.epg.nowTitle : ch.group}
-                                </div>
-                              </div>
-                              {isCurr && (
-                                <span className="h-2 w-2 flex-shrink-0 rounded-full bg-emerald-400" />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </>
-                  );
-                })()}
-              </>
-            )}
-
-            {drawer === "episodes" && !isLiveMode && (
-              <>
-                {activePlayback.seasons.length > 1 && (
-                  <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-                    {activePlayback.seasons.map((s) => {
-                      const activeSeason =
-                        s.Id === activePlayback.selectedSeasonId;
-                      return (
-                        <button
-                          key={s.Id}
-                          type="button"
-                          onClick={() => void switchPlaybackSeason(s.Id)}
-                          className={`flex-shrink-0 rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
-                            activeSeason
-                              ? "bg-white text-zinc-950"
-                              : "bg-white/[0.06] text-zinc-300 hover:bg-white/12"
-                          }`}
-                        >
-                          {s.Name}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {activePlayback.episodesLoading ? (
-                  <div className="flex h-40 items-center justify-center">
-                    <Loader2 className="h-5 w-5 animate-spin text-zinc-500" />
-                  </div>
-                ) : visibleEpisodeQueue.length === 0 ? (
-                  <div className="py-12 text-center text-zinc-500">
-                    暂无剧集
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {visibleEpisodeQueue.map((ep) => {
-                      const isCurrent = ep.Id === item.Id;
-                      const isServerMode = activePlayback.mode === "server";
-                      const thumb = isServerMode
-                        ? ep.ImageTags?.Primary
-                          ? embyImageUrl(
-                              activePlayback.serverId,
-                              ep.Id,
-                              "Primary",
-                              ep.ImageTags.Primary,
-                              320
-                            )
-                          : resolveBackdropUrl(activePlayback.serverId, ep, 320)
-                        : activePlayback.externalGroup?.backdropUrl ?? null;
-                      const epPct =
-                        ep.UserData?.PlaybackPositionTicks && ep.RunTimeTicks
-                          ? Math.min(
-                              100,
-                              (ep.UserData.PlaybackPositionTicks /
-                                ep.RunTimeTicks) *
-                                100
-                            )
-                          : 0;
-
-                      return (
-                        <button
-                          key={ep.Id}
-                          ref={isCurrent ? activeEpisodeRef : null}
-                          type="button"
-                          onClick={() => {
-                            if (!isCurrent) {
-                              handlePlayQueuedEpisode(ep);
-                            }
-                          }}
-                          className={`flex w-full items-center gap-3 rounded-xl p-2 text-left transition-colors ${
-                            isCurrent
-                              ? "bg-white/[0.12] ring-1 ring-white/25"
-                              : "bg-white/[0.03] hover:bg-white/[0.07]"
-                          }`}
-                        >
-                          <div className="relative aspect-video w-26 flex-shrink-0 overflow-hidden rounded-lg bg-zinc-900">
-                            {thumb && (
-                              <img
-                                src={thumb}
-                                alt={ep.Name}
-                                loading="lazy"
-                                className="h-full w-full object-cover"
-                              />
-                            )}
-                            {isCurrent && (
-                              <div className="absolute inset-0 flex items-center justify-center bg-black/55 text-[10px] font-medium text-white">
-                                播放中
-                              </div>
-                            )}
-                            {!isCurrent && ep.UserData?.Played && epPct === 0 && (
-                              <span className="absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/70 text-white">
-                                <Check className="h-2.5 w-2.5 stroke-[2.5]" />
-                              </span>
-                            )}
-                            {epPct > 0 && !isCurrent && (
-                              <div className="absolute inset-x-0 bottom-0 h-0.5 bg-black/60">
-                                <div
-                                  className="h-full bg-white"
-                                  style={{ width: `${epPct}%` }}
-                                />
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="min-w-0 flex-1">
-                            <div
-                              className={`line-clamp-1 font-medium ${
-                                isCurrent ? "text-white" : "text-zinc-200"
-                              }`}
-                            >
-                              {ep.IndexNumber != null
-                                ? `${ep.IndexNumber}. `
-                                : ""}
-                              {ep.Name}
-                            </div>
-                            <div className="mt-0.5 text-[10.5px] text-zinc-500">
-                              {formatDurationTicks(ep.RunTimeTicks)}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </>
-            )}
-
-            {/* SUBTITLES */}
-            {drawer === "subtitles" && (
-              <>
-                <div className="space-y-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void invoke("mpv_select_track", {
-                        trackType: "sub",
-                        trackId: null,
-                      })
-                    }
-                    className={`flex w-full items-center justify-between rounded-lg px-3 py-2 ${
-                      subTracks.every((t) => !t.selected)
-                        ? "bg-white/14 text-white"
-                        : "bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07]"
-                    }`}
-                  >
-                    <span>关闭</span>
-                    {subTracks.every((t) => !t.selected) && (
-                      <Check className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-
-                  {subTracks.map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() =>
-                        void invoke("mpv_select_track", {
-                          trackType: "sub",
-                          trackId: t.id,
-                        })
-                      }
-                      className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left ${
-                        t.selected
-                          ? "bg-white/14 text-white"
-                          : "bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
-                      }`}
-                    >
-                      <div className="min-w-0 pr-2">
-                        <div className="truncate font-medium">
-                          {t.title || t.lang || `轨道 ${t.id}`}
-                        </div>
-                        <div className="text-[10px] text-zinc-500">
-                          {(t.codec || "SUB").toUpperCase()}{" "}
-                          {t.external ? "· 外挂" : ""}
-                        </div>
-                      </div>
-                      {t.selected && (
-                        <Check className="h-3.5 w-3.5 flex-shrink-0" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="rounded-xl bg-white/[0.04] p-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-zinc-400">时间偏移</span>
-                    <span className="font-mono text-zinc-200">
-                      {(mpvTelemetry?.subDelay ?? 0).toFixed(1)} s
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void invoke("mpv_set_sub_delay", {
-                          delaySec:
-                            Math.round(
-                              ((mpvTelemetry?.subDelay ?? 0) - 0.2) * 10
-                            ) / 10,
-                        })
-                      }
-                      className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
-                    >
-                      -0.2s
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void invoke("mpv_set_sub_delay", { delaySec: 0 })
-                      }
-                      className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
-                    >
-                      重置
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void invoke("mpv_set_sub_delay", {
-                          delaySec:
-                            Math.round(
-                              ((mpvTelemetry?.subDelay ?? 0) + 0.2) * 10
-                            ) / 10,
-                        })
-                      }
-                      className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
-                    >
-                      +0.2s
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-2.5 rounded-xl bg-white/[0.04] p-3">
-                  <div>
-                    <div className="mb-1.5 flex items-center justify-between text-zinc-400">
-                      <span>HDR 字幕亮度</span>
-                      <span className="font-mono text-zinc-200">
-                        {settings.hdrSubtitlePeakNits} nits
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-4 gap-1">
-                      {[80, 120, 150, 203].map((nits) => (
-                        <button
-                          key={nits}
-                          type="button"
-                          onClick={() =>
-                            void updateSettings({ hdrSubtitlePeakNits: nits })
-                          }
-                          className={`rounded-md py-1 text-[11px] font-medium tabular-nums ${
-                            settings.hdrSubtitlePeakNits === nits
-                              ? "bg-white text-zinc-950"
-                              : "bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]"
-                          }`}
-                        >
-                          {nits}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between border-t border-white/[0.06] pt-2">
-                    <span className="text-zinc-400">PGS 图形字幕柔化</span>
-                    <DrawerSwitch
-                      checked={settings.pgsHdrGrayDimming}
-                      onChange={(v) =>
-                        void updateSettings({ pgsHdrGrayDimming: v })
-                      }
-                    />
-                  </div>
-
-                  <div className="border-t border-white/[0.06] pt-2">
-                    <div className="mb-1.5 flex items-center justify-between text-zinc-400">
-                      <span>字幕缩放</span>
-                      <span className="font-mono text-zinc-200">
-                        {Math.round(settings.subtitleScale * 100)}%
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-4 gap-1">
-                      {[0.8, 1.0, 1.15, 1.3].map((sc) => (
-                        <button
-                          key={sc}
-                          type="button"
-                          onClick={() =>
-                            void updateSettings({ subtitleScale: sc })
-                          }
-                          className={`rounded-md py-1 text-[11px] font-medium tabular-nums ${
-                            Math.abs(settings.subtitleScale - sc) < 0.02
-                              ? "bg-white text-zinc-950"
-                              : "bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]"
-                          }`}
-                        >
-                          {Math.round(sc * 100)}%
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="border-t border-white/[0.07] pt-3">
-                  <button
-                    type="button"
-                    disabled={subSearching}
-                    onClick={() => void handleSearchOnlineSubs()}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-white/12 py-2 font-medium text-white hover:bg-white/20"
-                  >
-                    {subSearching ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Search className="h-3.5 w-3.5" />
-                    )}
-                    <span>{subSearching ? "搜索中..." : "在线搜索字幕"}</span>
-                  </button>
-
-                  {onlineSubs.length > 0 && (
-                    <div className="mt-2 space-y-1">
-                      {onlineSubs.map((cand) => (
-                        <button
-                          key={`${cand.source}_${cand.id}`}
-                          type="button"
-                          disabled={mountingSubId === cand.id}
-                          onClick={async () => {
-                            setMountingSubId(cand.id);
-                            try {
-                              await invoke(
-                                "download_and_mount_online_subtitle",
-                                {
-                                  serverId: activePlayback.serverId,
-                                  candidate: cand,
-                                }
-                              );
-                              showToast(`已加载：${cand.name}`);
-                            } catch (err) {
-                              showToast(`加载失败: ${String(err)}`);
-                            } finally {
-                              setMountingSubId(null);
-                            }
-                          }}
-                          className="flex w-full items-center justify-between rounded-lg bg-white/[0.04] px-2.5 py-2 text-left hover:bg-white/[0.09]"
-                        >
-                          <span className="line-clamp-1 pr-2 text-zinc-300">
-                            {cand.name}
-                          </span>
-                          {mountingSubId === cand.id ? (
-                            <Loader2 className="h-3.5 w-3.5 flex-shrink-0 animate-spin text-zinc-400" />
-                          ) : (
-                            <Download className="h-3.5 w-3.5 flex-shrink-0 text-zinc-400" />
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-
-            {/* AUDIO */}
-            {drawer === "audio" && (
-              <>
-                <div className="space-y-1">
-                  {audioTracks.map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() =>
-                        void invoke("mpv_select_track", {
-                          trackType: "audio",
-                          trackId: t.id,
-                        })
-                      }
-                      className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left ${
-                        t.selected
-                          ? "bg-white/14 text-white"
-                          : "bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
-                      }`}
-                    >
-                      <div className="min-w-0 pr-2">
-                        <div className="truncate font-medium">
-                          {t.title || t.lang || `音轨 ${t.id}`}
-                        </div>
-                        <div className="text-[10px] text-zinc-500">
-                          {(t.codec || "AUDIO").toUpperCase()}
-                          {t.channels ? ` · ${t.channels}ch` : ""}
-                        </div>
-                      </div>
-                      {t.selected && (
-                        <Check className="h-3.5 w-3.5 flex-shrink-0" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="space-y-3 rounded-xl bg-white/[0.04] p-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="font-medium text-zinc-200">
-                        源码独占透传
-                      </div>
-                      <div className="text-[10.5px] text-zinc-500">
-                        WASAPI Exclusive (TrueHD / DTS)
-                      </div>
-                    </div>
-                    <DrawerSwitch
-                      checked={settings.audioExclusivePassthrough}
-                      onChange={(v) =>
-                        void updateSettings({ audioExclusivePassthrough: v })
-                      }
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between border-t border-white/[0.06] pt-2.5">
-                    <div>
-                      <div className="font-medium text-zinc-200">
-                        夜间人声增强
-                      </div>
-                      <div className="text-[10.5px] text-zinc-500">
-                        平衡音量动态落差
-                      </div>
-                    </div>
-                    <DrawerSwitch
-                      disabled={settings.audioExclusivePassthrough}
-                      checked={settings.audioNightMode}
-                      onChange={(v) =>
-                        void updateSettings({ audioNightMode: v })
-                      }
-                    />
-                  </div>
-                </div>
-              </>
-            )}
-
-            {/* DANMAKU */}
-            {drawer === "danmaku" && (
-              <>
-                <div className="flex items-center justify-between rounded-xl bg-white/[0.04] px-3 py-2.5">
-                  <div className="min-w-0 pr-2">
-                    <div className="font-medium text-white">弹幕显示</div>
-                    <div className="truncate text-[10.5px] text-zinc-500">
-                      {danmakuLoading ? "匹配中..." : danmakuTitle}
-                    </div>
-                  </div>
-                  <DrawerSwitch
-                    checked={settings.danmakuEnabled}
-                    onChange={(v) => void updateSettings({ danmakuEnabled: v })}
-                  />
-                </div>
-
-                <div className="space-y-3 rounded-xl bg-white/[0.04] p-3">
-                  <div>
-                    <div className="mb-1 flex justify-between text-zinc-400">
-                      <span>不透明度</span>
-                      <span className="text-zinc-200">
-                        {Math.round(settings.danmakuOpacity * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.15}
-                      max={1}
-                      step={0.05}
-                      value={settings.danmakuOpacity}
-                      onChange={(e) =>
-                        void updateSettings({
-                          danmakuOpacity: Number(e.target.value),
-                        })
-                      }
-                      className="h-1 w-full accent-white"
-                    />
-                  </div>
-
-                  <div>
-                    <div className="mb-1.5 text-zinc-400">显示区域</div>
-                    <div className="grid grid-cols-4 gap-1 rounded-lg bg-black/35 p-0.5">
-                      {[
-                        { v: 0.25, l: "1/4" },
-                        { v: 0.5, l: "半屏" },
-                        { v: 0.75, l: "3/4" },
-                        { v: 1.0, l: "全屏" },
-                      ].map((a) => (
-                        <button
-                          key={a.v}
-                          type="button"
-                          onClick={() =>
-                            void updateSettings({ danmakuArea: a.v })
-                          }
-                          className={`rounded-md py-1 text-[11px] font-medium ${
-                            settings.danmakuArea === a.v
-                              ? "bg-white/16 text-white"
-                              : "text-zinc-500 hover:text-zinc-300"
-                          }`}
-                        >
-                          {a.l}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <div className="mb-1 flex justify-between text-zinc-400">
-                        <span>字号</span>
-                        <span className="text-zinc-200">
-                          {settings.danmakuFontSize}
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={16}
-                        max={36}
-                        step={1}
-                        value={settings.danmakuFontSize}
-                        onChange={(e) =>
-                          void updateSettings({
-                            danmakuFontSize: Number(e.target.value),
-                          })
-                        }
-                        className="h-1 w-full accent-white"
-                      />
-                    </div>
-                    <div>
-                      <div className="mb-1 flex justify-between text-zinc-400">
-                        <span>速度</span>
-                        <span className="text-zinc-200">
-                          {settings.danmakuSpeed.toFixed(1)}×
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0.6}
-                        max={1.8}
-                        step={0.1}
-                        value={settings.danmakuSpeed}
-                        onChange={(e) =>
-                          void updateSettings({
-                            danmakuSpeed: Number(e.target.value),
-                          })
-                        }
-                        className="h-1 w-full accent-white"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between pt-1">
-                    <span className="text-zinc-400">
-                      偏移 ({settings.danmakuOffsetSec >= 0 ? "+" : ""}
-                      {settings.danmakuOffsetSec.toFixed(1)}s)
-                    </span>
-                    <div className="flex gap-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void updateSettings({
-                            danmakuOffsetSec:
-                              Math.round(
-                                (settings.danmakuOffsetSec - 0.5) * 10
-                              ) / 10,
-                          })
-                        }
-                        className="rounded bg-white/[0.08] px-2 py-0.5 hover:bg-white/[0.16]"
-                      >
-                        -0.5s
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void updateSettings({ danmakuOffsetSec: 0 })
-                        }
-                        className="rounded bg-white/[0.08] px-2 py-0.5 hover:bg-white/[0.16]"
-                      >
-                        0
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void updateSettings({
-                            danmakuOffsetSec:
-                              Math.round(
-                                (settings.danmakuOffsetSec + 0.5) * 10
-                              ) / 10,
-                          })
-                        }
-                        className="rounded bg-white/[0.08] px-2 py-0.5 hover:bg-white/[0.16]"
-                      >
-                        +0.5s
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="border-t border-white/[0.07] pt-3">
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={dmSearchInput}
-                      onChange={(e) => setDmSearchInput(e.target.value)}
-                      placeholder="搜索弹幕剧集..."
-                      className="flex-1 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5 text-white outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={dmSearching}
-                      onClick={async () => {
-                        setDmSearching(true);
-                        try {
-                          const list = await invoke<DanmakuEpisodeCandidate[]>(
-                            "search_danmaku_episodes",
-                            { keyword: dmSearchInput }
-                          );
-                          setDmSearchResults(list);
-                        } finally {
-                          setDmSearching(false);
-                        }
-                      }}
-                      className="rounded-lg bg-white/14 px-3 py-1.5 font-medium text-white hover:bg-white/22"
-                    >
-                      {dmSearching ? "..." : "搜索"}
-                    </button>
-                  </div>
-
-                  <div className="mt-2 max-h-44 space-y-1 overflow-y-auto pr-1">
-                    {(dmSearchResults.length > 0
-                      ? dmSearchResults
-                      : danmakuCandidates
-                    )
-                      .slice(0, 40)
-                      .map((ep) => (
-                        <button
-                          key={ep.episodeId}
-                          type="button"
-                          onClick={() =>
-                            void loadDanmakuByEpisode(
-                              ep.episodeId,
-                              `${ep.animeTitle} · ${ep.episodeTitle}`
-                            )
-                          }
-                          className="w-full truncate rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-left text-[11px] text-zinc-400 hover:bg-white/[0.1] hover:text-white"
-                        >
-                          {ep.animeTitle} · {ep.episodeTitle}
-                        </button>
-                      ))}
-                  </div>
-                </div>
-              </>
-            )}
-
-            {/* SOURCE & SPEED */}
-            {drawer === "source" && (
-              <>
-                <div>
-                  <div className="mb-2 text-[11px] text-zinc-400">倍速</div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {[0.75, 1.0, 1.25, 1.5, 2.0, 3.0].map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        onClick={() => void invoke("mpv_set_speed", { speed: s })}
-                        className={`rounded-lg py-2 font-medium tabular-nums ${
-                          Math.abs(speed - s) < 0.03
-                            ? "bg-white text-zinc-950"
-                            : "bg-white/[0.05] text-zinc-300 hover:bg-white/[0.12]"
-                        }`}
-                      >
-                        {s}×
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {session.mediaSources.length > 0 && (
-                  <div className="border-t border-white/[0.07] pt-3">
-                    <div className="mb-2 flex items-center gap-1.5 text-[11px] text-zinc-400">
-                      <Layers className="h-3.5 w-3.5" />
-                      版本
-                    </div>
-                    <div className="space-y-1.5">
-                      {session.mediaSources.map((ms, i) => {
-                        const isCurr = ms.Id === session.mediaSourceId;
-                        return (
-                          <button
-                            key={ms.Id}
-                            type="button"
-                            onClick={() => {
-                              if (!isCurr) {
-                                void playMedia(item, {
-                                  mediaSourceId: ms.Id,
-                                  overrideStartSec: timePos,
-                                  episodeQueue: activePlayback.episodeQueue,
-                                  seasons: activePlayback.seasons,
-                                });
-                              }
-                            }}
-                            className={`w-full rounded-xl p-2.5 text-left ${
-                              isCurr
-                                ? "bg-white/14 text-white"
-                                : "bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09]"
-                            }`}
-                          >
-                            <div className="flex items-center justify-between font-medium">
-                              <span className="truncate">
-                                {ms.Name || `版本 ${i + 1}`}
-                              </span>
-                              {isCurr && <Check className="h-3.5 w-3.5" />}
-                            </div>
-                            <div className="mt-1 text-[10.5px] text-zinc-500">
-                              {extractMediaBadges(ms).join(" · ")}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+          <PlayerDrawers
+            drawer={drawer}
+            activePlayback={activePlayback}
+            visibleEpisodeQueue={visibleEpisodeQueue}
+            onClose={() => setDrawer(null)}
+            onPlayQueuedEpisode={handlePlayQueuedEpisode}
+          />
         </div>
+      )}
+
+      {stageMenu && (
+        <ContextMenu
+          x={stageMenu.x}
+          y={stageMenu.y}
+          entries={stageContextEntries}
+          onClose={() => setStageMenu(null)}
+          onPointerPresenceChange={handleControlsHoverChange}
+        />
       )}
     </div>
   );
 };
-
-const StatsLine: React.FC<{ label: string; value: string }> = ({
-  label,
-  value,
-}) => (
-  <div className="flex justify-between gap-3">
-    <span className="flex-shrink-0 text-zinc-500">{label}</span>
-    <span className="truncate text-right text-zinc-200">{value}</span>
-  </div>
-);
-
-const DrawerSwitch: React.FC<{
-  checked: boolean;
-  disabled?: boolean;
-  onChange: (next: boolean) => void;
-}> = ({ checked, disabled, onChange }) => (
-  <button
-    type="button"
-    role="switch"
-    aria-checked={checked}
-    disabled={disabled}
-    onClick={() => onChange(!checked)}
-    className={`relative inline-flex h-4.5 w-8 items-center rounded-full transition-colors disabled:opacity-35 ${
-      checked ? "bg-white" : "bg-white/15"
-    }`}
-  >
-    <span
-      className={`inline-block h-3 w-3 transform rounded-full transition-transform ${
-        checked ? "translate-x-4 bg-zinc-950" : "translate-x-1 bg-zinc-300"
-      }`}
-    />
-  </button>
-);

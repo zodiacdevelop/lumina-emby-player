@@ -11,6 +11,7 @@ import {
   Radio,
   RefreshCw,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
 import {
   type EmbyMediaItem,
@@ -36,7 +37,21 @@ export const HomePage: React.FC = () => {
     openAndPlayLocalVideo,
     setShowAddServerModal,
     setShowRouteSwitcherModal,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      servers: s.servers,
+      activeServerId: s.activeServerId,
+      dashboardByServer: s.dashboardByServer,
+      dashboardLoading: s.dashboardLoading,
+      dashboardError: s.dashboardError,
+      loadDashboard: s.loadDashboard,
+      navigate: s.navigate,
+      playMedia: s.playMedia,
+      openAndPlayLocalVideo: s.openAndPlayLocalVideo,
+      setShowAddServerModal: s.setShowAddServerModal,
+      setShowRouteSwitcherModal: s.setShowRouteSwitcherModal,
+    }))
+  );
 
   const [heroIdx, setHeroIdx] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);

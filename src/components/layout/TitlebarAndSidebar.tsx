@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ChevronLeft,
@@ -22,7 +22,12 @@ import {
   Tv,
   X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../stores/useAppStore";
+import {
+  formatShortcutDisplay,
+  resolveKeybindings,
+} from "../../utils/shortcuts";
 
 export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
   children,
@@ -35,15 +40,41 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
     historyStack,
     sidebarCollapsed,
     dashboardByServer,
+    keybindings,
+    hasUpdate,
     navigate,
     goBack,
     setSidebarCollapsed,
     setShowAddServerModal,
     setShowRouteSwitcherModal,
     setShowSearchModal,
+    requestWindowClose,
     switchServer,
     openAndPlayLocalVideo,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      servers: s.servers,
+      activeServerId: s.activeServerId,
+      downloads: s.downloads,
+      currentRoute: s.currentRoute,
+      historyStack: s.historyStack,
+      sidebarCollapsed: s.sidebarCollapsed,
+      dashboardByServer: s.dashboardByServer,
+      keybindings: s.settings.keybindings,
+      hasUpdate: Boolean(s.updateCheckResult?.hasUpdate),
+      navigate: s.navigate,
+      goBack: s.goBack,
+      setSidebarCollapsed: s.setSidebarCollapsed,
+      setShowAddServerModal: s.setShowAddServerModal,
+      setShowRouteSwitcherModal: s.setShowRouteSwitcherModal,
+      setShowSearchModal: s.setShowSearchModal,
+      requestWindowClose: s.requestWindowClose,
+      switchServer: s.switchServer,
+      openAndPlayLocalVideo: s.openAndPlayLocalVideo,
+    }))
+  );
+
+  const [isMaximized, setIsMaximized] = useState(false);
 
   const activeDownloadingCount = downloads.filter(
     (d) => d.status === "downloading" || d.status === "queued"
@@ -58,6 +89,30 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
     : [];
 
   const appWin = getCurrentWindow();
+  const searchShortcutLabel = formatShortcutDisplay(
+    resolveKeybindings(keybindings).globalSearch
+  );
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void appWin
+      .isMaximized()
+      .then((m) => setIsMaximized(m))
+      .catch(() => {});
+    void appWin
+      .onResized(() => {
+        void appWin
+          .isMaximized()
+          .then((m) => setIsMaximized(m))
+          .catch(() => {});
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   const handleHeaderDrag = (e: React.MouseEvent) => {
     if (
@@ -73,7 +128,13 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
   };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden rounded-xl border border-white/[0.07] bg-[#0b0b0e] text-zinc-100">
+    <div
+      className={`flex h-screen w-screen overflow-hidden bg-[#0b0b0e] text-zinc-100 ${
+        isMaximized
+          ? "rounded-none border-0"
+          : "rounded-xl border border-white/[0.07]"
+      }`}
+    >
       {/* Full-Height Matte Sidebar */}
       <aside
         className={`flex h-full flex-shrink-0 flex-col justify-between border-r border-white/[0.05] bg-[#101014] transition-[width] duration-250 ease-out ${
@@ -305,6 +366,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
           <SidebarNavItem
             icon={<Settings className="h-4 w-4 stroke-[1.75]" />}
             label="设置"
+            badgeDot={hasUpdate}
             collapsed={sidebarCollapsed}
             active={currentRoute.kind === "settings"}
             onClick={() => navigate({ kind: "settings" })}
@@ -340,12 +402,12 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
                 type="button"
                 onClick={() => setShowSearchModal(true)}
                 className="flex h-7.5 items-center gap-2 rounded-full border border-white/[0.09] bg-black/40 px-3 text-xs text-zinc-300 backdrop-blur-md transition-colors hover:border-white/20 hover:bg-black/65 hover:text-white"
-                title="搜索 (Ctrl + K)"
+                title={`搜索 (${searchShortcutLabel})`}
               >
                 <Search className="h-3.5 w-3.5 text-zinc-400" />
                 <span>搜索</span>
                 <kbd className="ml-1 hidden sm:inline text-[10px] text-zinc-500">
-                  Ctrl K
+                  {searchShortcutLabel}
                 </kbd>
               </button>
             )}
@@ -367,7 +429,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
               </button>
               <button
                 type="button"
-                onClick={() => void appWin.close()}
+                onClick={() => void requestWindowClose()}
                 className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-rose-500/90 hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
@@ -388,21 +450,27 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
 const SidebarNavItem: React.FC<{
   icon: React.ReactNode;
   label: string;
+  badgeDot?: boolean;
   collapsed: boolean;
   active: boolean;
   onClick: () => void;
-}> = ({ icon, label, collapsed, active, onClick }) => (
+}> = ({ icon, label, badgeDot, collapsed, active, onClick }) => (
   <button
     type="button"
     onClick={onClick}
     title={collapsed ? label : undefined}
-    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
+    className={`relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
       active
         ? "bg-white/[0.09] font-medium text-white"
         : "font-normal text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
     } ${collapsed ? "justify-center px-0" : ""}`}
   >
-    <span className={active ? "text-white" : "text-zinc-400"}>{icon}</span>
+    <span className={`relative ${active ? "text-white" : "text-zinc-400"}`}>
+      {icon}
+      {badgeDot && (
+        <span className="absolute -right-0.5 -top-0.5 h-1.75 w-1.75 rounded-full bg-emerald-400 ring-2 ring-[#101014]" />
+      )}
+    </span>
     {!collapsed && <span className="truncate">{label}</span>}
   </button>
 );

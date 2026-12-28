@@ -6,12 +6,15 @@ use reqwest::header::{
 };
 use reqwest::{Client, Proxy, Url};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
+
+const MAX_STREAM_SESSIONS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +50,13 @@ struct SystemProxySnapshot {
 }
 
 #[derive(Debug, Clone)]
+struct Socks5Upstream {
+    server_host_port: String,
+    auth: Option<(String, String)>,
+    display_url: String,
+}
+
+#[derive(Debug, Clone)]
 struct StreamSession {
     original_url: String,
     user_agent: String,
@@ -54,12 +64,53 @@ struct StreamSession {
     cached_final_url: Option<(String, Instant)>,
 }
 
+#[derive(Default)]
+struct LruSessionTable {
+    map: HashMap<String, StreamSession>,
+    order: VecDeque<String>,
+}
+
+impl LruSessionTable {
+    fn insert(&mut self, token: String, session: StreamSession, max_cap: usize) {
+        if self.map.contains_key(&token) {
+            self.order.retain(|k| k != &token);
+        } else {
+            while self.map.len() >= max_cap {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(token.clone());
+        self.map.insert(token, session);
+    }
+
+    fn get_and_touch(&mut self, token: &str) -> Option<StreamSession> {
+        let found = self.map.get(token).cloned()?;
+        if self.order.back().map(|s| s.as_str()) != Some(token) {
+            self.order.retain(|k| k != token);
+            self.order.push_back(token.to_string());
+        }
+        Some(found)
+    }
+
+    fn update_cached_redirect(&mut self, token: &str, url: Option<(String, Instant)>) {
+        if let Some(sess) = self.map.get_mut(token) {
+            sess.cached_final_url = url;
+        }
+    }
+}
+
 pub struct ProxyManager {
     config: Arc<RwLock<ProxyConfigState>>,
     sys_cache: Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>>,
+    socks_target: Arc<RwLock<Option<Socks5Upstream>>>,
+    socks_bridge_port: u16,
     api_client: Client,
     raw_stream_client: Client,
-    sessions: Arc<RwLock<HashMap<String, StreamSession>>>,
+    sessions: Arc<RwLock<LruSessionTable>>,
     local_port: u16,
 }
 
@@ -71,8 +122,23 @@ impl ProxyManager {
         }));
         let sys_cache: Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>> =
             Arc::new(RwLock::new(None));
+        let socks_target: Arc<RwLock<Option<Socks5Upstream>>> = Arc::new(RwLock::new(None));
 
-        let api_proxy = build_dynamic_reqwest_proxy(config.clone(), sys_cache.clone());
+        // Bind local HTTP-to-SOCKS5 protocol bridge so both reqwest AND libmpv work natively with pure socks5:// servers!
+        let socks_std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("Failed to bind 127.0.0.1 SOCKS5 bridge");
+        let _ = socks_std_listener.set_nonblocking(true);
+        let socks_bridge_port = socks_std_listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(0);
+
+        let api_proxy = build_dynamic_reqwest_proxy(
+            config.clone(),
+            sys_cache.clone(),
+            socks_target.clone(),
+            socks_bridge_port,
+        );
         let api_client = Client::builder()
             .timeout(Duration::from_secs(22))
             .connect_timeout(Duration::from_secs(8))
@@ -81,8 +147,12 @@ impl ProxyManager {
             .build()
             .expect("Failed to build proxied API reqwest client");
 
-        // Raw binary stream client: manual redirect handling (to cache 302 CDN URLs) + no_gzip (to preserve exact Content-Length / Range!)
-        let stream_proxy = build_dynamic_reqwest_proxy(config.clone(), sys_cache.clone());
+        let stream_proxy = build_dynamic_reqwest_proxy(
+            config.clone(),
+            sys_cache.clone(),
+            socks_target.clone(),
+            socks_bridge_port,
+        );
         let raw_stream_client = Client::builder()
             .connect_timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
@@ -91,17 +161,18 @@ impl ProxyManager {
             .build()
             .expect("Failed to build proxied stream reqwest client");
 
-        let sessions = Arc::new(RwLock::new(HashMap::new()));
+        let sessions = Arc::new(RwLock::new(LruSessionTable::default()));
 
-        // Bind synchronous std::net::TcpListener on 127.0.0.1:0 so port is immediately known before Tokio accept loop starts
-        let std_listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("Failed to bind 127.0.0.1 stream relay");
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("Failed to bind 127.0.0.1 stream relay");
         let _ = std_listener.set_nonblocking(true);
         let local_port = std_listener.local_addr().map(|a| a.port()).unwrap_or(0);
 
         let mgr = Arc::new(Self {
             config,
             sys_cache,
+            socks_target: socks_target.clone(),
+            socks_bridge_port,
             api_client,
             raw_stream_client,
             sessions,
@@ -112,6 +183,12 @@ impl ProxyManager {
         tauri::async_runtime::spawn(async move {
             if let Ok(listener) = TcpListener::from_std(std_listener) {
                 run_local_stream_relay(listener, mgr_clone).await;
+            }
+        });
+
+        tauri::async_runtime::spawn(async move {
+            if let Ok(listener) = TcpListener::from_std(socks_std_listener) {
+                run_http_to_socks5_bridge(listener, socks_target).await;
             }
         });
 
@@ -130,7 +207,6 @@ impl ProxyManager {
         let mut cfg = self.config.write();
         cfg.mode = mode;
         cfg.custom_url = custom_url;
-        // Invalidate system registry cache so status refreshes immediately
         *self.sys_cache.write() = None;
     }
 
@@ -143,35 +219,48 @@ impl ProxyManager {
             None
         };
 
-        let effective_proxy_url = match cfg.mode.as_str() {
+        let raw_selected = match cfg.mode.as_str() {
             "direct" => None,
             "custom" => normalize_proxy_endpoint(&cfg.custom_url),
             _ => system_proxy_detected.clone(),
         };
 
+        // Materialize HTTP endpoint (translating socks5:// into our local HTTP-CONNECT -> SOCKS5 bridge!)
+        let (effective_http_url, display_raw) = match raw_selected {
+            Some(raw) => match parse_socks5_upstream(&raw) {
+                Some(socks_up) => {
+                    let disp = socks_up.display_url.clone();
+                    *self.socks_target.write() = Some(socks_up);
+                    (
+                        Some(format!("http://127.0.0.1:{}", self.socks_bridge_port)),
+                        Some(disp),
+                    )
+                }
+                None => (Some(raw.clone()), Some(raw)),
+            },
+            None => (None, None),
+        };
+
         let summary_label = match cfg.mode.as_str() {
             "direct" => "强制直连".to_string(),
-            "custom" => match &effective_proxy_url {
-                Some(u) => format!("自定义代理 · {}", strip_scheme(u)),
+            "custom" => match &display_raw {
+                Some(u) => format!("自定义代理 · {}", strip_scheme_for_label(u)),
                 None => "自定义代理 (未配置)".to_string(),
             },
-            _ => match &effective_proxy_url {
-                Some(u) => format!("系统代理 · {}", strip_scheme(u)),
+            _ => match &display_raw {
+                Some(u) => format!("系统代理 · {}", strip_scheme_for_label(u)),
                 None => "系统代理 (当前未开启 -> 直连)".to_string(),
             },
         };
 
         ProxyStatusInfo {
             mode: cfg.mode,
-            effective_proxy_url,
+            effective_proxy_url: effective_http_url,
             system_proxy_detected,
             summary_label,
         }
     }
 
-    /// Registers an Emby DirectPlay stream URL in the local loopback relay so libmpv
-    /// plays `http://127.0.0.1:<port>/stream/<token>/video.<ext>` while Rust handles
-    /// HTTPS + 302 Redirects + HTTP Range + Clash/System Proxy tunneling!
     pub fn register_stream(
         &self,
         upstream_url: String,
@@ -191,23 +280,20 @@ impl ProxyManager {
         let token = Uuid::new_v4().simple().to_string();
         let ext = container_ext
             .filter(|e| !e.trim().is_empty())
-            .unwrap_or("mkv");
+            .and_then(|e| e.split(',').next())
+            .unwrap_or("mkv")
+            .trim();
 
-        {
-            let mut map = self.sessions.write();
-            if map.len() >= 24 {
-                map.clear();
-            }
-            map.insert(
-                token.clone(),
-                StreamSession {
-                    original_url: upstream_url,
-                    user_agent,
-                    auth_header,
-                    cached_final_url: None,
-                },
-            );
-        }
+        self.sessions.write().insert(
+            token.clone(),
+            StreamSession {
+                original_url: upstream_url,
+                user_agent,
+                auth_header,
+                cached_final_url: None,
+            },
+            MAX_STREAM_SESSIONS,
+        );
 
         format!(
             "http://127.0.0.1:{}/stream/{}/video.{}",
@@ -215,8 +301,6 @@ impl ProxyManager {
         )
     }
 
-    /// Opens a long-lived binary HTTP stream (no total body timeout) following up to 8 302 hops,
-    /// stripping Basic/Bearer auth when redirected across hosts (e.g. Alist -> Cloud Drive CDN).
     pub async fn open_binary_download_stream(
         &self,
         start_url: &str,
@@ -242,24 +326,56 @@ impl ProxyManager {
     }
 }
 
-fn strip_scheme(url: &str) -> &str {
+fn strip_scheme_for_label(url: &str) -> &str {
     url.trim_start_matches("http://")
         .trim_start_matches("https://")
+}
+
+fn parse_socks5_upstream(raw: &str) -> Option<Socks5Upstream> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if !lower.starts_with("socks5://")
+        && !lower.starts_with("socks5h://")
+        && !lower.starts_with("socks://")
+    {
+        return None;
+    }
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port().unwrap_or(1080);
+    let server_host_port = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let auth = if !parsed.username().is_empty() {
+        Some((
+            parsed.username().to_string(),
+            parsed.password().unwrap_or("").to_string(),
+        ))
+    } else {
+        None
+    };
+    Some(Socks5Upstream {
+        display_url: format!("socks5://{server_host_port}"),
+        server_host_port,
+        auth,
+    })
 }
 
 fn build_dynamic_reqwest_proxy(
     config: Arc<RwLock<ProxyConfigState>>,
     sys_cache: Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>>,
+    socks_target: Arc<RwLock<Option<Socks5Upstream>>>,
+    socks_bridge_port: u16,
 ) -> Proxy {
     Proxy::custom(move |target_url: &Url| -> Option<String> {
         let host = target_url.host_str()?;
-        // Never route local loopback through proxy
         if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
             return None;
         }
 
         let cfg = config.read().clone();
-        match cfg.mode.as_str() {
+        let selected = match cfg.mode.as_str() {
             "direct" => None,
             "custom" => normalize_proxy_endpoint(&cfg.custom_url),
             _ => {
@@ -274,6 +390,13 @@ fn build_dynamic_reqwest_proxy(
                     Some(proxy_url)
                 }
             }
+        }?;
+
+        if let Some(socks_up) = parse_socks5_upstream(&selected) {
+            *socks_target.write() = Some(socks_up);
+            Some(format!("http://127.0.0.1:{socks_bridge_port}"))
+        } else {
+            Some(selected)
         }
     })
 }
@@ -323,7 +446,6 @@ fn read_windows_system_proxy() -> SystemProxySnapshot {
         }
     }
 
-    // Fallback to standard environment variables if registry proxy is off
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -352,10 +474,10 @@ fn parse_windows_proxy_server(raw: &str) -> Option<String> {
         return None;
     }
 
-    // Case 1: Per-protocol list like "http=127.0.0.1:7897;https=127.0.0.1:7897"
     if trimmed.contains('=') {
         let mut https_pick = None;
         let mut http_pick = None;
+        let mut socks_pick = None;
         let mut any_pick = None;
 
         for part in trimmed.split(';') {
@@ -368,6 +490,12 @@ fn parse_windows_proxy_server(raw: &str) -> Option<String> {
                 match p.as_str() {
                     "https" => https_pick = normalize_proxy_endpoint(a),
                     "http" => http_pick = normalize_proxy_endpoint(a),
+                    "socks" | "socks5" => {
+                        let clean = a
+                            .trim_start_matches("socks5://")
+                            .trim_start_matches("socks://");
+                        socks_pick = Some(format!("socks5://{clean}"));
+                    }
                     _ => {
                         if any_pick.is_none() {
                             any_pick = normalize_proxy_endpoint(a);
@@ -376,10 +504,9 @@ fn parse_windows_proxy_server(raw: &str) -> Option<String> {
                 }
             }
         }
-        return https_pick.or(http_pick).or(any_pick);
+        return https_pick.or(http_pick).or(socks_pick).or(any_pick);
     }
 
-    // Case 2: Unified endpoint like "127.0.0.1:7897" or "http://127.0.0.1:7897"
     normalize_proxy_endpoint(trimmed)
 }
 
@@ -388,18 +515,20 @@ fn normalize_proxy_endpoint(raw: &str) -> Option<String> {
     if t.is_empty() {
         return None;
     }
-    if t.starts_with("http://") || t.starts_with("https://") {
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+        || lower.starts_with("socks://")
+    {
         Some(t.to_string())
-    } else if let Some(rest) = t.strip_prefix("socks5://").or_else(|| t.strip_prefix("socks://")) {
-        // Clash / v2rayN mixed ports accept HTTP CONNECT on the same port, or keep http:// fallback
-        // since reqwest without socks feature uses HTTP CONNECT cleanly
-        Some(format!("http://{rest}"))
     } else {
         Some(format!("http://{t}"))
     }
 }
 
-fn should_bypass_host(host: &str, overrides: &[String]) -> bool {
+pub(crate) fn should_bypass_host(host: &str, overrides: &[String]) -> bool {
     let lower = host.to_lowercase();
     for pat in overrides {
         if pat == "<local>" {
@@ -422,6 +551,252 @@ fn should_bypass_host(host: &str, overrides: &[String]) -> bool {
     }
     false
 }
+
+// ============================================================================
+// RFC 1928 / RFC 1929 Local HTTP-CONNECT & Forward -> Pure SOCKS5 Bridge
+// ============================================================================
+
+async fn run_http_to_socks5_bridge(
+    listener: TcpListener,
+    socks_target: Arc<RwLock<Option<Socks5Upstream>>>,
+) {
+    loop {
+        let Ok((mut client_sock, _)) = listener.accept().await else {
+            continue;
+        };
+        let _ = client_sock.set_nodelay(true);
+        let upstream_opt = socks_target.read().clone();
+        let Some(upstream) = upstream_opt else {
+            continue;
+        };
+        tokio::spawn(async move {
+            let _ = handle_socks5_bridge_client(&mut client_sock, &upstream).await;
+        });
+    }
+}
+
+async fn handle_socks5_bridge_client(
+    client_sock: &mut TcpStream,
+    upstream: &Socks5Upstream,
+) -> Result<(), String> {
+    let mut buf = vec![0u8; 8192];
+    let mut filled = 0usize;
+    let header_end = loop {
+        if filled >= buf.len() {
+            return Err("Proxy header too large".to_string());
+        }
+        let n = client_sock
+            .read(&mut buf[filled..])
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(());
+        }
+        filled += n;
+        if let Some(idx) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+            break idx + 4;
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head_str.lines();
+    let first_line = lines.next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let (host, port) = split_connect_authority(target)?;
+        let mut socks_stream = dial_socks5_tunnel(upstream, &host, port).await?;
+        client_sock
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        if filled > header_end {
+            socks_stream
+                .write_all(&buf[header_end..filled])
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let _ = tokio::io::copy_bidirectional(client_sock, &mut socks_stream).await;
+    } else if let Ok(parsed_url) = Url::parse(target) {
+        let host = parsed_url
+            .host_str()
+            .ok_or_else(|| "Missing host in HTTP proxy request".to_string())?;
+        let port = parsed_url.port_or_known_default().unwrap_or(80);
+        let mut socks_stream = dial_socks5_tunnel(upstream, host, port).await?;
+
+        let path_and_q = match parsed_url.query() {
+            Some(q) => format!("{}?{}", parsed_url.path(), q),
+            None => parsed_url.path().to_string(),
+        };
+        let mut rewritten = format!("{method} {path_and_q} {version}\r\n");
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if line.to_ascii_lowercase().starts_with("proxy-connection:") {
+                continue;
+            }
+            rewritten.push_str(line);
+            rewritten.push_str("\r\n");
+        }
+        rewritten.push_str("\r\n");
+
+        socks_stream
+            .write_all(rewritten.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        if filled > header_end {
+            socks_stream
+                .write_all(&buf[header_end..filled])
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let _ = tokio::io::copy_bidirectional(client_sock, &mut socks_stream).await;
+    }
+
+    Ok(())
+}
+
+fn split_connect_authority(authority: &str) -> Result<(String, u16), String> {
+    if let Ok(sa) = authority.parse::<SocketAddr>() {
+        return Ok((sa.ip().to_string(), sa.port()));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((ipv6, port_part)) = rest.split_once("]:") {
+            let p = port_part.parse::<u16>().map_err(|e| e.to_string())?;
+            return Ok((ipv6.to_string(), p));
+        }
+    }
+    let (h, p_str) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| "Invalid CONNECT authority".to_string())?;
+    let p = p_str.parse::<u16>().map_err(|e| e.to_string())?;
+    Ok((h.to_string(), p))
+}
+
+async fn dial_socks5_tunnel(
+    upstream: &Socks5Upstream,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream, String> {
+    let mut stream = TcpStream::connect(&upstream.server_host_port)
+        .await
+        .map_err(|e| format!("连接 SOCKS5 代理 ({}) 失败: {e}", upstream.server_host_port))?;
+    let _ = stream.set_nodelay(true);
+
+    // 1. Greeting
+    if upstream.auth.is_some() {
+        stream
+            .write_all(&[0x05, 0x02, 0x00, 0x02])
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        stream
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut method_choice = [0u8; 2];
+    stream
+        .read_exact(&mut method_choice)
+        .await
+        .map_err(|e| e.to_string())?;
+    if method_choice[0] != 0x05 {
+        return Err("SOCKS5 handshake invalid version".to_string());
+    }
+
+    // 2. Optional RFC 1929 Username/Password authentication
+    if method_choice[1] == 0x02 {
+        let (user, pass) = upstream
+            .auth
+            .as_ref()
+            .ok_or_else(|| "SOCKS5 代理要求用户名密码鉴权".to_string())?;
+        let ub = user.as_bytes();
+        let pb = pass.as_bytes();
+        if ub.len() > 255 || pb.len() > 255 {
+            return Err("SOCKS5 credentials exceed 255 bytes".to_string());
+        }
+        let mut auth_pkt = Vec::with_capacity(3 + ub.len() + pb.len());
+        auth_pkt.push(0x01);
+        auth_pkt.push(ub.len() as u8);
+        auth_pkt.extend_from_slice(ub);
+        auth_pkt.push(pb.len() as u8);
+        auth_pkt.extend_from_slice(pb);
+        stream.write_all(&auth_pkt).await.map_err(|e| e.to_string())?;
+
+        let mut auth_resp = [0u8; 2];
+        stream
+            .read_exact(&mut auth_resp)
+            .await
+            .map_err(|e| e.to_string())?;
+        if auth_resp[1] != 0x00 {
+            return Err("SOCKS5 账号密码鉴权失败".to_string());
+        }
+    } else if method_choice[1] != 0x00 {
+        return Err("SOCKS5 代理不支持当前鉴权方式".to_string());
+    }
+
+    // 3. CONNECT command (remote DNS ATYP=0x03 for domains, preventing DNS pollution!)
+    let mut req = Vec::with_capacity(7 + target_host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    match target_host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let hb = target_host.as_bytes();
+            if hb.len() > 255 {
+                return Err("Target hostname too long for SOCKS5".to_string());
+            }
+            req.push(0x03);
+            req.push(hb.len() as u8);
+            req.extend_from_slice(hb);
+        }
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream.write_all(&req).await.map_err(|e| e.to_string())?;
+
+    let mut reply_head = [0u8; 4];
+    stream
+        .read_exact(&mut reply_head)
+        .await
+        .map_err(|e| e.to_string())?;
+    if reply_head[0] != 0x05 || reply_head[1] != 0x00 {
+        return Err(format!("SOCKS5 CONNECT rejected (code {})", reply_head[1]));
+    }
+
+    // Drain bound address bytes
+    let skip_len = match reply_head[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut dlen = [0u8; 1];
+            stream.read_exact(&mut dlen).await.map_err(|e| e.to_string())?;
+            (dlen[0] as usize) + 2
+        }
+        _ => return Err("Unknown SOCKS5 ATYP in reply".to_string()),
+    };
+    let mut discard = vec![0u8; skip_len];
+    stream
+        .read_exact(&mut discard)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(stream)
+}
+
+// ============================================================================
+// Local Zero-Copy HTTP Range Stream Relay
+// ============================================================================
 
 async fn run_local_stream_relay(listener: TcpListener, mgr: Arc<ProxyManager>) {
     loop {
@@ -464,7 +839,6 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
     let method = parts.next().unwrap_or("GET").to_uppercase();
     let path = parts.next().unwrap_or("/");
 
-    // Expected path: /stream/{token}/video.{ext}
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     if segs.len() < 2 || segs[0] != "stream" {
         let _ = socket
@@ -486,14 +860,14 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
         }
     }
 
-    let Some(session) = mgr.sessions.read().get(token).cloned() else {
+    // Touch LRU order on every Range hit so actively playing streams are never evicted!
+    let Some(session) = mgr.sessions.write().get_and_touch(token) else {
         let _ = socket
             .write_all(b"HTTP/1.1 404 Session Expired\r\nConnection: close\r\n\r\n")
             .await;
         return Ok(());
     };
 
-    // Determine starting URL (reuse cached 302 CDN URL if fresh within 12 minutes)
     let cached_url = session.cached_final_url.as_ref().and_then(|(u, ts)| {
         if ts.elapsed() < Duration::from_secs(720) {
             Some(u.clone())
@@ -519,16 +893,13 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
     )
     .await;
 
-    // Self-healing fallback: if cached 302 CDN link expired (401/403/410), re-resolve from original_url
     if cached_url.is_some() {
         let should_refresh = match &upstream_resp {
             Ok(r) => matches!(r.status().as_u16(), 401 | 403 | 410),
             Err(_) => true,
         };
         if should_refresh {
-            if let Some(s) = mgr.sessions.write().get_mut(token) {
-                s.cached_final_url = None;
-            }
+            mgr.sessions.write().update_cached_redirect(token, None);
             upstream_resp = fetch_with_manual_redirects(
                 mgr,
                 Some(token),
@@ -627,7 +998,6 @@ async fn fetch_with_manual_redirects(
                 headers.insert(RANGE, rv);
             }
         }
-        // Only send WebDAV Basic/Bearer Authorization to the origin host; strip on cross-host 302 redirects (e.g. Alist -> OSS/S3 CDN)
         if let Some(auth_val) = initial_auth_header {
             let curr_host = current_url.host_str().unwrap_or("").to_ascii_lowercase();
             if curr_host == origin_host {
@@ -658,11 +1028,10 @@ async fn fetch_with_manual_redirects(
 
                 if let Some(tok) = token {
                     let next_host = next_url.host_str().unwrap_or("").to_ascii_lowercase();
-                    // Only cache cross-host CDN redirect URLs when auth is no longer needed
                     if initial_auth_header.is_none() || next_host != origin_host {
-                        if let Some(sess) = mgr.sessions.write().get_mut(tok) {
-                            sess.cached_final_url = Some((next_url.to_string(), Instant::now()));
-                        }
+                        mgr.sessions
+                            .write()
+                            .update_cached_redirect(tok, Some((next_url.to_string(), Instant::now())));
                     }
                 }
                 current_url = next_url;
@@ -674,4 +1043,57 @@ async fn fetch_with_manual_redirects(
     }
 
     Err("超过最大 302 重定向次数 (8 次)".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lru_session_table_evicts_only_oldest_never_clears_active() {
+        let mut table = LruSessionTable::default();
+        for i in 0..4 {
+            table.insert(
+                format!("tok_{i}"),
+                StreamSession {
+                    original_url: format!("http://example.com/{i}.mkv"),
+                    user_agent: "UA".to_string(),
+                    auth_header: None,
+                    cached_final_url: None,
+                },
+                4,
+            );
+        }
+        // Touch tok_0 (simulating active movie playback Range requests)
+        assert!(table.get_and_touch("tok_0").is_some());
+
+        // Insert tok_4 -> should evict tok_1 (oldest untouched), keeping tok_0, tok_2, tok_3, tok_4!
+        table.insert(
+            "tok_4".to_string(),
+            StreamSession {
+                original_url: "http://example.com/4.mkv".to_string(),
+                user_agent: "UA".to_string(),
+                auth_header: None,
+                cached_final_url: None,
+            },
+            4,
+        );
+
+        assert!(table.get_and_touch("tok_0").is_some(), "Active session tok_0 must survive");
+        assert!(table.get_and_touch("tok_1").is_none(), "Oldest untouched tok_1 should be evicted");
+        assert_eq!(table.map.len(), 4);
+    }
+
+    #[test]
+    fn test_socks5_and_bypass_parsing() {
+        let s = parse_socks5_upstream("socks5://alice:secret@127.0.0.1:10808").unwrap();
+        assert_eq!(s.server_host_port, "127.0.0.1:10808");
+        assert_eq!(s.auth, Some(("alice".to_string(), "secret".to_string())));
+
+        let overrides = vec!["192.168.*".to_string(), "*.local".to_string(), "<local>".to_string()];
+        assert!(should_bypass_host("192.168.1.50", &overrides));
+        assert!(should_bypass_host("nas.local", &overrides));
+        assert!(should_bypass_host("intranet", &overrides));
+        assert!(!should_bypass_host("emby.example.com", &overrides));
+    }
 }

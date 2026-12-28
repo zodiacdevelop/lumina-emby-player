@@ -1,4 +1,5 @@
 use crate::emby::{EmbyClient, EmbyMediaItem};
+use crate::fs_utils::AtomicJsonStore;
 use crate::proxy::ProxyManager;
 use crate::storage::StorageManager;
 use crate::subtitle::SubtitleService;
@@ -9,12 +10,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
+
+const CANCEL_NONE: u8 = 0;
+const CANCEL_PAUSE: u8 = 1;
+const CANCEL_DELETE: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,10 +67,10 @@ struct PersistedDownloadsState {
 
 pub struct DownloadManager {
     app: AppHandle,
-    state_file: PathBuf,
+    store: AtomicJsonStore,
     pub downloads_dir: PathBuf,
     state: RwLock<PersistedDownloadsState>,
-    cancel_flags: RwLock<HashMap<String, Arc<AtomicBool>>>,
+    cancel_flags: RwLock<HashMap<String, Arc<AtomicU8>>>,
     worker_notify: Arc<Notify>,
     storage: Arc<StorageManager>,
     proxy: Arc<ProxyManager>,
@@ -84,31 +89,28 @@ impl DownloadManager {
         let downloads_dir = storage.app_data_dir.join("downloads");
         let _ = fs::create_dir_all(&downloads_dir);
         let state_file = storage.app_data_dir.join("downloads.json");
+        let existed = state_file.exists();
+        let store = AtomicJsonStore::new(state_file);
+        let (mut loaded, had_corrupt): (PersistedDownloadsState, bool) =
+            store.load_or_backup_default();
 
-        let mut loaded: PersistedDownloadsState = if state_file.exists() {
-            fs::read_to_string(&state_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            PersistedDownloadsState::default()
-        };
-
-        // Any task interrupted mid-download during previous exit becomes "paused" so user can resume cleanly
+        let mut mutated = false;
         for t in &mut loaded.tasks {
             t.speed_bps = 0;
             if t.status == "downloading" || t.status == "queued" {
                 t.status = "paused".to_string();
+                mutated = true;
             }
             if t.status == "completed" && !PathBuf::from(&t.local_file_path).exists() {
                 t.status = "failed".to_string();
                 t.error_msg = Some("本地缓存文件已被移除".to_string());
+                mutated = true;
             }
         }
 
         let mgr = Arc::new(Self {
             app,
-            state_file,
+            store,
             downloads_dir,
             state: RwLock::new(loaded),
             cancel_flags: RwLock::new(HashMap::new()),
@@ -118,7 +120,9 @@ impl DownloadManager {
             emby,
             subtitle,
         });
-        mgr.persist();
+        if !existed || mutated || had_corrupt {
+            mgr.persist();
+        }
 
         let worker_mgr = mgr.clone();
         tauri::async_runtime::spawn(async move {
@@ -130,12 +134,7 @@ impl DownloadManager {
 
     fn persist(&self) {
         let snap = self.state.read().clone();
-        if let Ok(json) = serde_json::to_string_pretty(&snap) {
-            let tmp = self.state_file.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.state_file);
-            }
-        }
+        let _ = self.store.save_atomic(&snap);
     }
 
     fn emit_snapshot(&self) {
@@ -226,7 +225,8 @@ impl DownloadManager {
         {
             let mut guard = self.state.write();
             if let Some(existing) = guard.tasks.iter_mut().find(|t| t.id == task_id) {
-                if existing.status == "completed" && PathBuf::from(&existing.local_file_path).exists()
+                if existing.status == "completed"
+                    && PathBuf::from(&existing.local_file_path).exists()
                 {
                     return Ok(existing.clone());
                 }
@@ -284,7 +284,12 @@ impl DownloadManager {
 
     pub fn pause_task(&self, task_id: &str) -> Vec<DownloadTask> {
         if let Some(flag) = self.cancel_flags.read().get(task_id) {
-            flag.store(true, Ordering::SeqCst);
+            let _ = flag.compare_exchange(
+                CANCEL_NONE,
+                CANCEL_PAUSE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
         }
         {
             let mut guard = self.state.write();
@@ -317,29 +322,32 @@ impl DownloadManager {
     }
 
     pub fn delete_task(&self, task_id: &str) -> Vec<DownloadTask> {
-        if let Some(flag) = self.cancel_flags.write().remove(task_id) {
-            flag.store(true, Ordering::SeqCst);
-        }
+        let was_active_worker = if let Some(flag) = self.cancel_flags.read().get(task_id) {
+            flag.store(CANCEL_DELETE, Ordering::SeqCst);
+            true
+        } else {
+            false
+        };
+
         let removed_opt = {
             let mut guard = self.state.write();
             let pos = guard.tasks.iter().position(|x| x.id == task_id);
             pos.map(|idx| guard.tasks.remove(idx))
         };
-        if let Some(removed) = removed_opt {
-            let final_p = PathBuf::from(&removed.local_file_path);
-            let part_p = PathBuf::from(format!("{}.part", removed.local_file_path));
-            let _ = fs::remove_file(final_p);
-            let _ = fs::remove_file(part_p);
-            for sp in removed.external_subtitle_paths {
-                let _ = fs::remove_file(sp);
+
+        // If no background worker currently holds an open file handle on `.part`, remove immediately;
+        // if an active worker IS running, the worker itself removes `.part` & subtitles right after `drop(file)`!
+        if !was_active_worker {
+            if let Some(removed) = removed_opt {
+                cleanup_task_artifacts(&removed.local_file_path, &removed.external_subtitle_paths);
             }
         }
+
         self.persist();
         self.emit_snapshot();
         self.list_tasks()
     }
 
-    /// Updates local watch progress on cached snapshot AND queues deferred sync if offline
     pub fn record_local_and_queue_sync(
         &self,
         server_id: &str,
@@ -392,7 +400,6 @@ impl DownloadManager {
         }
     }
 
-    /// Flushes any offline progress updates back to Emby/Jellyfin once network is reachable
     pub async fn flush_pending_syncs(&self) -> usize {
         let pending = self.state.read().pending_syncs.clone();
         if pending.is_empty() {
@@ -427,9 +434,11 @@ impl DownloadManager {
         if !synced_keys.is_empty() {
             {
                 let mut guard = self.state.write();
-                guard
-                    .pending_syncs
-                    .retain(|p| !synced_keys.iter().any(|(s, i)| s == &p.server_id && i == &p.item_id));
+                guard.pending_syncs.retain(|p| {
+                    !synced_keys
+                        .iter()
+                        .any(|(s, i)| s == &p.server_id && i == &p.item_id)
+                });
             }
             self.persist();
         }
@@ -458,16 +467,25 @@ impl DownloadManager {
             self.persist();
             self.emit_snapshot();
 
-            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_flag = Arc::new(AtomicU8::new(CANCEL_NONE));
             self.cancel_flags
                 .write()
                 .insert(task.id.clone(), cancel_flag.clone());
 
-            let result = self.execute_single_download(&task, cancel_flag.clone()).await;
+            let mut sub_paths_tracker: Vec<String> = task.external_subtitle_paths.clone();
+            let result = self
+                .execute_single_download(&task, cancel_flag.clone(), &mut sub_paths_tracker)
+                .await;
             self.cancel_flags.write().remove(&task.id);
 
-            if cancel_flag.load(Ordering::SeqCst) {
-                // Paused or deleted by user
+            let cancel_mode = cancel_flag.load(Ordering::SeqCst);
+            if cancel_mode == CANCEL_DELETE {
+                // File handle is now 100% closed (`drop(file)` completed inside execute_single_download),
+                // so Windows allows deleting the multi-GB `.part` file without sharing violation!
+                cleanup_task_artifacts(&task.local_file_path, &sub_paths_tracker);
+                continue;
+            }
+            if cancel_mode == CANCEL_PAUSE {
                 continue;
             }
 
@@ -475,13 +493,13 @@ impl DownloadManager {
                 let mut guard = self.state.write();
                 if let Some(t) = guard.tasks.iter_mut().find(|x| x.id == task.id) {
                     t.speed_bps = 0;
+                    t.external_subtitle_paths = sub_paths_tracker;
                     match result {
-                        Ok(sub_paths) => {
+                        Ok(()) => {
                             t.status = "completed".to_string();
                             if t.total_bytes < t.downloaded_bytes {
                                 t.total_bytes = t.downloaded_bytes;
                             }
-                            t.external_subtitle_paths = sub_paths;
                             t.error_msg = None;
                         }
                         Err(err) => {
@@ -499,8 +517,9 @@ impl DownloadManager {
     async fn execute_single_download(
         &self,
         task: &DownloadTask,
-        cancel_flag: Arc<AtomicBool>,
-    ) -> Result<Vec<String>, String> {
+        cancel_flag: Arc<AtomicU8>,
+        saved_subs_out: &mut Vec<String>,
+    ) -> Result<(), String> {
         let server = self
             .storage
             .get_server(&task.server_id)
@@ -518,9 +537,12 @@ impl DownloadManager {
             )
             .await?;
 
-        // Pre-download external subtitles alongside offline video
-        let mut saved_subs = Vec::new();
+        // Pre-download external subtitles & immediately persist paths to task record so failures never orphan subtitle files
+        saved_subs_out.clear();
         for sub in &resolved.external_subtitles {
+            if cancel_flag.load(Ordering::Relaxed) != CANCEL_NONE {
+                return Err("已取消".to_string());
+            }
             let codec = sub.codec.as_deref().unwrap_or("srt");
             if let Ok(p) = self
                 .subtitle
@@ -534,8 +556,18 @@ impl DownloadManager {
                 )
                 .await
             {
-                saved_subs.push(p.display().to_string());
+                saved_subs_out.push(p.display().to_string());
             }
+        }
+
+        if !saved_subs_out.is_empty() {
+            {
+                let mut guard = self.state.write();
+                if let Some(t) = guard.tasks.iter_mut().find(|x| x.id == task.id) {
+                    t.external_subtitle_paths = saved_subs_out.clone();
+                }
+            }
+            self.persist();
         }
 
         let part_path = PathBuf::from(format!("{}.part", task.local_file_path));
@@ -559,7 +591,6 @@ impl DownloadManager {
             return Err(format!("下载流请求返回 HTTP {}", status));
         }
 
-        // If server ignored Range (returned 200 instead of 206), restart file from byte 0
         if existing_len > 0 && status.as_u16() == 200 {
             existing_len = 0;
         }
@@ -599,15 +630,23 @@ impl DownloadManager {
 
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Relaxed) != CANCEL_NONE {
                 let _ = file.flush().await;
-                return Err("已暂停".to_string());
+                drop(file);
+                return Err("已中断".to_string());
             }
 
-            let chunk = chunk_res.map_err(|e| format!("网络传输中断: {e}"))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("写入磁盘失败: {e}"))?;
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(file);
+                    return Err(format!("网络传输中断: {e}"));
+                }
+            };
+            if let Err(e) = file.write_all(&chunk).await {
+                drop(file);
+                return Err(format!("写入磁盘失败: {e}"));
+            }
 
             let n = chunk.len() as u64;
             downloaded += n;
@@ -634,11 +673,11 @@ impl DownloadManager {
             }
         }
 
-        file.flush().await.map_err(|e| e.to_string())?;
+        let _ = file.flush().await;
         drop(file);
 
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err("已暂停".to_string());
+        if cancel_flag.load(Ordering::Relaxed) != CANCEL_NONE {
+            return Err("已中断".to_string());
         }
 
         let final_path = PathBuf::from(&task.local_file_path);
@@ -659,13 +698,22 @@ impl DownloadManager {
             }
         }
 
-        Ok(saved_subs)
+        Ok(())
+    }
+}
+
+fn cleanup_task_artifacts(local_file_path: &str, subtitle_paths: &[String]) {
+    let final_p = PathBuf::from(local_file_path);
+    let part_p = PathBuf::from(format!("{local_file_path}.part"));
+    let _ = fs::remove_file(&final_p);
+    let _ = fs::remove_file(&part_p);
+    for sp in subtitle_paths {
+        let _ = fs::remove_file(sp);
     }
 }
 
 fn extract_total_size(headers: &reqwest::header::HeaderMap, offset: u64) -> Option<u64> {
     if let Some(cr) = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
-        // e.g. "bytes 1024-9999/10000"
         if let Some((_, total_str)) = cr.rsplit_once('/') {
             if let Ok(total) = total_str.trim().parse::<u64>() {
                 return Some(total);

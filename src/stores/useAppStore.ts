@@ -18,7 +18,6 @@ import type {
   LocalPlaybackLaunchResult,
   LocalPlaybackRecord,
   MonitorHdrInfo,
-  MpvTelemetryState,
   PlayerSettings,
   ProxyStatusInfo,
   PublicServerProfile,
@@ -27,7 +26,20 @@ import type {
   ScrapedMediaGroup,
   SeriesSkipRule,
   TrickplayMeta,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from "../types/emby";
+import { useMpvStore } from "./useMpvStore";
+
+export type SettingsTabId =
+  | "general"
+  | "playback"
+  | "network"
+  | "subtitles"
+  | "shortcuts"
+  | "about";
+
+let danmakuRequestSeq = 0;
 
 export type ViewRoute =
   | { kind: "home" }
@@ -138,7 +150,15 @@ interface AppStoreState {
   showAddServerModal: boolean;
   showRouteSwitcherModal: boolean;
   showSearchModal: boolean;
+  showCloseConfirmModal: boolean;
+  settingsInitialTab: SettingsTabId;
   toast: ToastNotice | null;
+
+  // GitHub Online Updater State
+  updateCheckResult: UpdateCheckResult | null;
+  updateChecking: boolean;
+  updateApplying: boolean;
+  updateProgress: UpdateProgressEvent | null;
 
   // In-memory LRU / Stale-While-Revalidate caches
   dashboardByServer: Record<string, HomeDashboardData>;
@@ -148,7 +168,6 @@ interface AppStoreState {
   // Active Playback & Danmaku
   activePlayback: ActivePlaybackContext | null;
   playbackClosedVersion: number;
-  mpvTelemetry: MpvTelemetryState | null;
   danmakuComments: DanmakuComment[];
   danmakuTitle: string;
   danmakuCandidates: DanmakuEpisodeCandidate[];
@@ -163,6 +182,18 @@ interface AppStoreState {
   setShowAddServerModal: (open: boolean) => void;
   setShowRouteSwitcherModal: (open: boolean) => void;
   setShowSearchModal: (open: boolean) => void;
+  setShowCloseConfirmModal: (open: boolean) => void;
+  openSettingsTab: (tab: SettingsTabId) => void;
+
+  // Window Close & Tray Lifecycle
+  requestWindowClose: () => Promise<void>;
+  hideToTray: (rememberChoice: boolean) => Promise<void>;
+  confirmQuitApp: (rememberChoice: boolean) => Promise<void>;
+
+  // GitHub Online Updater
+  checkForUpdates: (silent?: boolean) => Promise<UpdateCheckResult | null>;
+  applyGithubUpdate: () => Promise<void>;
+  setUpdateProgress: (progress: UpdateProgressEvent | null) => void;
 
   // Server & Route Management
   loginServer: (payload: {
@@ -206,7 +237,6 @@ interface AppStoreState {
   ) => Promise<void>;
   switchPlaybackSeason: (seasonId: string) => Promise<void>;
   closePlayback: () => Promise<void>;
-  setMpvTelemetry: (telemetry: MpvTelemetryState) => void;
   setMonitorHdr: (hdr: MonitorHdrInfo) => void;
   loadDanmakuByEpisode: (episodeId: number, titleLabel: string) => Promise<void>;
 
@@ -286,6 +316,13 @@ const DEFAULT_SETTINGS: PlayerSettings = {
   danmakuFontSize: 23,
   danmakuSpeed: 1.0,
   danmakuOffsetSec: 0,
+  closeBehavior: "ask",
+  autoCheckUpdates: true,
+  keybindings: {},
+  danmakuApiBaseUrl: "https://api.dandanplay.net",
+  danmakuAppId: null,
+  danmakuAppSecret: null,
+  opensubtitlesApiKey: null,
   assrtApiToken: null,
   tmdbApiKey: null,
 };
@@ -331,7 +368,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   showAddServerModal: false,
   showRouteSwitcherModal: false,
   showSearchModal: false,
+  showCloseConfirmModal: false,
+  settingsInitialTab: "general",
   toast: null,
+
+  updateCheckResult: null,
+  updateChecking: false,
+  updateApplying: false,
+  updateProgress: null,
 
   dashboardByServer: {},
   dashboardLoading: false,
@@ -339,7 +383,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   activePlayback: null,
   playbackClosedVersion: 0,
-  mpvTelemetry: null,
   danmakuComments: [],
   danmakuTitle: "",
   danmakuCandidates: [],
@@ -387,6 +430,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       } else if (data.activeServerId || data.servers[0]?.id) {
         void get().loadDashboard(true);
       }
+
+      const mergedSettings = { ...DEFAULT_SETTINGS, ...data.settings };
+      if (mergedSettings.autoCheckUpdates) {
+        setTimeout(() => {
+          void get().checkForUpdates(true);
+        }, 3500);
+      }
     } catch (err) {
       set({ initialized: true });
       get().showToast(`初始化失败: ${String(err)}`);
@@ -432,6 +482,98 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setShowAddServerModal: (open) => set({ showAddServerModal: open }),
   setShowRouteSwitcherModal: (open) => set({ showRouteSwitcherModal: open }),
   setShowSearchModal: (open) => set({ showSearchModal: open }),
+  setShowCloseConfirmModal: (open) => set({ showCloseConfirmModal: open }),
+  openSettingsTab: (tab) => {
+    set({ settingsInitialTab: tab });
+    get().navigate({ kind: "settings" });
+  },
+
+  requestWindowClose: async () => {
+    const behavior = get().settings.closeBehavior ?? "ask";
+    if (behavior === "minimize_to_tray") {
+      await get().hideToTray(false);
+    } else if (behavior === "exit") {
+      await get().confirmQuitApp(false);
+    } else {
+      set({ showCloseConfirmModal: true });
+    }
+  },
+
+  hideToTray: async (rememberChoice) => {
+    set({ showCloseConfirmModal: false });
+    try {
+      const nextSettings = await invoke<PlayerSettings>("hide_to_tray", {
+        rememberChoice,
+      });
+      set({ settings: { ...DEFAULT_SETTINGS, ...nextSettings } });
+    } catch (err) {
+      get().showToast(`最小化至托盘失败: ${String(err)}`);
+    }
+  },
+
+  confirmQuitApp: async (rememberChoice) => {
+    set({ showCloseConfirmModal: false });
+    await invoke("confirm_quit_app", { rememberChoice });
+  },
+
+  checkForUpdates: async (silent = false) => {
+    if (get().updateChecking) return get().updateCheckResult;
+    set({ updateChecking: true });
+    try {
+      const res = await invoke<UpdateCheckResult>("check_github_update");
+      set({ updateCheckResult: res, updateChecking: false });
+      if (res.hasUpdate && silent) {
+        get().showToast(
+          `发现新版本 v${res.latestVersion}`,
+          "前往更新",
+          () => get().openSettingsTab("about")
+        );
+      } else if (!silent && !res.hasUpdate) {
+        get().showToast(`当前已是最新版本 (v${res.currentVersion})`);
+      }
+      return res;
+    } catch (err) {
+      set({ updateChecking: false });
+      if (!silent) {
+        get().showToast(String(err));
+      }
+      return null;
+    }
+  },
+
+  applyGithubUpdate: async () => {
+    const info = get().updateCheckResult;
+    if (!info || !info.assetDownloadUrl || !info.assetName) {
+      get().showToast("未找到可用的 Windows 安装包资产，请前往 GitHub Release 页面手动下载");
+      return;
+    }
+    if (get().updateApplying) return;
+    set({
+      updateApplying: true,
+      updateProgress: {
+        stage: "downloading",
+        downloadedBytes: 0,
+        totalBytes: info.assetSizeBytes,
+        speedBps: 0,
+        message: "正在连接 GitHub 下载节点...",
+      },
+    });
+    try {
+      await invoke("download_and_apply_github_update", {
+        request: {
+          assetName: info.assetName,
+          downloadUrl: info.assetDownloadUrl,
+          expectedSha256: info.expectedSha256 ?? null,
+          installMode: info.installMode,
+        },
+      });
+    } catch (err) {
+      set({ updateApplying: false, updateProgress: null });
+      get().showToast(`更新失败: ${String(err)}`);
+    }
+  },
+
+  setUpdateProgress: (progress) => set({ updateProgress: progress }),
 
   loginServer: async (payload) => {
     const profile = await invoke<PublicServerProfile>("login_emby_server", {
@@ -624,6 +766,33 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (!serverId) return;
 
     try {
+      // If user quick-plays a Series card directly from Home/Library/Search, resolve its target episode first!
+      if (item.Type === "Series") {
+        const res = await invoke<{
+          seasons: EmbyMediaItem[];
+          episodes: EmbyMediaItem[];
+        }>("fetch_series_seasons_episodes", {
+          serverId,
+          seriesId: item.Id,
+          seasonId: null,
+        });
+        const targetEp =
+          res.episodes.find((ep) => ep.UserData?.PlaybackPositionTicks > 0) ??
+          res.episodes.find((ep) => !ep.UserData?.Played) ??
+          res.episodes[0];
+        if (!targetEp) {
+          get().showToast("该剧集下暂无可播放的单集");
+          return;
+        }
+        await get().playMedia(targetEp, {
+          ...options,
+          serverIdOverride: serverId,
+          seasons: res.seasons,
+          episodeQueue: res.episodes,
+        });
+        return;
+      }
+
       const prevPb = get().activePlayback;
       const inheritedSeasons =
         options?.seasons ??
@@ -653,7 +822,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       });
 
       document.documentElement.setAttribute("data-playing", "true");
-      set((s) => ({
+      useMpvStore
+        .getState()
+        .primePlaybackSession(session.startPositionSec, session.durationSec);
+      set({
         activePlayback: {
           mode: "server",
           serverId,
@@ -668,24 +840,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           session,
           trickplay: null,
         },
-        mpvTelemetry: s.mpvTelemetry
-          ? {
-              ...s.mpvTelemetry,
-              playing: true,
-              paused: false,
-              buffering: true,
-              timePos: session.startPositionSec,
-              duration: session.durationSec,
-              subDelay: 0,
-              cacheDurationSec: 0,
-              cacheSpeedBps: 0,
-            }
-          : null,
         danmakuComments: [],
         danmakuTitle: "正在匹配弹弹 Play 弹幕库...",
         danmakuCandidates: [],
         danmakuLoading: true,
-      }));
+      });
 
       // Resolve Trickplay thumbnails asynchronously without delaying playback start
       void invoke<TrickplayMeta>("fetch_trickplay_info", {
@@ -743,6 +902,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const seasonNumber = item.ParentIndexNumber ?? null;
       const episodeNumber =
         item.Type === "Episode" ? item.IndexNumber ?? null : null;
+      const reqSeq = ++danmakuRequestSeq;
 
       void invoke<DanmakuLoadResult>("auto_load_danmaku", {
         title: seriesTitle,
@@ -754,6 +914,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         userAgent: session.userAgent,
       })
         .then((res) => {
+          if (reqSeq !== danmakuRequestSeq) return;
           set({
             danmakuLoading: false,
             danmakuComments: res.comments,
@@ -764,6 +925,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           });
         })
         .catch(() => {
+          if (reqSeq !== danmakuRequestSeq) return;
           set({
             danmakuLoading: false,
             danmakuTitle: "弹幕服务暂不可达，可稍后手动搜索",
@@ -825,8 +987,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   closePlayback: async () => {
+    ++danmakuRequestSeq;
     const prevMode = get().activePlayback?.mode;
-    const finalPos = get().mpvTelemetry?.timePos ?? null;
+    const finalPos = useMpvStore.getState().telemetry?.timePos ?? null;
     document.documentElement.removeAttribute("data-playing");
     set({
       activePlayback: null,
@@ -853,7 +1016,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  setMpvTelemetry: (telemetry) => set({ mpvTelemetry: telemetry }),
   setMonitorHdr: (hdr) => set({ monitorHdr: hdr }),
 
   loadDanmakuByEpisode: async (episodeId, titleLabel) => {
@@ -918,6 +1080,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       };
 
       document.documentElement.setAttribute("data-playing", "true");
+      useMpvStore
+        .getState()
+        .primePlaybackSession(launched.startPositionSec, 0);
       set({
         localHistory: launched.localHistory,
         activePlayback: {
@@ -936,6 +1101,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         danmakuLoading: true,
       });
 
+      const reqSeq = ++danmakuRequestSeq;
       void invoke<DanmakuLoadResult>("auto_load_danmaku", {
         title: cleanTitle,
         seasonNumber: null,
@@ -946,6 +1112,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         userAgent: null,
       })
         .then((res) => {
+          if (reqSeq !== danmakuRequestSeq) return;
           set({
             danmakuLoading: false,
             danmakuComments: res.comments,
@@ -956,6 +1123,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           });
         })
         .catch(() => {
+          if (reqSeq !== danmakuRequestSeq) return;
           set({
             danmakuLoading: false,
             danmakuTitle: "未匹配到本地视频弹幕，可手动按片名搜索",
@@ -1151,7 +1319,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         segments: {},
       };
 
+      ++danmakuRequestSeq;
       document.documentElement.setAttribute("data-playing", "true");
+      useMpvStore.getState().primePlaybackSession(0, 0);
       set({
         activePlayback: {
           mode: "live",
@@ -1228,7 +1398,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         scrapedGroups: res.groups,
         externalScanning: false,
       });
-      get().showToast(`已扫描并归类 ${res.groups.length} 部影视条目`);
+      const baseMsg = `已扫描并归类 ${res.groups.length} 部影视条目`;
+      get().showToast(
+        res.scanNotice ? `${baseMsg}（${res.scanNotice}）` : baseMsg
+      );
     } catch (err) {
       set({ externalScanning: false });
       throw err;
@@ -1258,7 +1431,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         scrapedGroups: res.groups,
         externalScanning: false,
       });
-      get().showToast("已完成目录重新扫描与元数据更新");
+      get().showToast(
+        res.scanNotice ?? "已完成目录重新扫描与增量元数据更新"
+      );
     } catch (err) {
       set({ externalScanning: false });
       get().showToast(`扫描失败: ${String(err)}`);
@@ -1350,6 +1525,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       };
 
       document.documentElement.setAttribute("data-playing", "true");
+      useMpvStore
+        .getState()
+        .primePlaybackSession(launched.startPositionSec, episode.durationSec);
       set({
         activePlayback: {
           mode: "external",
@@ -1369,6 +1547,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         danmakuLoading: true,
       });
 
+      const reqSeq = ++danmakuRequestSeq;
       void invoke<DanmakuLoadResult>("auto_load_danmaku", {
         title: group.title,
         seasonNumber: isTv ? episode.seasonNumber : null,
@@ -1379,6 +1558,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         userAgent: "Infuse-Direct/8.0.6",
       })
         .then((res) => {
+          if (reqSeq !== danmakuRequestSeq) return;
           set({
             danmakuLoading: false,
             danmakuComments: res.comments,
@@ -1389,6 +1569,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           });
         })
         .catch(() => {
+          if (reqSeq !== danmakuRequestSeq) return;
           set({
             danmakuLoading: false,
             danmakuTitle: "未自动匹配到弹幕，可手动按片名搜索",

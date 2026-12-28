@@ -1,6 +1,8 @@
-import React from "react";
+import React, { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
+  Copy,
   Download,
   FileVideo,
   FolderOpen,
@@ -9,13 +11,20 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
 import {
+  type DownloadTask,
+  type LocalPlaybackRecord,
   formatBytes,
   formatClock,
   formatNetSpeed,
   resolvePosterUrl,
 } from "../types/emby";
+import {
+  ContextMenu,
+  type ContextMenuEntry,
+} from "../components/common/ContextMenu";
 
 export const DownloadsPage: React.FC = () => {
   const {
@@ -28,7 +37,130 @@ export const DownloadsPage: React.FC = () => {
     resumeDownload,
     deleteDownload,
     playOfflineTask,
-  } = useAppStore();
+    showToast,
+  } = useAppStore(
+    useShallow((s) => ({
+      downloads: s.downloads,
+      localHistory: s.localHistory,
+      pendingSyncCount: s.pendingSyncCount,
+      openAndPlayLocalVideo: s.openAndPlayLocalVideo,
+      removeLocalHistory: s.removeLocalHistory,
+      pauseDownload: s.pauseDownload,
+      resumeDownload: s.resumeDownload,
+      deleteDownload: s.deleteDownload,
+      playOfflineTask: s.playOfflineTask,
+      showToast: s.showToast,
+    }))
+  );
+
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    entries: ContextMenuEntry[];
+  } | null>(null);
+
+  const openTaskContextMenu = (e: React.MouseEvent, task: DownloadTask) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const entries: ContextMenuEntry[] = [];
+    if (task.status === "completed") {
+      entries.push({
+        id: "play_dl",
+        label: "播放已缓存影片",
+        icon: <Play className="h-3.5 w-3.5" />,
+        onSelect: () => void playOfflineTask(task),
+      });
+    } else if (task.status === "downloading" || task.status === "queued") {
+      entries.push({
+        id: "pause_dl",
+        label: "暂停下载",
+        icon: <Pause className="h-3.5 w-3.5" />,
+        onSelect: () => void pauseDownload(task.id),
+      });
+    } else {
+      entries.push({
+        id: "resume_dl",
+        label: "继续下载",
+        icon: <RotateCcw className="h-3.5 w-3.5" />,
+        onSelect: () => void resumeDownload(task.id),
+      });
+    }
+    entries.push({
+      id: "reveal_dl",
+      label: "在资源管理器中显示",
+      icon: <FolderOpen className="h-3.5 w-3.5" />,
+      onSelect: () => {
+        const target =
+          task.status === "completed"
+            ? task.localFilePath
+            : `${task.localFilePath}.part`;
+        void invoke("reveal_in_explorer", { path: target }).catch((err) =>
+          showToast(String(err))
+        );
+      },
+    });
+    entries.push({ kind: "divider", id: "div" });
+    entries.push({
+      id: "del_dl",
+      label: "删除离线缓存文件",
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      danger: true,
+      onSelect: () => void deleteDownload(task.id),
+    });
+    setCtxMenu({ x: e.clientX, y: e.clientY, entries });
+  };
+
+  const openLocalRecordMenu = (
+    e: React.MouseEvent,
+    rec: LocalPlaybackRecord
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const entries: ContextMenuEntry[] = [
+      {
+        id: "play_rec",
+        label: rec.positionSec > 5 ? "继续播放" : "立即播放",
+        icon: <Play className="h-3.5 w-3.5" />,
+        onSelect: () => void openAndPlayLocalVideo(rec.filePath, false),
+      },
+    ];
+    if (rec.positionSec > 5) {
+      entries.push({
+        id: "restart_rec",
+        label: "从头开始播放",
+        icon: <RotateCcw className="h-3.5 w-3.5" />,
+        onSelect: () => void openAndPlayLocalVideo(rec.filePath, true),
+      });
+    }
+    entries.push({
+      id: "reveal_rec",
+      label: "在资源管理器中显示文件",
+      icon: <FolderOpen className="h-3.5 w-3.5" />,
+      onSelect: () => {
+        void invoke("reveal_in_explorer", { path: rec.filePath }).catch((err) =>
+          showToast(String(err))
+        );
+      },
+    });
+    entries.push({
+      id: "copy_path",
+      label: "复制文件完整路径",
+      icon: <Copy className="h-3.5 w-3.5" />,
+      onSelect: () => {
+        void navigator.clipboard?.writeText(rec.filePath);
+        showToast("已复制文件路径");
+      },
+    });
+    entries.push({ kind: "divider", id: "div" });
+    entries.push({
+      id: "remove_rec",
+      label: "从播放记录中移除",
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      danger: true,
+      onSelect: () => void removeLocalHistory(rec.filePath),
+    });
+    setCtxMenu({ x: e.clientX, y: e.clientY, entries });
+  };
 
   return (
     <div className="mx-auto max-w-5xl space-y-10 px-8 pt-14 pb-16">
@@ -94,6 +226,7 @@ export const DownloadsPage: React.FC = () => {
               return (
                 <div
                   key={task.id}
+                  onContextMenu={(e) => openTaskContextMenu(e, task)}
                   className="flex items-center gap-4 px-4 py-3.5 transition-colors hover:bg-white/[0.02]"
                 >
                   <div className="h-14 w-10 flex-shrink-0 overflow-hidden rounded-md bg-zinc-900 ring-1 ring-white/10">
@@ -246,6 +379,7 @@ export const DownloadsPage: React.FC = () => {
               return (
                 <div
                   key={rec.filePath}
+                  onContextMenu={(e) => openLocalRecordMenu(e, rec)}
                   className="flex items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-white/[0.02]"
                 >
                   <div className="min-w-0 flex-1">
@@ -294,6 +428,15 @@ export const DownloadsPage: React.FC = () => {
           </div>
         )}
       </section>
+
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          entries={ctxMenu.entries}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </div>
   );
 };

@@ -1,8 +1,9 @@
+use libloading::Library;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -15,27 +16,100 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, EnumChildWindows, GetClassNameW, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, PostMessageW, RegisterClassExW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, GWL_STYLE, HCURSOR, HICON, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_KEYDOWN, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-    WS_VISIBLE,
+    GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, HCURSOR, HICON, NCCALCSIZE_PARAMS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SHOWWINDOW,
+    WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
+
+#[repr(C)]
+struct Win32Point {
+    x: i32,
+    y: i32,
+}
 
 #[link(name = "user32")]
 extern "system" {
     fn SetFocus(hWnd: isize) -> isize;
+    fn GetClientRect(hWnd: isize, lpRect: *mut RECT) -> i32;
+    fn ClientToScreen(hWnd: isize, lpPoint: *mut Win32Point) -> i32;
 }
 
 const WM_APP_SET_FULLSCREEN: u32 = WM_APP + 0x42;
+const WM_APP_SET_VIDEO_VISIBLE: u32 = WM_APP + 0x43;
 const WM_STYLECHANGING_MSG: u32 = 0x007C;
 const VK_ESCAPE_CODE: usize = 0x1B;
 const VK_F11_CODE: usize = 0x7A;
+
+// Windows 10 / 11 DWM Window Attributes (suppresses native 1px DWM border & pop-in transition box!)
+const DWMWA_NCRENDERING_POLICY: u32 = 2;
+const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+
+const DWMNCRP_DISABLED: u32 = 1;
+const DWMWCP_DONOTROUND: u32 = 1;
+const DWMWCP_ROUND: u32 = 2;
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+type DwmSetWindowAttributeFn =
+    unsafe extern "system" fn(hwnd: isize, dw_attribute: u32, pv_attribute: *const c_void, cb_attribute: u32) -> i32;
+
+struct DwmApiHandle {
+    _lib: Library,
+    set_attr: DwmSetWindowAttributeFn,
+}
+
+unsafe impl Send for DwmApiHandle {}
+unsafe impl Sync for DwmApiHandle {}
+
+fn dwm_api() -> Option<&'static DwmApiHandle> {
+    static DWM: OnceLock<Option<DwmApiHandle>> = OnceLock::new();
+    DWM.get_or_init(|| unsafe {
+        let lib = Library::new("dwmapi.dll").ok()?;
+        let set_attr = *lib
+            .get::<DwmSetWindowAttributeFn>(b"DwmSetWindowAttribute\0")
+            .ok()?;
+        Some(DwmApiHandle { _lib: lib, set_attr })
+    })
+    .as_ref()
+}
+
+unsafe fn set_dwm_u32(hwnd: HWND, attr: u32, val: u32) {
+    if let Some(dwm) = dwm_api() {
+        let _ = (dwm.set_attr)(
+            hwnd.0 as isize,
+            attr,
+            &val as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Permanently strips Windows 11 DWM native 1px window border & syncs rounded/square corners
+/// so clicking Play or going fullscreen NEVER flashes a native Windows border box.
+unsafe fn apply_borderless_dwm_attributes(hwnd: HWND, square_corners: bool, disable_transitions: bool) {
+    if disable_transitions {
+        set_dwm_u32(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+        set_dwm_u32(hwnd, DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED);
+    }
+    set_dwm_u32(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    set_dwm_u32(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        if square_corners {
+            DWMWCP_DONOTROUND
+        } else {
+            DWMWCP_ROUND
+        },
+    );
+}
 
 #[repr(C)]
 struct Win32StyleStruct {
@@ -113,10 +187,11 @@ impl WindowCompositor {
             fs_state: Mutex::new(SavedFullscreenState::default()),
         });
 
-        // Register zero-latency Win32 subclass on main Tauri WebView2 window
         let ref_ptr = Arc::into_raw(comp.clone()) as usize;
         unsafe {
             let main_hwnd = HWND(main_hwnd_isize as *mut c_void);
+            apply_borderless_dwm_attributes(main_hwnd, IsZoomed(main_hwnd).as_bool(), false);
+
             let ok = SetWindowSubclass(
                 main_hwnd,
                 Some(main_window_subclass_proc),
@@ -126,7 +201,7 @@ impl WindowCompositor {
             if !ok.as_bool() {
                 return Err("SetWindowSubclass failed on main Tauri window".to_string());
             }
-            // Force initial WM_NCCALCSIZE pass so non-client caption bar is permanently 0px
+            // Force initial WM_NCCALCSIZE pass so non-client caption/frame is permanently 0px
             let _ = SetWindowPos(
                 main_hwnd,
                 HWND::default(),
@@ -150,22 +225,44 @@ impl WindowCompositor {
         self.video_hwnd_raw.load(Ordering::SeqCst) as i64
     }
 
+    /// Dispatches video surface show/hide synchronously onto the Win32 UI thread so cross-thread
+    /// Tokio playback launches never race with DWM or flash a native popup border.
     pub fn set_video_layer_visible(&self, visible: bool) {
         self.video_visible.store(visible, Ordering::SeqCst);
         let main_raw = self.main_hwnd_raw.load(Ordering::SeqCst);
-        let video_raw = self.video_hwnd_raw.load(Ordering::SeqCst);
-        if main_raw == 0 || video_raw == 0 {
+        if main_raw == 0 {
             return;
         }
         unsafe {
             let main_hwnd = HWND(main_raw as *mut c_void);
-            let video_hwnd = HWND(video_raw as *mut c_void);
-            if visible && !IsIconic(main_hwnd).as_bool() {
-                let _ = ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
-                sync_video_bounds(main_hwnd, video_hwnd);
-            } else {
-                let _ = ShowWindow(video_hwnd, SW_HIDE);
-            }
+            let _ = SendMessageW(
+                main_hwnd,
+                WM_APP_SET_VIDEO_VISIBLE,
+                WPARAM(if visible { 1 } else { 0 }),
+                LPARAM(0),
+            );
+        }
+    }
+
+    unsafe fn apply_video_visible_on_ui_thread(&self, main_hwnd: HWND, visible: bool) {
+        let video_raw = self.video_hwnd_raw.load(Ordering::SeqCst);
+        if video_raw == 0 {
+            return;
+        }
+        let video_hwnd = HWND(video_raw as *mut c_void);
+        let is_fs = self.is_fullscreen.load(Ordering::SeqCst);
+        let square = is_fs || IsZoomed(main_hwnd).as_bool();
+
+        apply_borderless_dwm_attributes(main_hwnd, square, false);
+        apply_borderless_dwm_attributes(video_hwnd, square, true);
+
+        if visible && !IsIconic(main_hwnd).as_bool() && IsWindowVisible(main_hwnd).as_bool() {
+            // Position and clip video_hwnd to exact client viewport BEFORE showing it!
+            sync_video_bounds(main_hwnd, video_hwnd, is_fs);
+            let _ = ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
+            sync_video_bounds(main_hwnd, video_hwnd, is_fs);
+        } else {
+            let _ = ShowWindow(video_hwnd, SW_HIDE);
         }
     }
 
@@ -174,12 +271,14 @@ impl WindowCompositor {
             return;
         }
         let main_raw = self.main_hwnd_raw.load(Ordering::SeqCst);
-        let video_raw = self.video_hwnd_raw.load(Ordering::SeqCst);
-        if main_raw != 0 && video_raw != 0 {
+        if main_raw != 0 {
             unsafe {
-                sync_video_bounds(
-                    HWND(main_raw as *mut c_void),
-                    HWND(video_raw as *mut c_void),
+                let main_hwnd = HWND(main_raw as *mut c_void);
+                let _ = SendMessageW(
+                    main_hwnd,
+                    WM_APP_SET_VIDEO_VISIBLE,
+                    WPARAM(1),
+                    LPARAM(0),
                 );
             }
         }
@@ -197,9 +296,6 @@ impl WindowCompositor {
         self.is_fullscreen.load(Ordering::SeqCst)
     }
 
-    /// Dispatches fullscreen enter/exit synchronously onto the Win32 UI thread that owns `main_hwnd`
-    /// so style mutations, `WM_NCCALCSIZE`, normal-placement restoration, and WebView2 focus recovery
-    /// never race with Tauri/tao across threads.
     pub fn set_borderless_fullscreen(&self, target_fs: bool) -> bool {
         let main_raw = self.main_hwnd_raw.load(Ordering::SeqCst);
         if main_raw == 0 {
@@ -273,11 +369,15 @@ impl WindowCompositor {
                 st.saved_rect = normal_rect;
             }
 
-            // Flip atomic flag BEFORE SetWindowLongPtrW / SetWindowPos so synchronous WM_NCCALCSIZE knows we're fullscreen
             self.is_fullscreen.store(true, Ordering::SeqCst);
 
             if IsZoomed(main_hwnd).as_bool() {
                 let _ = ShowWindow(main_hwnd, SW_RESTORE);
+            }
+
+            apply_borderless_dwm_attributes(main_hwnd, true, false);
+            if video_raw != 0 {
+                apply_borderless_dwm_attributes(video_hwnd, true, true);
             }
 
             let chrome_bits = (WS_CAPTION
@@ -304,7 +404,6 @@ impl WindowCompositor {
                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             );
         } else {
-            // Flip atomic flag to false FIRST so WM_NCCALCSIZE uses windowed / maximized work-area sizing
             self.is_fullscreen.store(false, Ordering::SeqCst);
 
             let (saved_rect, saved_style, was_maximized) = {
@@ -312,7 +411,6 @@ impl WindowCompositor {
                 (st.saved_rect, st.saved_style, st.was_maximized)
             };
 
-            // Restore tao's standard resizable window style (clearing WS_POPUP & WS_MAXIMIZE so SW_MAXIMIZE respects rcWork taskbar!)
             let base_style = if saved_style != 0 {
                 (saved_style & !((WS_POPUP | WS_MAXIMIZE).0 as isize))
                     | ((WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE)
@@ -343,10 +441,16 @@ impl WindowCompositor {
             if was_maximized {
                 let _ = ShowWindow(main_hwnd, SW_MAXIMIZE);
             }
+
+            let square = IsZoomed(main_hwnd).as_bool();
+            apply_borderless_dwm_attributes(main_hwnd, square, false);
+            if video_raw != 0 {
+                apply_borderless_dwm_attributes(video_hwnd, square, true);
+            }
         }
 
         if self.video_visible.load(Ordering::SeqCst) && video_raw != 0 {
-            sync_video_bounds(main_hwnd, video_hwnd);
+            sync_video_bounds(main_hwnd, video_hwnd, target_fs);
         }
         restore_webview_focus(main_hwnd);
     }
@@ -367,8 +471,6 @@ fn centered_work_rect(work: &RECT, pref_w: i32, pref_h: i32) -> RECT {
     }
 }
 
-/// Ensures keyboard focus returns to Tauri's embedded WebView2 (`Chrome_WidgetWin_*`) child HWND
-/// after Win32 fullscreen style transitions so `Esc`, `F`, `Space`, and `→` never drop out.
 unsafe fn restore_webview_focus(main_hwnd: HWND) {
     let _ = SetForegroundWindow(main_hwnd);
     let mut best_child: isize = 0;
@@ -381,7 +483,7 @@ unsafe fn restore_webview_focus(main_hwnd: HWND) {
             let cls = String::from_utf16_lossy(&buf[..len]);
             if cls.starts_with("Chrome_WidgetWin") || cls.contains("WebView") {
                 *out_ptr = child.0 as isize;
-                return BOOL(0); // found deepest/primary Chromium host, stop enumeration
+                return BOOL(0);
             }
             if *out_ptr == 0 {
                 *out_ptr = child.0 as isize;
@@ -403,25 +505,50 @@ unsafe fn restore_webview_focus(main_hwnd: HWND) {
     }
 }
 
-unsafe fn sync_video_bounds(main_hwnd: HWND, video_hwnd: HWND) {
-    if IsIconic(main_hwnd).as_bool() {
+/// Aligns `video_hwnd` strictly to the exact client-area screen coordinates of `main_hwnd`
+/// (using `GetClientRect` + `ClientToScreen` so invisible `WS_THICKFRAME` borders never protrude).
+unsafe fn sync_video_bounds(main_hwnd: HWND, video_hwnd: HWND, is_fs: bool) {
+    if IsIconic(main_hwnd).as_bool() || !IsWindowVisible(main_hwnd).as_bool() {
         let _ = ShowWindow(video_hwnd, SW_HIDE);
         return;
     }
-    let mut rect = RECT::default();
-    if GetWindowRect(main_hwnd, &mut rect).is_ok() {
-        let w = (rect.right - rect.left).max(1);
-        let h = (rect.bottom - rect.top).max(1);
-        // Place video_hwnd strictly 1 Z-order slot directly behind main_hwnd
+
+    let square = is_fs || IsZoomed(main_hwnd).as_bool();
+    apply_borderless_dwm_attributes(video_hwnd, square, true);
+
+    let mut client = RECT::default();
+    let mut origin = Win32Point { x: 0, y: 0 };
+    if GetClientRect(main_hwnd.0 as isize, &mut client) != 0
+        && ClientToScreen(main_hwnd.0 as isize, &mut origin) != 0
+        && (client.right - client.left) > 0
+        && (client.bottom - client.top) > 0
+    {
+        let w = (client.right - client.left).max(1);
+        let h = (client.bottom - client.top).max(1);
         let _ = SetWindowPos(
             video_hwnd,
             main_hwnd,
-            rect.left,
-            rect.top,
+            origin.x,
+            origin.y,
             w,
             h,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
+    } else {
+        let mut rect = RECT::default();
+        if GetWindowRect(main_hwnd, &mut rect).is_ok() {
+            let w = (rect.right - rect.left).max(1);
+            let h = (rect.bottom - rect.top).max(1);
+            let _ = SetWindowPos(
+                video_hwnd,
+                main_hwnd,
+                rect.left,
+                rect.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
     }
 }
 
@@ -441,61 +568,63 @@ unsafe extern "system" fn main_window_subclass_proc(
                 comp.apply_fullscreen_on_ui_thread(hwnd, wparam.0 != 0);
                 return LRESULT(0);
             }
-            // Block tao/WebView2/Windows from re-attaching WS_CAPTION while in fullscreen!
+            WM_APP_SET_VIDEO_VISIBLE => {
+                let vis = wparam.0 != 0;
+                comp.apply_video_visible_on_ui_thread(hwnd, vis);
+                return LRESULT(0);
+            }
             WM_STYLECHANGING_MSG => {
-                if comp.is_fullscreen.load(Ordering::SeqCst)
-                    && (wparam.0 as i32) == GWL_STYLE.0
-                    && lparam.0 != 0
-                {
+                if (wparam.0 as i32) == GWL_STYLE.0 && lparam.0 != 0 {
                     let ss = &mut *(lparam.0 as *mut Win32StyleStruct);
-                    let forbidden =
-                        (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU).0;
-                    ss.style_new = (ss.style_new & !forbidden) | WS_POPUP.0;
-                    return LRESULT(0);
+                    if comp.is_fullscreen.load(Ordering::SeqCst) {
+                        let forbidden =
+                            (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU).0;
+                        ss.style_new = (ss.style_new & !forbidden) | WS_POPUP.0;
+                        return LRESULT(0);
+                    }
                 }
             }
-            // Permanently eliminate any native Windows "Lumina" non-client titlebar in ALL states!
+            // Permanently 0px native non-client caption/border in ALL states (windowed, maximized & fullscreen)!
             WM_NCCALCSIZE => {
-                if wparam.0 != 0 && lparam.0 != 0 {
-                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                if lparam.0 != 0 {
                     let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     let mut mi = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
                     let has_mon = GetMonitorInfoW(hmon, &mut mi).as_bool();
-
-                    if comp.is_fullscreen.load(Ordering::SeqCst) {
-                        if has_mon {
-                            params.rgrc[0] = mi.rcMonitor;
-                        }
-                        return LRESULT(0);
-                    } else if IsZoomed(hwnd).as_bool() {
-                        // When maximized (not fullscreen), constrain exactly to monitor work area above taskbar
-                        if has_mon {
-                            params.rgrc[0] = mi.rcWork;
-                        }
-                        return LRESULT(0);
+                    let target_opt = if comp.is_fullscreen.load(Ordering::SeqCst) && has_mon {
+                        Some(mi.rcMonitor)
+                    } else if IsZoomed(hwnd).as_bool() && has_mon {
+                        Some(mi.rcWork)
                     } else {
-                        // Normal frameless window: 100% client area, 0px native caption bar!
-                        return LRESULT(0);
+                        None
+                    };
+
+                    if let Some(rc) = target_opt {
+                        if wparam.0 != 0 {
+                            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                            params.rgrc[0] = rc;
+                        } else {
+                            let rect_ptr = &mut *(lparam.0 as *mut RECT);
+                            *rect_ptr = rc;
+                        }
                     }
                 }
                 return LRESULT(0);
             }
-            // Prevent DefWindowProcW from blitting a classic "Lumina" titlebar on window activation/focus change!
+            // Suppress classic Win32 titlebar/border painting in ALL states (including windowed playback!)
             WM_NCACTIVATE => {
-                if comp.is_fullscreen.load(Ordering::SeqCst) {
+                if comp.is_fullscreen.load(Ordering::SeqCst)
+                    || comp.video_visible.load(Ordering::Relaxed)
+                {
                     return LRESULT(1);
                 }
                 return DefWindowProcW(hwnd, msg, wparam, LPARAM(-1));
             }
             WM_NCPAINT => {
-                if comp.is_fullscreen.load(Ordering::SeqCst) {
-                    return LRESULT(0);
-                }
+                return LRESULT(0);
             }
-            // Hardware failsafe: if Win32 outer HWND holds focus directly when user presses Esc or F11 in fullscreen, exit fullscreen immediately!
             WM_KEYDOWN => {
                 let vk = wparam.0;
                 if comp.is_fullscreen.load(Ordering::SeqCst)
@@ -507,15 +636,20 @@ unsafe extern "system" fn main_window_subclass_proc(
                 }
             }
             WM_WINDOWPOSCHANGED | WM_MOVE | WM_SIZE | WM_ACTIVATE | WM_SHOWWINDOW => {
+                let is_fs = comp.is_fullscreen.load(Ordering::Relaxed);
+                let square = is_fs || IsZoomed(hwnd).as_bool();
+                apply_borderless_dwm_attributes(hwnd, square, false);
+
+                let video_hwnd = HWND(comp.video_hwnd_raw.load(Ordering::Relaxed) as *mut c_void);
                 if comp.video_visible.load(Ordering::Relaxed) {
-                    let video_hwnd =
-                        HWND(comp.video_hwnd_raw.load(Ordering::Relaxed) as *mut c_void);
-                    if IsIconic(hwnd).as_bool() {
+                    if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                         let _ = ShowWindow(video_hwnd, SW_HIDE);
                     } else {
+                        sync_video_bounds(hwnd, video_hwnd, is_fs);
                         let _ = ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
-                        sync_video_bounds(hwnd, video_hwnd);
                     }
+                } else if video_hwnd.0 != std::ptr::null_mut() {
+                    let _ = ShowWindow(video_hwnd, SW_HIDE);
                 }
             }
             WM_DISPLAYCHANGE => {
@@ -537,21 +671,25 @@ unsafe extern "system" fn video_host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // If video_hwnd ever receives Esc / F11 directly, forward exit-fullscreen to main window
-    if msg == WM_KEYDOWN && (wparam.0 == VK_ESCAPE_CODE || wparam.0 == VK_F11_CODE) {
-        let owner_raw = GetWindowLongPtrW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-        );
-        if owner_raw != 0 {
-            let _ = PostMessageW(
-                HWND(owner_raw as *mut c_void),
-                WM_KEYDOWN,
-                wparam,
-                lparam,
+    match msg {
+        WM_NCCALCSIZE | WM_NCPAINT => return LRESULT(0),
+        WM_NCACTIVATE => return LRESULT(1),
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE_CODE || wparam.0 == VK_F11_CODE => {
+            let owner_raw = GetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
             );
-            return LRESULT(0);
+            if owner_raw != 0 {
+                let _ = PostMessageW(
+                    HWND(owner_raw as *mut c_void),
+                    WM_KEYDOWN,
+                    wparam,
+                    lparam,
+                );
+                return LRESULT(0);
+            }
         }
+        _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -559,7 +697,7 @@ unsafe extern "system" fn video_host_wnd_proc(
 unsafe fn create_video_host_hwnd(main_hwnd_isize: isize) -> Result<HWND, String> {
     let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
     let class_name: Vec<u16> = "LuminaMpvVideoHost\0".encode_utf16().collect();
-    let title: Vec<u16> = "Lumina Video Surface\0".encode_utf16().collect();
+    let title: Vec<u16> = "\0".encode_utf16().collect();
 
     let black_brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
     let wc = WNDCLASSEXW {
@@ -605,6 +743,8 @@ unsafe fn create_video_host_hwnd(main_hwnd_isize: isize) -> Result<HWND, String>
         windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
         main_hwnd_isize,
     );
+
+    apply_borderless_dwm_attributes(video_hwnd, IsZoomed(main_hwnd).as_bool(), true);
 
     let _ = ShowWindow(video_hwnd, SW_HIDE);
     Ok(video_hwnd)

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  Copy,
   FolderOpen,
   Heart,
   Loader2,
@@ -13,8 +14,13 @@ import {
   Tv,
   X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
 import type { LiveChannel } from "../types/emby";
+import {
+  ContextMenu,
+  type ContextMenuEntry,
+} from "../components/common/ContextMenu";
 
 export const LiveTvPage: React.FC = () => {
   const {
@@ -30,7 +36,22 @@ export const LiveTvPage: React.FC = () => {
     playLiveChannel,
     playDirectLiveUrl,
     showToast,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      servers: s.servers,
+      activeServerId: s.activeServerId,
+      liveSubscriptions: s.liveSubscriptions,
+      liveChannels: s.liveChannels,
+      liveGroups: s.liveGroups,
+      addOrRefreshIptvSubscription: s.addOrRefreshIptvSubscription,
+      removeIptvSubscription: s.removeIptvSubscription,
+      toggleIptvFavorite: s.toggleIptvFavorite,
+      refreshIptvEpg: s.refreshIptvEpg,
+      playLiveChannel: s.playLiveChannel,
+      playDirectLiveUrl: s.playDirectLiveUrl,
+      showToast: s.showToast,
+    }))
+  );
 
   const [selectedGroup, setSelectedGroup] = useState<string>("__all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -38,6 +59,11 @@ export const LiveTvPage: React.FC = () => {
   const [showDirectBar, setShowDirectBar] = useState(false);
   const [directUrl, setDirectUrl] = useState("");
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [channelMenu, setChannelMenu] = useState<{
+    x: number;
+    y: number;
+    channel: LiveChannel;
+  } | null>(null);
 
   // Add subscription modal form
   const [subKind, setSubKind] = useState<"url" | "file" | "emby_livetv">("url");
@@ -311,6 +337,11 @@ export const LiveTvPage: React.FC = () => {
                 channel={ch}
                 onPlay={() => void playLiveChannel(ch, 0, filteredChannels)}
                 onToggleFav={() => void toggleIptvFavorite(ch.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setChannelMenu({ x: e.clientX, y: e.clientY, channel: ch });
+                }}
               />
             ))}
           </div>
@@ -485,6 +516,60 @@ export const LiveTvPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {channelMenu && (
+        <ContextMenu
+          x={channelMenu.x}
+          y={channelMenu.y}
+          entries={(() => {
+            const ch = channelMenu.channel;
+            const entries: ContextMenuEntry[] = [
+              {
+                id: "play_ch",
+                label: `播放 ${ch.name}`,
+                icon: <Play className="h-3.5 w-3.5" />,
+                onSelect: () => void playLiveChannel(ch, 0, filteredChannels),
+              },
+            ];
+            if (ch.sources.length > 1) {
+              entries.push({ kind: "header", id: "hdr_src", label: "切换备用线路" });
+              ch.sources.forEach((src, idx) => {
+                entries.push({
+                  id: `src_${idx}`,
+                  label: src.label,
+                  icon: <Radio className="h-3.5 w-3.5" />,
+                  onSelect: () =>
+                    void playLiveChannel(ch, idx, filteredChannels),
+                });
+              });
+            }
+            entries.push({ kind: "divider", id: "d1" });
+            entries.push({
+              id: "fav_ch",
+              label: ch.isFavorite ? "取消收藏频道" : "加入收藏频道",
+              icon: (
+                <Heart
+                  className={`h-3.5 w-3.5 ${ch.isFavorite ? "fill-white" : ""}`}
+                />
+              ),
+              onSelect: () => void toggleIptvFavorite(ch.id),
+            });
+            if (ch.sources[0]?.url) {
+              entries.push({
+                id: "copy_live_url",
+                label: "复制直播流地址",
+                icon: <Copy className="h-3.5 w-3.5" />,
+                onSelect: () => {
+                  void navigator.clipboard?.writeText(ch.sources[0].url);
+                  showToast("已复制直播源 URL");
+                },
+              });
+            }
+            return entries;
+          })()}
+          onClose={() => setChannelMenu(null)}
+        />
+      )}
     </div>
   );
 };
@@ -511,12 +596,14 @@ const ChannelCard: React.FC<{
   channel: LiveChannel;
   onPlay: () => void;
   onToggleFav: () => void;
-}> = ({ channel, onPlay, onToggleFav }) => {
+  onContextMenu: (e: React.MouseEvent) => void;
+}> = ({ channel, onPlay, onToggleFav, onContextMenu }) => {
   const hasIpv6 = channel.sources.some((s) => s.isIpv6);
 
   return (
     <div
       onClick={onPlay}
+      onContextMenu={onContextMenu}
       className="group relative flex cursor-pointer flex-col justify-between rounded-xl border border-white/[0.06] bg-[#121217] p-3.5 transition-all hover:border-white/18 hover:bg-[#17171e]"
     >
       <div className="flex items-start justify-between gap-3">

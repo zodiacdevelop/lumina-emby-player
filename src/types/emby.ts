@@ -63,8 +63,45 @@ export interface PlayerSettings {
   danmakuFontSize: number;
   danmakuSpeed: number;
   danmakuOffsetSec: number;
+  closeBehavior: "ask" | "minimize_to_tray" | "exit";
+  autoCheckUpdates: boolean;
+  keybindings: Record<string, string>;
+  danmakuApiBaseUrl?: string;
+  danmakuAppId?: string | null;
+  danmakuAppSecret?: string | null;
+  opensubtitlesApiKey?: string | null;
   assrtApiToken?: string | null;
   tmdbApiKey?: string | null;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseTitle: string;
+  releaseNotes: string;
+  publishedAt?: string | null;
+  htmlUrl: string;
+  installMode: "nsis" | "portable" | string;
+  assetName?: string | null;
+  assetDownloadUrl?: string | null;
+  assetSizeBytes: number;
+  expectedSha256?: string | null;
+}
+
+export interface UpdateApplyRequest {
+  assetName: string;
+  downloadUrl: string;
+  expectedSha256?: string | null;
+  installMode: string;
+}
+
+export interface UpdateProgressEvent {
+  stage: "downloading" | "verifying" | "extracting" | "applying" | string;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  message: string;
 }
 
 export interface MonitorHdrInfo {
@@ -228,6 +265,7 @@ export interface ScrapedMediaGroup {
 export interface ExternalSourcesPayload {
   sources: ExternalStorageSource[];
   groups: ScrapedMediaGroup[];
+  scanNotice?: string | null;
 }
 
 export interface ExternalPlaybackLaunchResult {

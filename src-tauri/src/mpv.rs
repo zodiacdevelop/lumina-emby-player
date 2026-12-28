@@ -2,7 +2,7 @@ use crate::compositor::{MonitorHdrInfo, WindowCompositor};
 use crate::storage::PlayerSettings;
 use crate::thumbnailer::MpvThumbnailer;
 use libloading::Library;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -292,6 +292,7 @@ pub struct MpvEngine {
     ctx: Option<MpvHandlePtr>,
     pub state: Arc<Mutex<MpvTelemetryState>>,
     pub thumbnailer: Option<Arc<MpvThumbnailer>>,
+    hdr_mode: Arc<RwLock<String>>,
     compositor: Arc<WindowCompositor>,
     shutdown: Arc<AtomicBool>,
 }
@@ -313,6 +314,7 @@ impl MpvEngine {
                 ctx: None,
                 state,
                 thumbnailer: None,
+                hdr_mode: Arc::new(RwLock::new(initial_settings.hdr_mode.clone())),
                 compositor,
                 shutdown: Arc::new(AtomicBool::new(false)),
             }));
@@ -350,6 +352,9 @@ impl MpvEngine {
         set_opt("gpu-context", "d3d11");
         set_opt("d3d11-output-format", "rgb10_a2");
         set_opt("hwdec", &initial_settings.hwdec_mode);
+        set_opt("border", "no");
+        set_opt("title-bar", "no");
+        set_opt("window-dragging", "no");
         set_opt("osc", "no");
         set_opt("osd-level", "0");
         set_opt("input-default-bindings", "no");
@@ -390,11 +395,13 @@ impl MpvEngine {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let thumbnailer = Some(MpvThumbnailer::new(api.clone()));
+        let hdr_mode = Arc::new(RwLock::new(initial_settings.hdr_mode.clone()));
         let engine = Arc::new(Self {
             api: Some(api.clone()),
             ctx: Some(MpvHandlePtr(raw_ctx)),
             state: state.clone(),
             thumbnailer,
+            hdr_mode: hdr_mode.clone(),
             compositor: compositor.clone(),
             shutdown: shutdown.clone(),
         });
@@ -407,7 +414,7 @@ impl MpvEngine {
             state,
             compositor,
             shutdown,
-            initial_settings.hdr_mode.clone(),
+            hdr_mode,
         );
 
         Ok(engine)
@@ -492,15 +499,12 @@ impl MpvEngine {
     }
 
     pub fn apply_hdr_and_audio_settings(&self, settings: &PlayerSettings) {
+        *self.hdr_mode.write() = settings.hdr_mode.clone();
         if !self.is_available() {
             return;
         }
         let monitor_hdr = self.compositor.probe_hdr_status();
-        let enable_passthrough = match settings.hdr_mode.as_str() {
-            "passthrough" => true,
-            "tonemap_sdr" => false,
-            _ => monitor_hdr.hdr_active,
-        };
+        let enable_passthrough = resolve_hdr_passthrough(&settings.hdr_mode, monitor_hdr.hdr_active);
 
         let peak_nits = settings.hdr_subtitle_peak_nits.clamp(60, 400);
         if enable_passthrough {
@@ -574,6 +578,9 @@ impl MpvEngine {
         }
         self.apply_hdr_and_audio_settings(settings);
         let _ = self.set_prop_str("keep-open", "yes");
+        let _ = self.set_prop_str("demuxer-max-back-bytes", "64MiB");
+        let _ = self.set_prop_str("video-aspect-override", "-1");
+        let _ = self.set_prop_double("panscan", 0.0);
         let _ = self.set_prop_str("http-proxy", "");
         let _ = self.set_prop_str("referrer", "");
         let _ = self.set_prop_str("user-agent", user_agent);
@@ -683,6 +690,15 @@ impl MpvEngine {
         let flag = if select { "select" } else { "auto" };
         self.command(&["sub-add", path_or_url, flag])
     }
+
+    pub fn set_aspect_and_panscan(&self, aspect: &str, panscan: f64) -> Result<(), String> {
+        let clean_aspect = match aspect.trim() {
+            "" | "auto" | "-1" => "-1",
+            other => other,
+        };
+        self.set_prop_str("video-aspect-override", clean_aspect)?;
+        self.set_prop_double("panscan", panscan.clamp(0.0, 1.0))
+    }
 }
 
 impl Drop for MpvEngine {
@@ -693,6 +709,14 @@ impl Drop for MpvEngine {
                 (api.wakeup)(ctx.0);
             }
         }
+    }
+}
+
+fn resolve_hdr_passthrough(hdr_mode: &str, monitor_hdr_active: bool) -> bool {
+    match hdr_mode {
+        "passthrough" => true,
+        "tonemap_sdr" => false,
+        _ => monitor_hdr_active,
     }
 }
 
@@ -721,7 +745,7 @@ fn spawn_mpv_event_loop(
     state: Arc<Mutex<MpvTelemetryState>>,
     compositor: Arc<WindowCompositor>,
     shutdown: Arc<AtomicBool>,
-    initial_hdr_mode: String,
+    hdr_mode: Arc<RwLock<String>>,
 ) {
     std::thread::spawn(move || {
         let ctx = ctx;
@@ -755,7 +779,6 @@ fn spawn_mpv_event_loop(
         observe("track-list", MPV_FORMAT_NONE);
 
         let mut last_emit = Instant::now();
-        let hdr_mode = initial_hdr_mode;
 
         while !shutdown.load(Ordering::Relaxed) {
             if compositor.win32_fs_changed_flag.swap(false, Ordering::SeqCst) {
@@ -766,15 +789,15 @@ fn spawn_mpv_event_loop(
             // Check if user toggled Windows HDR (Win + Alt + B) or moved to HDR monitor
             if compositor.display_changed_flag.swap(false, Ordering::SeqCst) {
                 let hdr_info = compositor.probe_hdr_status();
-                let passthrough = match hdr_mode.as_str() {
-                    "passthrough" => true,
-                    "tonemap_sdr" => false,
-                    _ => hdr_info.hdr_active,
-                };
+                let mode_now = hdr_mode.read().clone();
+                let passthrough = resolve_hdr_passthrough(&mode_now, hdr_info.hdr_active);
                 let c_k = CString::new("target-colorspace-hint").unwrap();
                 let c_v = CString::new(if passthrough { "yes" } else { "no" }).unwrap();
+                let c_tm = CString::new("tone-mapping").unwrap();
+                let c_tm_v = CString::new(if passthrough { "auto" } else { "spline" }).unwrap();
                 unsafe {
                     let _ = (api.set_property_string)(ctx.0, c_k.as_ptr(), c_v.as_ptr());
+                    let _ = (api.set_property_string)(ctx.0, c_tm.as_ptr(), c_tm_v.as_ptr());
                 }
                 let mut st = state.lock();
                 st.monitor_hdr = hdr_info.clone();
@@ -829,7 +852,8 @@ fn spawn_mpv_event_loop(
                             refresh_tracks(&api, ctx.0, &state);
                             force_emit = true;
                         } else {
-                            update_property_state(&mut state.lock(), &name, prop);
+                            let mode_now = hdr_mode.read().clone();
+                            update_property_state(&mut state.lock(), &name, prop, &mode_now);
                             if matches!(
                                 name.as_ref(),
                                 "pause" | "speed" | "volume" | "mute" | "video-params/gamma"
@@ -889,7 +913,12 @@ fn refresh_tracks(api: &LibMpvApi, ctx: *mut c_void, state: &Mutex<MpvTelemetryS
     }
 }
 
-fn update_property_state(st: &mut MpvTelemetryState, name: &str, prop: &MpvEventProperty) {
+fn update_property_state(
+    st: &mut MpvTelemetryState,
+    name: &str,
+    prop: &MpvEventProperty,
+    current_hdr_mode: &str,
+) {
     if prop.data.is_null() {
         return;
     }
@@ -932,10 +961,10 @@ fn update_property_state(st: &mut MpvTelemetryState, name: &str, prop: &MpvEvent
                         "video-params/primaries" => st.color_primaries = s,
                         "video-params/gamma" => {
                             st.color_gamma = s;
-                            st.hdr_pipeline_label = compute_hdr_pipeline_label(
-                                &st.color_gamma,
-                                st.monitor_hdr.hdr_active,
-                            );
+                            let passthrough =
+                                resolve_hdr_passthrough(current_hdr_mode, st.monitor_hdr.hdr_active);
+                            st.hdr_pipeline_label =
+                                compute_hdr_pipeline_label(&st.color_gamma, passthrough);
                         }
                         _ => {}
                     }

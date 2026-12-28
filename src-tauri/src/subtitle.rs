@@ -1,17 +1,20 @@
 use crate::proxy::ProxyManager;
-use crate::storage::EmbyServerProfile;
-use md5::{Digest, Md5};
-use reqwest::header::{RANGE, USER_AGENT};
+use crate::storage::{EmbyServerProfile, PlayerSettings};
+use futures_util::StreamExt;
+use reqwest::header::{CONTENT_TYPE, RANGE, USER_AGENT};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
 
+const OS_HASH_CHUNK_SIZE: usize = 65536; // 64 KB head + 64 KB tail
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OnlineSubtitleCandidate {
     pub id: String,
-    /// "emby_remote" | "shooter_hash" | "assrt"
+    /// "emby_remote" | "opensubtitles" | "assrt"
     pub source: String,
     pub name: String,
     pub language: String,
@@ -31,24 +34,6 @@ struct EmbyRemoteSubtitleInfo {
     community_rating: Option<f64>,
 }
 
-#[derive(Deserialize)]
-struct ShooterSubItem {
-    #[serde(rename = "Desc")]
-    desc: Option<String>,
-    #[serde(rename = "Delay")]
-    _delay: Option<i64>,
-    #[serde(rename = "Files", default)]
-    files: Vec<ShooterSubFile>,
-}
-
-#[derive(Deserialize)]
-struct ShooterSubFile {
-    #[serde(rename = "Ext")]
-    ext: Option<String>,
-    #[serde(rename = "Link")]
-    link: Option<String>,
-}
-
 pub struct SubtitleService {
     proxy: Arc<ProxyManager>,
 }
@@ -62,8 +47,7 @@ impl SubtitleService {
         self.proxy.api_client()
     }
 
-    /// Downloads an Emby-hosted external subtitle with proper X-Emby-Token and whitelisted User-Agent
-    /// into local subtitle cache so libmpv can load it cleanly even across 302 cross-domain video streams.
+    /// Downloads an Emby/Jellyfin-hosted external subtitle into local cache
     pub async fn fetch_emby_external_subtitle(
         &self,
         server: &EmbyServerProfile,
@@ -91,28 +75,24 @@ impl SubtitleService {
             "{base}{prefix}/Videos/{item_id}/{media_source_id}/Subtitles/{stream_index}/Stream.{ext}?api_key={token}"
         );
 
-        let resp = self
-            .http()
-            .get(&url)
-            .header(USER_AGENT, &ua)
-            .header("X-Emby-Token", &token)
-            .header("X-MediaBrowser-Token", &token)
-            .send()
-            .await
-            .map_err(|e| format!("下载外挂字幕失败: {e}"))?;
+        let bytes = read_bounded_bytes(
+            self.http()
+                .get(&url)
+                .header(USER_AGENT, &ua)
+                .header("X-Emby-Token", &token)
+                .header("X-MediaBrowser-Token", &token),
+            25 * 1024 * 1024,
+        )
+        .await
+        .map_err(|e| format!("下载外挂字幕失败: {e}"))?;
 
-        if !resp.status().is_success() {
-            return Err(format!("外挂字幕接口返回 HTTP {}", resp.status()));
-        }
-
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
         fs::write(&dest, &bytes)
             .await
             .map_err(|e| format!("保存字幕缓存失败: {e}"))?;
         Ok(dest)
     }
 
-    /// Searches Emby/Jellyfin Remote Subtitles API (when attached to a server), zero-config Shooter 4-chunk stream/file hash API, and Assrt
+    /// Searches Emby/Jellyfin Remote Subtitles API, OpenSubtitles REST API v1 (64KB MovieHash + query), and Assrt v1
     pub async fn search_online_subtitles(
         &self,
         server: Option<&EmbyServerProfile>,
@@ -120,12 +100,12 @@ impl SubtitleService {
         title: &str,
         stream_url: Option<&str>,
         file_size: Option<u64>,
-        assrt_token: Option<&str>,
+        settings: &PlayerSettings,
     ) -> Result<Vec<OnlineSubtitleCandidate>, String> {
         let mut results = Vec::new();
         let ua = server
             .map(|s| s.identity.resolve().3)
-            .unwrap_or_else(|| "LuminaPlayer/0.2.0 (Windows NT 10.0; Win64; x64)".to_string());
+            .unwrap_or_else(|| "LuminaPlayer v0.1.0".to_string());
 
         // 1. Emby / Jellyfin Server Remote Subtitle Search (chi)
         if let Some(srv) = server {
@@ -177,60 +157,98 @@ impl SubtitleService {
             }
         }
 
-        // 2. Zero-config Shooter 4-point 4KB Stream / Local File Hash Match (only 16KB total traffic!)
-        if let Some(s_url) = stream_url {
-            let hash_opt = if s_url.starts_with("http://") || s_url.starts_with("https://") {
-                if let Some(total_len) = file_size.filter(|&l| l > 65536) {
-                    compute_shooter_hash(self.http(), s_url, &ua, total_len)
-                        .await
-                        .ok()
-                } else {
-                    None
+        // 2. Modern OpenSubtitles.com REST API v1 (64-bit MovieHash + Keyword Search)
+        if let Some(os_key) = settings
+            .opensubtitles_api_key
+            .as_deref()
+            .map(|k| k.trim())
+            .filter(|k| k.len() >= 12)
+        {
+            let movie_hash_opt = match stream_url {
+                Some(s_url) if s_url.starts_with("http://") || s_url.starts_with("https://") => {
+                    if let Some(total_len) = file_size.filter(|&l| l >= 131072) {
+                        compute_stream_opensubtitles_hash(self.http(), s_url, &ua, total_len)
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    }
                 }
-            } else {
-                compute_local_file_shooter_hash(s_url).await.ok()
+                Some(local_path) => compute_local_opensubtitles_hash(local_path).await.ok(),
+                None => None,
             };
 
-            if let Some(filehash) = hash_opt {
-                if let Ok(resp) = self
-                    .http()
-                    .post("https://www.shooter.cn/api/subapi.php")
-                    .form(&[
-                        ("filehash", filehash.as_str()),
-                        ("pathinfo", title),
-                        ("format", "json"),
-                        ("lang", "Chn"),
-                    ])
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(items) = resp.json::<Vec<ShooterSubItem>>().await {
-                            for (idx, item) in items.into_iter().enumerate() {
-                                for (f_idx, f) in item.files.into_iter().enumerate() {
-                                    if let Some(link) = f.link {
-                                        let ext = f.ext.unwrap_or_else(|| "ass".to_string());
-                                        results.push(OnlineSubtitleCandidate {
-                                            id: format!("shooter_{idx}_{f_idx}"),
-                                            source: "shooter_hash".to_string(),
-                                            name: format!(
-                                                "[哈希精准匹配] {} ({})",
-                                                item.desc
-                                                    .clone()
-                                                    .filter(|d| !d.is_empty())
-                                                    .unwrap_or_else(|| format!(
-                                                        "{title} 中文字幕 #{}",
-                                                        idx + 1
-                                                    )),
-                                                ext.to_uppercase()
-                                            ),
-                                            language: "zh-CN".to_string(),
-                                            format: ext,
-                                            download_url: Some(link),
-                                            score: None,
-                                        });
-                                    }
-                                }
+            let mut query_params: Vec<(&str, String)> = vec![
+                ("languages", "zh-cn,zh-tw,en".to_string()),
+                ("query", title.to_string()),
+            ];
+            if let Some(ref mh) = movie_hash_opt {
+                query_params.push(("moviehash", mh.clone()));
+            }
+
+            if let Ok(resp) = self
+                .http()
+                .get("https://api.opensubtitles.com/api/v1/subtitles")
+                .header("Api-Key", os_key)
+                .header(USER_AGENT, "LuminaPlayer v0.1.0")
+                .query(&query_params)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(data_arr) = val.get("data").and_then(|d| d.as_array()) {
+                            for entry in data_arr.iter().take(12) {
+                                let Some(attrs) = entry.get("attributes") else {
+                                    continue;
+                                };
+                                let Some(file_obj) = attrs
+                                    .get("files")
+                                    .and_then(|f| f.as_array())
+                                    .and_then(|a| a.first())
+                                else {
+                                    continue;
+                                };
+                                let Some(file_id) = file_obj.get("file_id").and_then(|v| v.as_i64())
+                                else {
+                                    continue;
+                                };
+                                let release_name = attrs
+                                    .get("release")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| file_obj.get("file_name").and_then(|v| v.as_str()))
+                                    .unwrap_or(title);
+                                let lang = attrs
+                                    .get("language")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("zh-cn")
+                                    .to_string();
+                                let hash_matched = attrs
+                                    .get("moviehash_match")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let prefix = if hash_matched {
+                                    "[OpenSubtitles 哈希匹配]"
+                                } else {
+                                    "[OpenSubtitles]"
+                                };
+                                let ext = file_obj
+                                    .get("file_name")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|n| n.rsplit('.').next())
+                                    .unwrap_or("srt")
+                                    .to_lowercase();
+
+                                results.push(OnlineSubtitleCandidate {
+                                    id: file_id.to_string(),
+                                    source: "opensubtitles".to_string(),
+                                    name: format!("{prefix} {release_name} ({lang})"),
+                                    language: lang,
+                                    format: ext,
+                                    download_url: None,
+                                    score: attrs.get("ratings").and_then(|v| v.as_f64()),
+                                });
                             }
                         }
                     }
@@ -238,12 +256,22 @@ impl SubtitleService {
             }
         }
 
-        // 3. Optional Assrt (射手伪) Keyword Search if user configured token
-        if let Some(tok) = assrt_token.filter(|t| t.trim().len() >= 16) {
+        // 3. Assrt (射手网伪) Keyword Search if user configured token
+        if let Some(tok) = settings
+            .assrt_api_token
+            .as_deref()
+            .map(|t| t.trim())
+            .filter(|t| t.len() >= 16)
+        {
             if let Ok(resp) = self
                 .http()
                 .get("https://api.assrt.net/v1/sub/search")
-                .query(&[("token", tok.trim()), ("q", title), ("cnt", "10"), ("no_muxer", "1")])
+                .query(&[
+                    ("token", tok),
+                    ("q", title),
+                    ("cnt", "10"),
+                    ("no_muxer", "1"),
+                ])
                 .send()
                 .await
             {
@@ -269,7 +297,7 @@ impl SubtitleService {
                                 results.push(OnlineSubtitleCandidate {
                                     id: id_num.to_string(),
                                     source: "assrt".to_string(),
-                                    name: format!("[射手网] {native_name}"),
+                                    name: format!("[Assrt] {native_name}"),
                                     language: "zh".to_string(),
                                     format: subtype.to_lowercase(),
                                     download_url: None,
@@ -289,7 +317,7 @@ impl SubtitleService {
         &self,
         server: Option<&EmbyServerProfile>,
         candidate: &OnlineSubtitleCandidate,
-        assrt_token: Option<&str>,
+        settings: &PlayerSettings,
         sub_cache_dir: &Path,
     ) -> Result<PathBuf, String> {
         let ext = normalize_sub_ext(&candidate.format);
@@ -304,25 +332,9 @@ impl SubtitleService {
         }
 
         match candidate.source.as_str() {
-            "shooter_hash" => {
-                let url = candidate
-                    .download_url
-                    .as_deref()
-                    .ok_or_else(|| "缺少字幕下载链接".to_string())?;
-                let bytes = self
-                    .http()
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("下载匹配字幕失败: {e}"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                fs::write(&dest, &bytes).await.map_err(|e| e.to_string())?;
-                Ok(dest)
-            }
             "emby_remote" => {
-                let srv = server.ok_or_else(|| "当前未连接媒体服，无法拉取服务端字幕".to_string())?;
+                let srv =
+                    server.ok_or_else(|| "当前未连接媒体服，无法拉取服务端字幕".to_string())?;
                 let token = srv.access_token()?;
                 let (_, _, _, ua) = srv.identity.resolve();
                 let base = srv.active_url();
@@ -331,29 +343,65 @@ impl SubtitleService {
                     "{base}{prefix}/Providers/Subtitles/Subtitles/{}?api_key={token}",
                     candidate.id
                 );
-                let bytes = self
+                let bytes = read_bounded_bytes(
+                    self.http()
+                        .get(&url)
+                        .header(USER_AGENT, &ua)
+                        .header("X-Emby-Token", &token)
+                        .header("X-MediaBrowser-Token", &token),
+                    20 * 1024 * 1024,
+                )
+                .await
+                .map_err(|e| format!("获取服务端远程字幕失败: {e}"))?;
+                fs::write(&dest, &bytes).await.map_err(|e| e.to_string())?;
+                Ok(dest)
+            }
+            "opensubtitles" => {
+                let os_key = settings
+                    .opensubtitles_api_key
+                    .as_deref()
+                    .map(|k| k.trim())
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| "请在设置中填写 OpenSubtitles API Key".to_string())?;
+                let file_id = candidate
+                    .id
+                    .parse::<i64>()
+                    .map_err(|_| "无效的 OpenSubtitles File ID".to_string())?;
+
+                let dl_info = self
                     .http()
-                    .get(&url)
-                    .header(USER_AGENT, &ua)
-                    .header("X-Emby-Token", &token)
-                    .header("X-MediaBrowser-Token", &token)
+                    .post("https://api.opensubtitles.com/api/v1/download")
+                    .header("Api-Key", os_key)
+                    .header(USER_AGENT, "LuminaPlayer v0.1.0")
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(&serde_json::json!({ "file_id": file_id }))
                     .send()
                     .await
-                    .map_err(|e| format!("获取服务端远程字幕失败: {e}"))?
-                    .bytes()
+                    .map_err(|e| format!("请求 OpenSubtitles 下载令牌失败: {e}"))?
+                    .json::<serde_json::Value>()
                     .await
                     .map_err(|e| e.to_string())?;
+
+                let dl_url = dl_info
+                    .get("link")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "OpenSubtitles 未返回下载链接（可能已达免费额度上限）".to_string())?;
+
+                let bytes = read_bounded_bytes(self.http().get(dl_url), 15 * 1024 * 1024).await?;
                 fs::write(&dest, &bytes).await.map_err(|e| e.to_string())?;
                 Ok(dest)
             }
             "assrt" => {
-                let tok = assrt_token
-                    .filter(|t| !t.trim().is_empty())
+                let tok = settings
+                    .assrt_api_token
+                    .as_deref()
+                    .map(|t| t.trim())
+                    .filter(|t| !t.is_empty())
                     .ok_or_else(|| "请在设置中填写 Assrt API Token".to_string())?;
                 let detail = self
                     .http()
                     .get("https://api.assrt.net/v1/sub/detail")
-                    .query(&[("token", tok.trim()), ("id", candidate.id.as_str())])
+                    .query(&[("token", tok), ("id", candidate.id.as_str())])
                     .send()
                     .await
                     .map_err(|e| e.to_string())?
@@ -385,15 +433,7 @@ impl SubtitleService {
                     })
                     .ok_or_else(|| "未找到可直接挂载的 ASS/SRT 字幕文件链接".to_string())?;
 
-                let bytes = self
-                    .http()
-                    .get(dl_url)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let bytes = read_bounded_bytes(self.http().get(dl_url), 20 * 1024 * 1024).await?;
                 fs::write(&dest, &bytes).await.map_err(|e| e.to_string())?;
                 Ok(dest)
             }
@@ -417,77 +457,130 @@ fn normalize_sub_ext(codec: &str) -> &'static str {
     }
 }
 
-async fn compute_shooter_hash(
+/// Strictly validates `206 Partial Content` AND caps streaming read to `exact_len` bytes
+/// so a misbehaving server returning `200 OK` with a 50 GB movie NEVER triggers OOM!
+async fn fetch_strict_partial_range(
+    http: &reqwest::Client,
+    url: &str,
+    ua: &str,
+    start: u64,
+    exact_len: usize,
+) -> Result<Vec<u8>, String> {
+    let end = start + (exact_len as u64) - 1;
+    let resp = http
+        .get(url)
+        .header(USER_AGENT, ua)
+        .header(RANGE, format!("bytes={start}-{end}"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if resp.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(format!(
+            "Upstream ignored Range (expected 206, got {})",
+            resp.status()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(exact_len);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| e.to_string())?;
+        let need = exact_len - out.len();
+        if chunk.len() >= need {
+            out.extend_from_slice(&chunk[..need]);
+            break;
+        } else {
+            out.extend_from_slice(&chunk);
+        }
+    }
+
+    if out.len() != exact_len {
+        return Err("Incomplete Range slice".to_string());
+    }
+    Ok(out)
+}
+
+async fn read_bounded_bytes(
+    req: reqwest::RequestBuilder,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| e.to_string())?;
+        if out.len() + chunk.len() > max_bytes {
+            return Err("Response exceeded maximum safe size".to_string());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn fold_u64_le_words(acc: u64, buf: &[u8]) -> u64 {
+    let mut sum = acc;
+    for word in buf.chunks_exact(8) {
+        if let Ok(arr) = word.try_into() {
+            sum = sum.wrapping_add(u64::from_le_bytes(arr));
+        }
+    }
+    sum
+}
+
+async fn compute_stream_opensubtitles_hash(
     http: &reqwest::Client,
     url: &str,
     ua: &str,
     total_len: u64,
 ) -> Result<String, String> {
-    let offsets = [
-        4096u64,
-        total_len / 3 * 2,
-        total_len / 3,
-        total_len.saturating_sub(8192),
-    ];
-    let mut hashes = Vec::with_capacity(4);
-    for off in offsets {
-        let end = (off + 4095).min(total_len.saturating_sub(1));
-        let resp = http
-            .get(url)
-            .header(USER_AGENT, ua)
-            .header(RANGE, format!("bytes={off}-{end}"))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err("Stream does not support HTTP Range".to_string());
-        }
-        let chunk = resp.bytes().await.map_err(|e| e.to_string())?;
-        let slice = if chunk.len() > 4096 {
-            &chunk[..4096]
-        } else {
-            &chunk[..]
-        };
-        let mut md5 = Md5::new();
-        md5.update(slice);
-        hashes.push(hex::encode(md5.finalize()));
+    if total_len < (OS_HASH_CHUNK_SIZE as u64) * 2 {
+        return Err("Stream too small".to_string());
     }
-    Ok(hashes.join(";"))
+    let head = fetch_strict_partial_range(http, url, ua, 0, OS_HASH_CHUNK_SIZE).await?;
+    let tail = fetch_strict_partial_range(
+        http,
+        url,
+        ua,
+        total_len - (OS_HASH_CHUNK_SIZE as u64),
+        OS_HASH_CHUNK_SIZE,
+    )
+    .await?;
+
+    let mut hash = total_len;
+    hash = fold_u64_le_words(hash, &head);
+    hash = fold_u64_le_words(hash, &tail);
+    Ok(format!("{hash:016x}"))
 }
 
-async fn compute_local_file_shooter_hash(file_path: &str) -> Result<String, String> {
+async fn compute_local_opensubtitles_hash(file_path: &str) -> Result<String, String> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let mut file = fs::File::open(file_path).await.map_err(|e| e.to_string())?;
     let total_len = file.metadata().await.map_err(|e| e.to_string())?.len();
-    if total_len <= 65536 {
-        return Err("File too small for Shooter hash".to_string());
+    if total_len < (OS_HASH_CHUNK_SIZE as u64) * 2 {
+        return Err("File too small".to_string());
     }
-    let offsets = [
-        4096u64,
-        total_len / 3 * 2,
-        total_len / 3,
-        total_len.saturating_sub(8192),
-    ];
-    let mut hashes = Vec::with_capacity(4);
-    let mut buf = [0u8; 4096];
-    for off in offsets {
-        file.seek(std::io::SeekFrom::Start(off))
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut read_n = 0usize;
-        while read_n < 4096 {
-            let n = file
-                .read(&mut buf[read_n..])
-                .await
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            read_n += n;
-        }
-        let mut md5 = Md5::new();
-        md5.update(&buf[..read_n]);
-        hashes.push(hex::encode(md5.finalize()));
-    }
-    Ok(hashes.join(";"))
+
+    let mut head = vec![0u8; OS_HASH_CHUNK_SIZE];
+    file.read_exact(&mut head)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut tail = vec![0u8; OS_HASH_CHUNK_SIZE];
+    file.seek(std::io::SeekFrom::Start(
+        total_len - (OS_HASH_CHUNK_SIZE as u64),
+    ))
+    .await
+    .map_err(|e| e.to_string())?;
+    file.read_exact(&mut tail)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut hash = total_len;
+    hash = fold_u64_le_words(hash, &head);
+    hash = fold_u64_le_words(hash, &tail);
+    Ok(format!("{hash:016x}"))
 }

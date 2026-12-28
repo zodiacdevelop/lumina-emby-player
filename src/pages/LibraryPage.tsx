@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowUpDown, Loader2 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
 import type { EmbyItemsEnvelope, EmbyMediaItem } from "../types/emby";
 import { MediaCard } from "../components/media/MediaCard";
@@ -26,7 +27,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   libraryName,
   favoritesOnly = false,
 }) => {
-  const { activeServerId, navigate, playMedia } = useAppStore();
+  const { activeServerId, navigate, playMedia } = useAppStore(
+    useShallow((s) => ({
+      activeServerId: s.activeServerId,
+      navigate: s.navigate,
+      playMedia: s.playMedia,
+    }))
+  );
 
   const [sortBy, setSortBy] = useState("DateCreated,SortName");
   const [sortOrder, setSortOrder] = useState<"Descending" | "Ascending">(

@@ -1,4 +1,5 @@
 use crate::emby::EmbyClient;
+use crate::fs_utils::AtomicJsonStore;
 use crate::proxy::ProxyManager;
 use crate::storage::StorageManager;
 use md5::{Digest, Md5};
@@ -6,9 +7,7 @@ use parking_lot::RwLock;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -94,7 +93,7 @@ struct PersistedIptvState {
 }
 
 pub struct IptvManager {
-    state_file: PathBuf,
+    store: AtomicJsonStore,
     state: RwLock<PersistedIptvState>,
     epg_cache: RwLock<HashMap<String, Vec<EpgProgramEntry>>>,
     proxy: Arc<ProxyManager>,
@@ -109,18 +108,11 @@ impl IptvManager {
         proxy: Arc<ProxyManager>,
         emby: Arc<EmbyClient>,
     ) -> Arc<Self> {
-        let state_file = storage.app_data_dir.join("iptv.json");
-        let loaded: PersistedIptvState = if state_file.exists() {
-            fs::read_to_string(&state_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            PersistedIptvState::default()
-        };
+        let store = AtomicJsonStore::new(storage.app_data_dir.join("iptv.json"));
+        let (loaded, _): (PersistedIptvState, bool) = store.load_or_backup_default();
 
         Arc::new(Self {
-            state_file,
+            store,
             state: RwLock::new(loaded),
             epg_cache: RwLock::new(HashMap::new()),
             proxy,
@@ -131,11 +123,8 @@ impl IptvManager {
 
     fn persist(&self) {
         let snap = self.state.read().clone();
-        if let Ok(json) = serde_json::to_string_pretty(&snap) {
-            let tmp = self.state_file.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.state_file);
-            }
+        if let Err(err) = self.store.save_atomic(&snap) {
+            eprintln!("[Lumina] Failed saving iptv.json: {err}");
         }
     }
 
@@ -953,4 +942,74 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_extm3u_attributes_epg_and_multisource_merge() {
+        let sample = r#"#EXTM3U x-tvg-url="https://epg.example.com/e.xml,https://backup.example.com/e.xml"
+#EXTINF:-1 tvg-id="CCTV1" tvg-name="CCTV-1综合" tvg-logo="https://img.example.com/cctv1.png" group-title="央视频道",CCTV-1
+#EXTVLCOPT:http-user-agent=CustomTV/2.0
+http://[2409:8087:1a01::1]:8080/live/cctv1.m3u8
+#EXTINF:-1 group-title="央视频道",CCTV-1
+http://192.168.1.2:4022/udp/239.1.1.1:5000$内网组播
+"#;
+        let (channels, epg) = parse_m3u_or_txt_playlist("sub1", sample);
+        assert_eq!(epg.as_deref(), Some("https://epg.example.com/e.xml"));
+        assert_eq!(channels.len(), 1, "Same group + channel name should merge sources");
+        let ch = &channels[0];
+        assert_eq!(ch.name, "CCTV-1");
+        assert_eq!(ch.group, "央视频道");
+        assert_eq!(ch.tvg_id.as_deref(), Some("CCTV1"));
+        assert_eq!(ch.sources.len(), 2);
+        assert!(ch.sources[0].is_ipv6);
+        assert_eq!(ch.sources[0].user_agent.as_deref(), Some("CustomTV/2.0"));
+        assert!(ch.sources[1].is_lan);
+        assert_eq!(ch.sources[1].label, "内网组播");
+    }
+
+    #[test]
+    fn test_parse_genre_txt_and_hash_split() {
+        let txt = r#"
+卫视频道,#genre#
+湖南卫视,https://live.example.com/hunan1.m3u8#https://live.example.com/hunan2.m3u8$备用线
+"#;
+        let (channels, epg) = parse_m3u_or_txt_playlist("sub2", txt);
+        assert!(epg.is_none());
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].group, "卫视频道");
+        assert_eq!(channels[0].sources.len(), 2);
+        assert_eq!(channels[0].sources[1].label, "备用线");
+    }
+
+    #[test]
+    fn test_classify_stream_host_ipv6_and_lan() {
+        assert_eq!(
+            classify_stream_host("http://[2409:8087::88]:8089/index.m3u8"),
+            (true, false)
+        );
+        assert_eq!(
+            classify_stream_host("http://192.168.50.1:4022/rtp/239.0.0.1:1234"),
+            (false, true)
+        );
+        assert_eq!(
+            classify_stream_host("http://100.64.10.2:8080/live.ts"),
+            (false, true)
+        );
+        assert_eq!(
+            classify_stream_host("https://cdn.public-iptv.org/live/stream.m3u8"),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn test_parse_xmltv_timestamp_utc_conversion() {
+        // 1970-01-01 08:30:00 +0800 == 1800 epoch sec
+        let (epoch, hm) = parse_xmltv_timestamp("19700101083000 +0800").expect("valid xmltv ts");
+        assert_eq!(epoch, 1800);
+        assert_eq!(hm, "08:30");
+    }
 }

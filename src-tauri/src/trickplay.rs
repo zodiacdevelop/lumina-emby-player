@@ -376,3 +376,49 @@ fn extract_tile_grid_from_item(
         interval_ms,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_bif_archive_header_and_frame_slices() {
+        // Construct a valid Roku .bif binary archive with 2 frames at 10s intervals
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&BIF_MAGIC);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // version 0
+        buf.extend_from_slice(&2u32.to_le_bytes()); // 2 frames
+        buf.extend_from_slice(&10_000u32.to_le_bytes()); // 10,000 ms timestamp multiplier
+        buf.resize(64, 0u8); // reserved header bytes up to byte 64
+
+        // Index table: (count + 1) = 3 entries * 8 bytes = 24 bytes -> payload starts at offset 88
+        let f0 = [0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02];
+        let f1 = [0xFF, 0xD8, 0xFF, 0xE0, 0x03, 0x04, 0x05, 0x06];
+        let off0 = 88u32;
+        let off1 = off0 + f0.len() as u32;
+        let off_end = off1 + f1.len() as u32;
+
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&off0.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&off1.to_le_bytes());
+        buf.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        buf.extend_from_slice(&off_end.to_le_bytes());
+
+        buf.extend_from_slice(&f0);
+        buf.extend_from_slice(&f1);
+
+        let parsed = parse_bif_bytes(buf).expect("synthetic BIF must parse");
+        assert_eq!(parsed.frames.len(), 2);
+        assert!((parsed.frames[0].timestamp_sec - 0.0).abs() < 1e-6);
+        assert!((parsed.frames[1].timestamp_sec - 10.0).abs() < 1e-6);
+        assert_eq!(
+            &parsed.raw_bytes[parsed.frames[0].start_offset..parsed.frames[0].end_offset],
+            &f0
+        );
+        assert_eq!(
+            &parsed.raw_bytes[parsed.frames[1].start_offset..parsed.frames[1].end_offset],
+            &f1
+        );
+    }
+}

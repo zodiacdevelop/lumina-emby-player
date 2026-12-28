@@ -1,17 +1,21 @@
 import React, { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "./stores/useAppStore";
+import { useMpvStore } from "./stores/useMpvStore";
 import type {
   DownloadTask,
   MonitorHdrInfo,
   MpvTelemetryState,
+  UpdateProgressEvent,
 } from "./types/emby";
 import { TitlebarAndSidebar } from "./components/layout/TitlebarAndSidebar";
 import {
   AddServerModal,
   RouteSwitcherModal,
 } from "./components/modals/ServerAndRouteModal";
+import { CloseConfirmModal } from "./components/modals/CloseConfirmModal";
 import { SearchCommandModal } from "./components/modals/SearchCommandModal";
 import { HomePage } from "./pages/HomePage";
 import { LibraryPage } from "./pages/LibraryPage";
@@ -30,37 +34,42 @@ const VIDEO_EXT_RE =
 const PLAYLIST_EXT_RE = /\.(m3u|m3u8)$/i;
 
 export const App: React.FC = () => {
-  const {
-    currentRoute,
-    activePlayback,
-    toast,
-    bootstrap,
-    setMpvTelemetry,
-    setMonitorHdr,
-    setDownloadsSnapshot,
-    playMedia,
-    playExternalMedia,
-    playLiveChannel,
-    closePlayback,
-  } = useAppStore();
+  const { currentRoute, hasActivePlayback, toast } = useAppStore(
+    useShallow((s) => ({
+      currentRoute: s.currentRoute,
+      hasActivePlayback: Boolean(s.activePlayback),
+      toast: s.toast,
+    }))
+  );
 
   useEffect(() => {
-    void bootstrap();
+    void useAppStore.getState().bootstrap();
 
     const unlistenStateProm = listen<MpvTelemetryState>("mpv-state", (ev) => {
-      setMpvTelemetry(ev.payload);
+      useMpvStore.getState().setTelemetry(ev.payload);
     });
 
     const unlistenHdrProm = listen<MonitorHdrInfo>(
       "hdr-state-changed",
       (ev) => {
-        setMonitorHdr(ev.payload);
+        useAppStore.getState().setMonitorHdr(ev.payload);
       }
     );
 
     const unlistenDlProm = listen<DownloadTask[]>("downloads-updated", (ev) => {
-      setDownloadsSnapshot(ev.payload);
+      useAppStore.getState().setDownloadsSnapshot(ev.payload);
     });
+
+    const unlistenCloseReqProm = listen("request-close-confirm", () => {
+      useAppStore.getState().setShowCloseConfirmModal(true);
+    });
+
+    const unlistenUpdaterProm = listen<UpdateProgressEvent>(
+      "updater-progress",
+      (ev) => {
+        useAppStore.getState().setUpdateProgress(ev.payload);
+      }
+    );
 
     const unlistenEofProm = listen("mpv-eof", () => {
       const st = useAppStore.getState();
@@ -73,10 +82,10 @@ export const App: React.FC = () => {
         if (idx >= 0 && idx + 1 < eps.length) {
           const nextEp = eps[idx + 1];
           st.showToast(`正在自动连播下一集：${nextEp.fileName}`);
-          void playExternalMedia(pb.externalGroup.id, nextEp.id, false);
+          void st.playExternalMedia(pb.externalGroup.id, nextEp.id, false);
           return;
         }
-        void closePlayback();
+        void st.closePlayback();
         return;
       }
 
@@ -85,13 +94,13 @@ export const App: React.FC = () => {
         if (idx >= 0 && idx + 1 < pb.episodeQueue.length) {
           const nextEp = pb.episodeQueue[idx + 1];
           st.showToast(`正在自动连播下一集：${nextEp.Name}`);
-          void playMedia(nextEp, {
+          void st.playMedia(nextEp, {
             serverIdOverride: pb.serverId,
             episodeQueue: pb.episodeQueue,
             seasons: pb.seasons,
           });
         } else {
-          void closePlayback();
+          void st.closePlayback();
         }
       }
     });
@@ -106,7 +115,7 @@ export const App: React.FC = () => {
           st.showToast(
             `当前直播源连接中断，正在自动切换至 ${channel.sources[nextIdx].label}`
           );
-          void playLiveChannel(channel, nextIdx, channelList);
+          void st.playLiveChannel(channel, nextIdx, channelList);
         } else {
           st.showToast("当前频道直播源暂时无法连接");
         }
@@ -117,14 +126,34 @@ export const App: React.FC = () => {
       void unlistenStateProm.then((fn) => fn());
       void unlistenHdrProm.then((fn) => fn());
       void unlistenDlProm.then((fn) => fn());
+      void unlistenCloseReqProm.then((fn) => fn());
+      void unlistenUpdaterProm.then((fn) => fn());
       void unlistenEofProm.then((fn) => fn());
       void unlistenLoadErrProm.then((fn) => fn());
     };
   }, []);
 
+  // Suppress native Edge/WebView2 browser right-click menu outside text input fields
+  useEffect(() => {
+    const onGlobalContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("contextmenu", onGlobalContextMenu);
+    return () => window.removeEventListener("contextmenu", onGlobalContextMenu);
+  }, []);
+
   // Global drag-and-drop video or M3U playlist onto main shell when player is closed
   useEffect(() => {
-    if (activePlayback) return;
+    if (hasActivePlayback) return;
     let unlisten: (() => void) | undefined;
     void getCurrentWindow()
       .onDragDropEvent((event) => {
@@ -158,7 +187,7 @@ export const App: React.FC = () => {
     return () => {
       if (unlisten) unlisten();
     };
-  }, [!!activePlayback]);
+  }, [hasActivePlayback]);
 
   // Global Windows Mouse Side Back Button (XButton1 / button === 3) Navigation
   useEffect(() => {
@@ -166,7 +195,9 @@ export const App: React.FC = () => {
       if (e.button !== 3) return;
       e.preventDefault();
       const st = useAppStore.getState();
-      if (st.activePlayback) {
+      if (st.showCloseConfirmModal) {
+        st.setShowCloseConfirmModal(false);
+      } else if (st.activePlayback) {
         void st.closePlayback();
       } else if (st.showSearchModal) {
         st.setShowSearchModal(false);
@@ -184,7 +215,7 @@ export const App: React.FC = () => {
 
   return (
     <>
-      {!activePlayback && (
+      {!hasActivePlayback && (
         <TitlebarAndSidebar>
           {currentRoute.kind === "home" && <HomePage />}
           {currentRoute.kind === "library" && (
@@ -214,6 +245,7 @@ export const App: React.FC = () => {
       <AddServerModal />
       <RouteSwitcherModal />
       <SearchCommandModal />
+      <CloseConfirmModal />
 
       {toast && (
         <div className="glass-capsule fixed bottom-24 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2 text-xs font-medium text-zinc-100">

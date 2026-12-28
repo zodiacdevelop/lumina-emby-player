@@ -1,8 +1,72 @@
 use crate::proxy::ProxyManager;
-use md5::{Digest, Md5};
-use reqwest::header::{RANGE, USER_AGENT};
+use crate::storage::PlayerSettings;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use futures_util::StreamExt;
+use md5::{Digest as Md5DigestTrait, Md5};
+use reqwest::header::{HeaderMap, HeaderValue, RANGE, USER_AGENT};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as Sha256DigestTrait, Sha256};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const HASH_SLICE_BYTES: usize = 16 * 1024 * 1024; // 16 MB
+
+#[derive(Debug, Clone)]
+pub struct DanmakuEndpointAuth {
+    pub base_url: String,
+    pub app_id: Option<String>,
+    pub app_secret: Option<String>,
+}
+
+impl DanmakuEndpointAuth {
+    pub fn from_settings(s: &PlayerSettings) -> Self {
+        let base = s.danmaku_api_base_url.trim().trim_end_matches('/').to_string();
+        Self {
+            base_url: if base.is_empty() {
+                "https://api.dandanplay.net".to_string()
+            } else {
+                base
+            },
+            app_id: s
+                .danmaku_app_id
+                .clone()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            app_secret: s
+                .danmaku_app_secret
+                .clone()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+        }
+    }
+
+    /// Generates official DandanPlay OpenAPI v2 SHA-256 signature headers when AppId + AppSecret are configured:
+    /// `X-Signature = Base64(SHA256(AppId + Timestamp + Path + AppSecret))`
+    fn sign_headers(&self, api_path: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let (Some(app_id), Some(secret)) = (&self.app_id, &self.app_secret) {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                .to_string();
+            let payload = format!("{app_id}{ts}{api_path}{secret}");
+            let sig = BASE64.encode(<Sha256 as Sha256DigestTrait>::digest(payload.as_bytes()));
+
+            if let Ok(v) = HeaderValue::from_str(app_id) {
+                headers.insert("X-AppId", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&ts) {
+                headers.insert("X-Timestamp", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&sig) {
+                headers.insert("X-Signature", v);
+            }
+        }
+        headers
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,21 +161,34 @@ impl DanmakuService {
         self.proxy.api_client()
     }
 
-    pub async fn search_episodes(&self, keyword: &str) -> Result<Vec<DanmakuEpisodeCandidate>, String> {
+    pub async fn search_episodes(
+        &self,
+        keyword: &str,
+        auth: &DanmakuEndpointAuth,
+    ) -> Result<Vec<DanmakuEpisodeCandidate>, String> {
         let kw = keyword.trim();
         if kw.is_empty() {
             return Ok(Vec::new());
         }
+        let api_path = "/api/v2/search/episodes";
+        let url = format!("{}{api_path}", auth.base_url);
         let resp = self
             .http()
-            .get("https://api.dandanplay.net/api/v2/search/episodes")
+            .get(&url)
+            .headers(auth.sign_headers(api_path))
             .query(&[("anime", kw)])
             .send()
             .await
-            .map_err(|e| format!("弹弹 Play 搜索请求失败: {e}"))?;
+            .map_err(|e| format!("弹幕搜索请求失败: {e}"))?;
 
+        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            return Err(format!(
+                "弹幕接口鉴权受限 (HTTP {})，可在设置中配置自定义弹幕源或 AppId/AppSecret",
+                resp.status()
+            ));
+        }
         if !resp.status().is_success() {
-            return Err(format!("弹弹 Play 接口返回 HTTP {}", resp.status()));
+            return Err(format!("弹幕接口返回 HTTP {}", resp.status()));
         }
 
         let parsed = resp
@@ -136,11 +213,14 @@ impl DanmakuService {
         &self,
         episode_id: i64,
         title_label: String,
+        auth: &DanmakuEndpointAuth,
     ) -> Result<DanmakuLoadResult, String> {
-        let url = format!("https://api.dandanplay.net/api/v2/comment/{episode_id}");
+        let api_path = format!("/api/v2/comment/{episode_id}");
+        let url = format!("{}{api_path}", auth.base_url);
         let resp = self
             .http()
             .get(&url)
+            .headers(auth.sign_headers(&api_path))
             .query(&[("withRelated", "true"), ("chConvert", "1")])
             .send()
             .await
@@ -178,9 +258,7 @@ impl DanmakuService {
         })
     }
 
-    /// Dual-strategy auto match:
-    /// 1. Fast zero-video-traffic metadata match (SeriesName + Season + Episode / Movie Title)
-    /// 2. Optional first-16MB HTTP Range MD5 match against `/api/v2/match`
+    #[allow(clippy::too_many_arguments)]
     pub async fn auto_match_and_load(
         &self,
         series_or_movie_title: &str,
@@ -190,6 +268,7 @@ impl DanmakuService {
         file_size: Option<u64>,
         stream_url: Option<&str>,
         stream_user_agent: Option<&str>,
+        auth: &DanmakuEndpointAuth,
     ) -> Result<DanmakuLoadResult, String> {
         let query_title = if let Some(season) = season_number {
             if season > 1 {
@@ -201,11 +280,11 @@ impl DanmakuService {
             series_or_movie_title.to_string()
         };
 
-        // Strategy 1: Fast Metadata Search
-        if let Ok(mut candidates) = self.search_episodes(&query_title).await {
+        // Strategy 1: Fast Zero-Traffic Metadata Search
+        if let Ok(mut candidates) = self.search_episodes(&query_title, auth).await {
             if candidates.is_empty() && query_title != series_or_movie_title {
                 candidates = self
-                    .search_episodes(series_or_movie_title)
+                    .search_episodes(series_or_movie_title, auth)
                     .await
                     .unwrap_or_default();
             }
@@ -214,7 +293,8 @@ impl DanmakuService {
                 let picked = pick_best_episode_candidate(&candidates, episode_number);
                 if let Some(best) = picked {
                     let label = format!("{} · {}", best.anime_title, best.episode_title);
-                    if let Ok(mut res) = self.load_by_episode_id(best.episode_id, label).await {
+                    if let Ok(mut res) = self.load_by_episode_id(best.episode_id, label, auth).await
+                    {
                         res.candidates = candidates;
                         return Ok(res);
                     }
@@ -222,13 +302,14 @@ impl DanmakuService {
             }
         }
 
-        // Strategy 2: First 16MB Stream or Local File Hash Match
+        // Strategy 2: Bounded Streaming First-16MB Hash Match (OOM-safe!)
         if let Some(src_url_or_path) = stream_url {
             let computed_hash_and_size: Option<(String, u64)> =
-                if src_url_or_path.starts_with("http://") || src_url_or_path.starts_with("https://")
+                if src_url_or_path.starts_with("http://")
+                    || src_url_or_path.starts_with("https://")
                 {
                     if let Some(size) = file_size.filter(|&s| s > 0) {
-                        compute_stream_16mb_md5(
+                        compute_stream_16mb_md5_bounded(
                             self.http(),
                             src_url_or_path,
                             stream_user_agent.unwrap_or("Infuse-Direct/8.0.6"),
@@ -244,6 +325,8 @@ impl DanmakuService {
                 };
 
             if let Some((hash, size)) = computed_hash_and_size {
+                let api_path = "/api/v2/match";
+                let match_url = format!("{}{api_path}", auth.base_url);
                 let body = serde_json::json!({
                     "fileName": file_name.unwrap_or(series_or_movie_title),
                     "fileHash": hash,
@@ -252,7 +335,8 @@ impl DanmakuService {
                 });
                 if let Ok(resp) = self
                     .http()
-                    .post("https://api.dandanplay.net/api/v2/match")
+                    .post(&match_url)
+                    .headers(auth.sign_headers(api_path))
                     .json(&body)
                     .send()
                     .await
@@ -271,7 +355,7 @@ impl DanmakuService {
                                 })
                                 .collect();
                             if let Ok(mut loaded) =
-                                self.load_by_episode_id(first.episode_id, label).await
+                                self.load_by_episode_id(first.episode_id, label, auth).await
                             {
                                 loaded.matched = m.is_matched || !candidates.is_empty();
                                 loaded.candidates = candidates;
@@ -317,7 +401,6 @@ fn pick_best_episode_candidate(
         }
     }
 
-    // Secondary numeric token match
     for c in candidates {
         let digits: String = c
             .episode_title
@@ -357,7 +440,9 @@ fn parse_dandan_comment(p: &str, text: String) -> Option<DanmakuComment> {
     })
 }
 
-async fn compute_stream_16mb_md5(
+/// Streams at most `16 MB` chunk-by-chunk into incremental MD5 and immediately drops the connection,
+/// eliminating OOM risk even if an upstream proxy ignores `Range` and responds `200 OK` with a 50 GB body.
+async fn compute_stream_16mb_md5_bounded(
     client: &reqwest::Client,
     url: &str,
     ua: &str,
@@ -365,23 +450,39 @@ async fn compute_stream_16mb_md5(
     let resp = client
         .get(url)
         .header(USER_AGENT, ua)
-        .header(RANGE, "bytes=0-16777215")
+        .header(RANGE, format!("bytes=0-{}", HASH_SLICE_BYTES - 1))
         .send()
         .await
         .map_err(|e| e.to_string())?;
 
-    if !resp.status().is_success() {
-        return Err(format!("Range request failed: {}", resp.status()));
+    let status = resp.status();
+    if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
+        return Err(format!("Range request failed: {status}"));
     }
 
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let slice = if bytes.len() > 16 * 1024 * 1024 {
-        &bytes[..16 * 1024 * 1024]
-    } else {
-        &bytes[..]
-    };
     let mut hasher = Md5::new();
-    hasher.update(slice);
+    let mut consumed = 0usize;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| e.to_string())?;
+        if chunk.is_empty() {
+            continue;
+        }
+        let remaining = HASH_SLICE_BYTES - consumed;
+        if chunk.len() >= remaining {
+            hasher.update(&chunk[..remaining]);
+            consumed += remaining;
+            break;
+        } else {
+            hasher.update(&chunk);
+            consumed += chunk.len();
+        }
+    }
+
+    if consumed == 0 {
+        return Err("Empty video stream".to_string());
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -395,20 +496,21 @@ async fn compute_local_file_16mb_md5(file_path: &str) -> Result<(String, u64), S
     if total_size == 0 {
         return Err("Empty local video file".to_string());
     }
-    let to_read = (total_size as usize).min(16 * 1024 * 1024);
-    let mut buf = vec![0u8; to_read];
+    let to_read = (total_size as usize).min(HASH_SLICE_BYTES);
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 64 * 1024];
     let mut read_total = 0usize;
     while read_total < to_read {
+        let want = (to_read - read_total).min(buf.len());
         let n = file
-            .read(&mut buf[read_total..to_read])
+            .read(&mut buf[..want])
             .await
             .map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
+        hasher.update(&buf[..n]);
         read_total += n;
     }
-    let mut hasher = Md5::new();
-    hasher.update(&buf[..read_total]);
     Ok((hex::encode(hasher.finalize()), total_size))
 }

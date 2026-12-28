@@ -30,6 +30,12 @@
   html[data-playing="true"] #root {
     background-color: transparent !important;
   }
+
+  /* Eliminate Chromium/Windows default mouse-click focus box flash */
+  button:focus:not(:focus-visible),
+  [tabindex]:focus:not(:focus-visible) {
+    outline: none;
+  }
 }
 
 /* Minimalist subtle scrollbar */

@@ -4,6 +4,7 @@ import {
   Film,
   FolderOpen,
   HardDrive,
+  Info,
   Loader2,
   Play,
   Plus,
@@ -15,12 +16,17 @@ import {
   Tv,
   X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
 import {
   type ScrapedMediaGroup,
   formatBytes,
   formatClock,
 } from "../types/emby";
+import {
+  ContextMenu,
+  type ContextMenuEntry,
+} from "../components/common/ContextMenu";
 
 export const ExternalSourcesPage: React.FC = () => {
   const {
@@ -35,12 +41,31 @@ export const ExternalSourcesPage: React.FC = () => {
     rescrapeExternalTmdb,
     playExternalMedia,
     showToast,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      externalSources: s.externalSources,
+      scrapedGroups: s.scrapedGroups,
+      externalScanning: s.externalScanning,
+      navigate: s.navigate,
+      addExternalSource: s.addExternalSource,
+      removeExternalSource: s.removeExternalSource,
+      rescanExternalSource: s.rescanExternalSource,
+      rescrapeExternalTmdb: s.rescrapeExternalTmdb,
+      playExternalMedia: s.playExternalMedia,
+      showToast: s.showToast,
+    }))
+  );
 
   const [selectedSourceId, setSelectedSourceId] = useState<string>("__all");
   const [filterType, setFilterType] = useState<"all" | "movie" | "tv">("all");
   const [searchTerm, setSearchTerm] = useState("");
   const [showAddModal, setShowAddModal] = useState(false);
+  const [groupMenu, setGroupMenu] = useState<{
+    x: number;
+    y: number;
+    group: ScrapedMediaGroup;
+  } | null>(null);
 
   // Add source form
   const [kind, setKind] = useState<"webdav" | "local_or_smb">("webdav");
@@ -284,6 +309,11 @@ export const ExternalSourcesPage: React.FC = () => {
                   navigate({ kind: "sourceDetail", groupId: group.id })
                 }
                 onQuickPlay={() => void playExternalMedia(group.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setGroupMenu({ x: e.clientX, y: e.clientY, group });
+                }}
               />
             ))}
           </div>
@@ -438,6 +468,60 @@ export const ExternalSourcesPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {groupMenu && (
+        <ContextMenu
+          x={groupMenu.x}
+          y={groupMenu.y}
+          entries={(() => {
+            const g = groupMenu.group;
+            const ep0 = g.episodes[0];
+            const isLocal =
+              ep0 &&
+              !ep0.streamTarget.startsWith("http://") &&
+              !ep0.streamTarget.startsWith("https://");
+            const hasResume = g.episodes.some((e) => e.positionSec > 5);
+
+            const entries: ContextMenuEntry[] = [
+              {
+                id: "play_ext",
+                label: hasResume ? "继续播放" : "立即播放",
+                icon: <Play className="h-3.5 w-3.5" />,
+                onSelect: () => void playExternalMedia(g.id),
+              },
+            ];
+            if (hasResume) {
+              entries.push({
+                id: "restart_ext",
+                label: "从头开始播放",
+                icon: <RotateCcw className="h-3.5 w-3.5" />,
+                onSelect: () => void playExternalMedia(g.id, ep0?.id, true),
+              });
+            }
+            entries.push({
+              id: "detail_ext",
+              label: g.mediaType === "tv" ? "查看剧集列表" : "查看媒体详情",
+              icon: <Info className="h-3.5 w-3.5" />,
+              onSelect: () => navigate({ kind: "sourceDetail", groupId: g.id }),
+            });
+            if (isLocal && ep0) {
+              entries.push({ kind: "divider", id: "d1" });
+              entries.push({
+                id: "reveal_ext",
+                label: "在资源管理器中显示",
+                icon: <FolderOpen className="h-3.5 w-3.5" />,
+                onSelect: () => {
+                  void invoke("reveal_in_explorer", {
+                    path: ep0.streamTarget,
+                  }).catch((err) => showToast(String(err)));
+                },
+              });
+            }
+            return entries;
+          })()}
+          onClose={() => setGroupMenu(null)}
+        />
+      )}
     </div>
   );
 };
@@ -464,7 +548,8 @@ const ScrapedPosterCard: React.FC<{
   group: ScrapedMediaGroup;
   onOpen: () => void;
   onQuickPlay: () => void;
-}> = ({ group, onOpen, onQuickPlay }) => {
+  onContextMenu: (e: React.MouseEvent) => void;
+}> = ({ group, onOpen, onQuickPlay, onContextMenu }) => {
   const firstEp = group.episodes[0];
   const progressPct =
     group.mediaType === "movie" &&
@@ -475,7 +560,11 @@ const ScrapedPosterCard: React.FC<{
       : 0;
 
   return (
-    <div onClick={onOpen} className="group cursor-pointer select-none">
+    <div
+      onClick={onOpen}
+      onContextMenu={onContextMenu}
+      className="group cursor-pointer select-none"
+    >
       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#16161d] ring-1 ring-white/[0.08] transition-transform duration-200 group-hover:scale-[1.02] group-hover:ring-white/25">
         {group.posterUrl ? (
           <img
@@ -544,7 +633,12 @@ const ScrapedPosterCard: React.FC<{
 export const ExternalSourceDetailPage: React.FC<{ groupId: string }> = ({
   groupId,
 }) => {
-  const { scrapedGroups, playExternalMedia } = useAppStore();
+  const { scrapedGroups, playExternalMedia } = useAppStore(
+    useShallow((s) => ({
+      scrapedGroups: s.scrapedGroups,
+      playExternalMedia: s.playExternalMedia,
+    }))
+  );
   const group = scrapedGroups.find((g) => g.id === groupId);
 
   const seasons = useMemo(() => {
