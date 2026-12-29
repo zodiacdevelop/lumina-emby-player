@@ -111,6 +111,8 @@ pub struct BootstrapPayload {
     pub mpv_dll_path: Option<String>,
     pub monitor_hdr: MonitorHdrInfo,
     pub cache_size_bytes: u64,
+    pub platform: String,
+    pub arch: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -247,12 +249,25 @@ fn get_bootstrap_state(state: State<'_, AppState>) -> BootstrapPayload {
         mpv_dll_path: mpv_st.dll_path.clone(),
         monitor_hdr: state.compositor.probe_hdr_status(),
         cache_size_bytes: state.storage.cache_size_bytes() + state.trickplay.cache_size_bytes(),
+        platform: if cfg!(target_os = "macos") {
+            "macos".to_string()
+        } else if cfg!(windows) {
+            "windows".to_string()
+        } else {
+            "linux".to_string()
+        },
+        arch: std::env::consts::ARCH.to_string(),
     }
 }
 
 #[tauri::command]
+fn set_player_chrome_visible(state: State<'_, AppState>, visible: bool) {
+    state.compositor.set_window_controls_visible(visible);
+}
+
+#[tauri::command]
 fn get_proxy_status(state: State<'_, AppState>) -> ProxyStatusInfo {
-    state.proxy.current_status()
+    state.proxy.force_refresh_status()
 }
 
 #[tauri::command]
@@ -700,6 +715,7 @@ async fn generate_timeline_thumbnail(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_playback(
     state: State<'_, AppState>,
     server_id: String,
@@ -941,48 +957,115 @@ fn extract_segments_from_chapters(
 // ============================================================================
 
 #[tauri::command]
-async fn pick_local_video_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let hwnd = state.main_hwnd;
-    tokio::task::spawn_blocking(move || {
-        pick_open_file_dialog(
-            hwnd,
-            "选择本地视频文件",
-            &[
-                (
-                    "视频文件 (*.mkv;*.mp4;*.avi;*.ts;*.m2ts;*.mov;*.wmv;*.webm;*.flv;*.iso)",
+async fn pick_local_video_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &state;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let picked = pick_open_file_dialog(
+                0,
+                "选择本地视频文件",
+                &[(
+                    "视频文件",
                     "*.mkv;*.mp4;*.m4v;*.mov;*.avi;*.ts;*.m2ts;*.mts;*.webm;*.flv;*.wmv;*.mpg;*.mpeg;*.rmvb;*.iso",
-                ),
-                ("所有文件 (*.*)", "*.*"),
-            ],
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn pick_local_playlist_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let hwnd = state.main_hwnd;
-    tokio::task::spawn_blocking(move || {
-        pick_open_file_dialog(
-            hwnd,
-            "选择本地 M3U / TXT 直播源文件",
-            &[
-                ("直播源列表 (*.m3u;*.m3u8;*.txt)", "*.m3u;*.m3u8;*.txt"),
-                ("所有文件 (*.*)", "*.*"),
-            ],
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn pick_local_media_folder(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let hwnd = state.main_hwnd;
-    tokio::task::spawn_blocking(move || pick_folder_dialog(hwnd, "选择本地视频目录或网络映射文件夹"))
+                )],
+            );
+            let _ = tx.send(picked);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app;
+        let hwnd = state.main_hwnd;
+        tokio::task::spawn_blocking(move || {
+            pick_open_file_dialog(
+                hwnd,
+                "选择本地视频文件",
+                &[
+                    (
+                        "视频文件 (*.mkv;*.mp4;*.avi;*.ts;*.m2ts;*.mov;*.wmv;*.webm;*.flv;*.iso)",
+                        "*.mkv;*.mp4;*.m4v;*.mov;*.avi;*.ts;*.m2ts;*.mts;*.webm;*.flv;*.wmv;*.mpg;*.mpeg;*.rmvb;*.iso",
+                    ),
+                    ("所有文件 (*.*)", "*.*"),
+                ],
+            )
+        })
         .await
         .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+async fn pick_local_playlist_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &state;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let picked = pick_open_file_dialog(
+                0,
+                "选择本地 M3U / TXT 直播源文件",
+                &[("直播源列表", "*.m3u;*.m3u8;*.txt")],
+            );
+            let _ = tx.send(picked);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app;
+        let hwnd = state.main_hwnd;
+        tokio::task::spawn_blocking(move || {
+            pick_open_file_dialog(
+                hwnd,
+                "选择本地 M3U / TXT 直播源文件",
+                &[
+                    ("直播源列表 (*.m3u;*.m3u8;*.txt)", "*.m3u;*.m3u8;*.txt"),
+                    ("所有文件 (*.*)", "*.*"),
+                ],
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+async fn pick_local_media_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &state;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let picked = pick_folder_dialog(0, "选择本地视频目录或已挂载的网络卷");
+            let _ = tx.send(picked);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app;
+        let hwnd = state.main_hwnd;
+        tokio::task::spawn_blocking(move || {
+            pick_folder_dialog(hwnd, "选择本地视频目录或网络映射文件夹")
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -1522,20 +1605,55 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
         return Err(format!("本地路径不存在：{path}"));
     }
     let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    // Strip Windows extended-length `\\?\` prefix for explorer.exe compatibility
     let display_str = canonical.display().to_string();
-    let clean_path = display_str.strip_prefix(r"\\?\").unwrap_or(&display_str);
-    if canonical.is_dir() {
-        std::process::Command::new("explorer.exe")
-            .arg(clean_path)
-            .spawn()
-            .map_err(|e| format!("打开资源管理器失败: {e}"))?;
-    } else {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{clean_path}"))
-            .spawn()
-            .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        let clean_path = display_str.strip_prefix(r"\\?\").unwrap_or(&display_str);
+        if canonical.is_dir() {
+            std::process::Command::new("explorer.exe")
+                .arg(clean_path)
+                .spawn()
+                .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{clean_path}"))
+                .spawn()
+                .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+        }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        if canonical.is_dir() {
+            std::process::Command::new("/usr/bin/open")
+                .arg(&display_str)
+                .spawn()
+                .map_err(|e| format!("打开访达失败: {e}"))?;
+        } else {
+            std::process::Command::new("/usr/bin/open")
+                .args(["-R", &display_str])
+                .spawn()
+                .map_err(|e| format!("在访达中定位文件失败: {e}"))?;
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let target = if canonical.is_dir() {
+            display_str
+        } else {
+            canonical
+                .parent()
+                .map(|d| d.display().to_string())
+                .unwrap_or(display_str)
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败: {e}"))?;
+    }
+
     Ok(())
 }
 
@@ -1572,6 +1690,20 @@ fn open_external_url(url: String) -> Result<(), String> {
             return Err(format!("调用默认浏览器失败 (code {rc})"));
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(parsed.as_str())
+            .spawn()
+            .map_err(|e| format!("调用默认浏览器失败: {e}"))?;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(parsed.as_str())
+            .spawn()
+            .map_err(|e| format!("调用默认浏览器失败: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1585,11 +1717,17 @@ async fn download_and_apply_github_update(
     app: AppHandle,
     state: State<'_, AppState>,
     request: UpdateApplyRequest,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let action = state
         .updater
         .download_and_prepare_update(&app, &request)
         .await?;
+
+    if !action.requires_app_exit() {
+        action.spawn_detached()?;
+        return Ok("mounted_dmg".to_string());
+    }
+
     state.allow_process_exit.store(true, Ordering::SeqCst);
     flush_previous_session_on_switch(&state).await;
     state.mpv.stop_playback();
@@ -1599,7 +1737,7 @@ async fn download_and_apply_github_update(
         tokio::time::sleep(std::time::Duration::from_millis(180)).await;
         app_cl.exit(0);
     });
-    Ok(())
+    Ok("restarting".to_string())
 }
 
 #[tauri::command]
@@ -1734,6 +1872,7 @@ async fn stop_and_close_playback(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn auto_load_danmaku(
     state: State<'_, AppState>,
     title: String,
@@ -1877,13 +2016,20 @@ pub fn run() {
             let sources = ExternalSourceManager::new(storage.clone(), proxy.clone());
             let updater = UpdaterService::new(proxy.clone());
 
+            // Install standard macOS Application & Edit Menu so Cmd+C / Cmd+V / Cmd+A / Cmd+H / Cmd+Q
+            // work natively inside WKWebView inputs and Menu Bar!
+            #[cfg(target_os = "macos")]
+            if let Ok(macos_app_menu) = Menu::default(app.handle()) {
+                let _ = app.set_menu(macos_app_menu);
+            }
+
             let main_win = app
                 .get_webview_window("main")
                 .expect("main webview window missing");
-            let main_hwnd_isize = main_win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
 
-            let compositor = WindowCompositor::new(main_hwnd_isize)
-                .expect("Failed to initialize Win32 video host compositor");
+            let compositor = WindowCompositor::new(app.handle().clone(), &main_win)
+                .expect("Failed to initialize native video host compositor");
+            let main_hwnd_isize = compositor.main_window_handle_isize();
 
             let mpv = MpvEngine::new(app.handle().clone(), compositor.clone(), &initial_settings)
                 .unwrap_or_else(|err| {
@@ -1908,7 +2054,7 @@ pub fn run() {
                         let mut builder = TrayIconBuilder::with_id("lumina-tray")
                             .tooltip("Lumina Emby Player")
                             .menu(&tray_menu)
-                            .show_menu_on_left_click(false)
+                            .show_menu_on_left_click(cfg!(target_os = "macos"))
                             .on_menu_event(|app_handle, ev| match ev.id.as_ref() {
                                 "tray_show" => {
                                     if let Some(st) = app_handle.try_state::<AppState>() {
@@ -1925,15 +2071,17 @@ pub fn run() {
                                 _ => {}
                             })
                             .on_tray_icon_event(|tray, ev| {
-                                if let TrayIconEvent::Click {
-                                    button: MouseButton::Left,
-                                    button_state: MouseButtonState::Up,
-                                    ..
-                                } = ev
-                                {
-                                    let app_handle = tray.app_handle();
-                                    if let Some(st) = app_handle.try_state::<AppState>() {
-                                        restore_window_from_tray_inner(app_handle, &st);
+                                if !cfg!(target_os = "macos") {
+                                    if let TrayIconEvent::Click {
+                                        button: MouseButton::Left,
+                                        button_state: MouseButtonState::Up,
+                                        ..
+                                    } = ev
+                                    {
+                                        let app_handle = tray.app_handle();
+                                        if let Some(st) = app_handle.try_state::<AppState>() {
+                                            restore_window_from_tray_inner(app_handle, &st);
+                                        }
                                     }
                                 }
                             });
@@ -1968,8 +2116,15 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Resized(_)
+            | tauri::WindowEvent::Moved(_)
+            | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(state) = window.try_state::<AppState>() {
+                    state.compositor.notify_window_geometry_or_screen_changed();
+                }
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 if let Some(state) = window.try_state::<AppState>() {
                     if !state.allow_process_exit.load(Ordering::SeqCst) {
                         let behavior = state
@@ -1989,7 +2144,7 @@ pub fn run() {
                                 // fall through to graceful quit flush
                             }
                             _ => {
-                                // "ask" (default): prompt user in UI whether to minimize to tray or quit
+                                // "ask" (default): prompt user in UI whether to minimize to tray/Dock or quit
                                 api.prevent_close();
                                 let _ = window.show();
                                 let _ = window.unminimize();
@@ -2002,9 +2157,11 @@ pub fn run() {
                     flush_playback_blocking_before_quit(&state);
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
+            set_player_chrome_visible,
             get_proxy_status,
             get_player_fullscreen,
             set_player_fullscreen,
@@ -2076,6 +2233,20 @@ pub fn run() {
             search_online_subtitles,
             download_and_mount_online_subtitle,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Lumina Emby Player");
+        .build(tauri::generate_context!())
+        .expect("error while building Lumina Emby Player")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    restore_window_from_tray_inner(app_handle, &st);
+                }
+                return;
+            }
+            if let tauri::RunEvent::Exit = event {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    flush_playback_blocking_before_quit(&st);
+                }
+            }
+        });
 }

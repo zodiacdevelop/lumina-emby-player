@@ -11,6 +11,45 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
+#[cfg(windows)]
+pub const LIBMPV_FILENAME: &str = "libmpv-2.dll";
+#[cfg(target_os = "macos")]
+pub const LIBMPV_FILENAME: &str = "libmpv.2.dylib";
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const LIBMPV_FILENAME: &str = "libmpv.so.2";
+
+pub fn normalize_platform_hwdec(raw_mode: &str) -> &'static str {
+    let m = raw_mode.trim().to_ascii_lowercase();
+    #[cfg(target_os = "macos")]
+    {
+        match m.as_str() {
+            "no" | "none" | "sw" => "no",
+            "auto-safe" => "auto-safe",
+            "auto" => "auto",
+            // Automatically migrate Windows-default d3d11va/nvdec to Apple Silicon/Intel VideoToolbox!
+            _ => "videotoolbox",
+        }
+    }
+    #[cfg(windows)]
+    {
+        match m.as_str() {
+            "no" | "none" | "sw" => "no",
+            "nvdec" => "nvdec",
+            "auto-safe" => "auto-safe",
+            "auto" => "auto",
+            // Automatically migrate macOS videotoolbox to Windows D3D11VA!
+            _ => "d3d11va",
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        match m.as_str() {
+            "no" | "none" | "sw" => "no",
+            _ => "auto-safe",
+        }
+    }
+}
+
 const MPV_FORMAT_NONE: c_int = 0;
 const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
@@ -101,8 +140,12 @@ impl LibMpvApi {
         }
 
         unsafe {
-            let lib = Library::new(dll_path)
-                .map_err(|e| format!("无法加载 libmpv-2.dll ({}): {e}", dll_path.display()))?;
+            let lib = Library::new(dll_path).map_err(|e| {
+                format!(
+                    "无法加载 {LIBMPV_FILENAME} ({}): {e}",
+                    dll_path.display()
+                )
+            })?;
 
             let create = *lib.get(b"mpv_create\0").map_err(|e| e.to_string())?;
             let initialize = *lib.get(b"mpv_initialize\0").map_err(|e| e.to_string())?;
@@ -307,7 +350,7 @@ impl MpvEngine {
         let monitor_hdr = compositor.probe_hdr_status();
         state.lock().monitor_hdr = monitor_hdr.clone();
 
-        let dll_path = locate_libmpv_dll(&app);
+        let dll_path = locate_libmpv_library(Some(&app));
         let Some(dll) = dll_path else {
             return Ok(Arc::new(Self {
                 api: None,
@@ -320,22 +363,44 @@ impl MpvEngine {
             }));
         };
 
+        #[cfg(target_os = "macos")]
+        {
+            // Point bundled Khronos Vulkan Loader at Contents/Resources/vulkan/icd.d/MoltenVK_icd.json
+            // when running as a standalone .app without Homebrew installed.
+            if std::env::var_os("VK_ICD_FILENAMES").is_none() {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+                        let icd = contents
+                            .join("Resources")
+                            .join("vulkan")
+                            .join("icd.d")
+                            .join("MoltenVK_icd.json");
+                        if icd.exists() {
+                            std::env::set_var("VK_ICD_FILENAMES", &icd);
+                        }
+                    }
+                }
+            }
+        }
+
         let api = Arc::new(LibMpvApi::load(&dll)?);
         let raw_ctx = unsafe { (api.create)() };
         if raw_ctx.is_null() {
             return Err("mpv_create 返回空句柄".to_string());
         }
 
-        // Bind native D3D11 swapchain directly to bottom Win32 VideoHost HWND
+        // Bind native D3D11 swapchain directly to bottom VideoHost HWND on Windows
         let mut wid: i64 = compositor.video_hwnd_i64();
-        unsafe {
-            let c_wid = CString::new("wid").unwrap();
-            let _ = (api.set_option)(
-                raw_ctx,
-                c_wid.as_ptr(),
-                MPV_FORMAT_INT64,
-                &mut wid as *mut i64 as *mut c_void,
-            );
+        if wid != 0 {
+            unsafe {
+                let c_wid = CString::new("wid").unwrap();
+                let _ = (api.set_option)(
+                    raw_ctx,
+                    c_wid.as_ptr(),
+                    MPV_FORMAT_INT64,
+                    &mut wid as *mut i64 as *mut c_void,
+                );
+            }
         }
 
         let set_opt = |k: &str, v: &str| {
@@ -346,12 +411,32 @@ impl MpvEngine {
             }
         };
 
-        // Industrial-grade gpu-next + Direct3D 11 10-bit HDR/DoVi pipeline
-        set_opt("vo", "gpu-next");
-        set_opt("gpu-api", "d3d11");
-        set_opt("gpu-context", "d3d11");
-        set_opt("d3d11-output-format", "rgb10_a2");
-        set_opt("hwdec", &initial_settings.hwdec_mode);
+        #[cfg(windows)]
+        {
+            // Windows 10/11 Direct3D 11 10-bit RGB10_A2 HDR10 / DoVi pipeline + WASAPI low-latency audio
+            set_opt("vo", "gpu-next");
+            set_opt("gpu-api", "d3d11");
+            set_opt("gpu-context", "d3d11");
+            set_opt("d3d11-output-format", "rgb10_a2");
+            set_opt("ao", "wasapi");
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // macOS: Use libmpv Render API (`vo=libmpv`) driving our in-window Retina 2x + 64-bit Float
+            // Apple EDR `LuminaMpvGlVideoView` (`CGLContextObj` + zero-copy `CGLTexImageIOSurface2D`
+            // VideoToolbox interop), preventing stock Homebrew mpv 0.37+ from spawning a detached window!
+            set_opt("vo", "libmpv");
+            set_opt("gpu-hwdec-interop", "videotoolbox");
+            set_opt("ao", "coreaudio");
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            set_opt("vo", "gpu-next,gpu");
+        }
+
+        set_opt("hwdec", normalize_platform_hwdec(&initial_settings.hwdec_mode));
         set_opt("border", "no");
         set_opt("title-bar", "no");
         set_opt("window-dragging", "no");
@@ -376,8 +461,7 @@ impl MpvEngine {
         set_opt("demuxer-max-back-bytes", "64MiB");
         set_opt("network-timeout", "25");
 
-        // Audio output & low-latency WASAPI buffer for glitch-free 1.0x <-> 2.5x speed transitions
-        set_opt("ao", "wasapi");
+        // Low-latency audio buffer for glitch-free 1.0x <-> 2.5x speed transitions
         set_opt("audio-buffer", "0.08");
         set_opt("audio-pitch-correction", "yes");
 
@@ -394,6 +478,16 @@ impl MpvEngine {
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let gl_render_done = Arc::new(AtomicBool::new(!cfg!(target_os = "macos")));
+        #[cfg(target_os = "macos")]
+        spawn_macos_cgl_render_loop(
+            api.clone(),
+            MpvHandlePtr(raw_ctx),
+            compositor.clone(),
+            shutdown.clone(),
+            gl_render_done.clone(),
+        );
+
         let thumbnailer = Some(MpvThumbnailer::new(api.clone()));
         let hdr_mode = Arc::new(RwLock::new(initial_settings.hdr_mode.clone()));
         let engine = Arc::new(Self {
@@ -414,6 +508,7 @@ impl MpvEngine {
             state,
             compositor,
             shutdown,
+            gl_render_done,
             hdr_mode,
         );
 
@@ -426,7 +521,7 @@ impl MpvEngine {
 
     pub fn set_prop_str(&self, key: &str, val: &str) -> Result<(), String> {
         let (Some(api), Some(ctx)) = (&self.api, &self.ctx) else {
-            return Err("未检测到 libmpv-2.dll 播放内核".to_string());
+            return Err(format!("未检测到 {LIBMPV_FILENAME} 播放内核"));
         };
         let ck = CString::new(key).map_err(|e| e.to_string())?;
         let cv = CString::new(val).map_err(|e| e.to_string())?;
@@ -440,7 +535,7 @@ impl MpvEngine {
 
     pub fn set_prop_double(&self, key: &str, mut val: f64) -> Result<(), String> {
         let (Some(api), Some(ctx)) = (&self.api, &self.ctx) else {
-            return Err("未检测到 libmpv-2.dll 播放内核".to_string());
+            return Err(format!("未检测到 {LIBMPV_FILENAME} 播放内核"));
         };
         let ck = CString::new(key).map_err(|e| e.to_string())?;
         let rc = unsafe {
@@ -460,7 +555,7 @@ impl MpvEngine {
 
     pub fn set_prop_flag(&self, key: &str, flag: bool) -> Result<(), String> {
         let (Some(api), Some(ctx)) = (&self.api, &self.ctx) else {
-            return Err("未检测到 libmpv-2.dll 播放内核".to_string());
+            return Err(format!("未检测到 {LIBMPV_FILENAME} 播放内核"));
         };
         let ck = CString::new(key).map_err(|e| e.to_string())?;
         let mut v: c_int = if flag { 1 } else { 0 };
@@ -481,7 +576,7 @@ impl MpvEngine {
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
         let (Some(api), Some(ctx)) = (&self.api, &self.ctx) else {
-            return Err("未检测到 libmpv-2.dll 播放内核".to_string());
+            return Err(format!("未检测到 {LIBMPV_FILENAME} 播放内核"));
         };
         let cstrings: Vec<CString> = args
             .iter()
@@ -531,7 +626,7 @@ impl MpvEngine {
         let _ = self.set_prop_double("sub-scale", sub_scale);
         let _ = self.set_prop_str("image-subs-video-resolution", "no");
 
-        let _ = self.set_prop_str("hwdec", &settings.hwdec_mode);
+        let _ = self.set_prop_str("hwdec", normalize_platform_hwdec(&settings.hwdec_mode));
         let _ = self.set_prop_str(
             "demuxer-max-bytes",
             &format!("{}MiB", settings.buffer_size_mb.max(64)),
@@ -539,6 +634,9 @@ impl MpvEngine {
 
         if settings.audio_exclusive_passthrough {
             let _ = self.set_prop_str("audio-exclusive", "yes");
+            #[cfg(target_os = "macos")]
+            let _ = self.set_prop_str("audio-spdif", "ac3,eac3");
+            #[cfg(not(target_os = "macos"))]
             let _ = self.set_prop_str("audio-spdif", "ac3,eac3,dts-hd,truehd");
             let _ = self.set_prop_str("af", "");
         } else {
@@ -574,7 +672,7 @@ impl MpvEngine {
         settings: &PlayerSettings,
     ) -> Result<(), String> {
         if !self.is_available() {
-            return Err("未找到 libmpv-2.dll，请确认动态库已放置在应用目录或 resources 中".to_string());
+            return Err(missing_libmpv_hint());
         }
         self.apply_hdr_and_audio_settings(settings);
         let _ = self.set_prop_str("keep-open", "yes");
@@ -584,6 +682,7 @@ impl MpvEngine {
         let _ = self.set_prop_str("http-proxy", "");
         let _ = self.set_prop_str("referrer", "");
         let _ = self.set_prop_str("user-agent", user_agent);
+        let _ = self.set_prop_double("speed", 1.0);
         let _ = self.set_prop_double("sub-delay", 0.0);
         if start_sec > 1.0 {
             let _ = self.set_prop_str("start", &format!("{start_sec:.2}"));
@@ -597,6 +696,7 @@ impl MpvEngine {
             st.playing = true;
             st.paused = false;
             st.buffering = true;
+            st.speed = 1.0;
             st.time_pos = start_sec.max(0.0);
             st.duration = known_duration_sec.max(0.0);
             st.sub_delay = 0.0;
@@ -623,13 +723,15 @@ impl MpvEngine {
         settings: &PlayerSettings,
     ) -> Result<(), String> {
         if !self.is_available() {
-            return Err("未找到 libmpv-2.dll，请确认动态库已放置在应用目录或 resources 中".to_string());
+            return Err(missing_libmpv_hint());
         }
         self.apply_hdr_and_audio_settings(settings);
         // Low-latency live stream buffer tuning (fast channel zapping & anti-drift)
         let _ = self.set_prop_str("keep-open", "no");
         let _ = self.set_prop_str("demuxer-max-bytes", "32MiB");
         let _ = self.set_prop_str("demuxer-max-back-bytes", "8MiB");
+        let _ = self.set_prop_str("video-aspect-override", "-1");
+        let _ = self.set_prop_double("panscan", 0.0);
         let _ = self.set_prop_str("rtsp-transport", "tcp");
         let _ = self.set_prop_str("http-proxy", http_proxy.unwrap_or(""));
         let _ = self.set_prop_str(
@@ -712,6 +814,17 @@ impl Drop for MpvEngine {
     }
 }
 
+fn missing_libmpv_hint() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "未找到 libmpv.2.dylib，请使用内置 Frameworks 打包版本或通过 Homebrew 执行 `brew install mpv`".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("未找到 {LIBMPV_FILENAME}，请确认动态库已放置在应用目录或 resources 中")
+    }
+}
+
 fn resolve_hdr_passthrough(hdr_mode: &str, monitor_hdr_active: bool) -> bool {
     match hdr_mode {
         "passthrough" => true,
@@ -723,21 +836,33 @@ fn resolve_hdr_passthrough(hdr_mode: &str, monitor_hdr_active: bool) -> bool {
 fn compute_hdr_pipeline_label(gamma: &str, passthrough_enabled: bool) -> String {
     let is_hdr_source = matches!(gamma, "pq" | "hlg" | "dolbyvision");
     if !is_hdr_source {
+        if cfg!(target_os = "macos") {
+            return "SDR 原生直出 (Display P3)".to_string();
+        }
         return "SDR 原生直出 (BT.709)".to_string();
     }
     if gamma == "dolbyvision" {
         if passthrough_enabled {
-            "DoVi RPU 重塑 -> HDR10 D3D11 直通".to_string()
+            if cfg!(target_os = "macos") {
+                "DoVi RPU 重塑 -> Apple EDR XDR 直通".to_string()
+            } else {
+                "DoVi RPU 重塑 -> HDR10 D3D11 直通".to_string()
+            }
         } else {
             "DoVi RPU 重塑 -> SDR Spline 动态映射".to_string()
         }
     } else if passthrough_enabled {
-        "HDR10 10-bit PQ 原生硬件直通".to_string()
+        if cfg!(target_os = "macos") {
+            "HDR10 Apple EDR / Metal XDR 直通".to_string()
+        } else {
+            "HDR10 10-bit PQ 原生硬件直通".to_string()
+        }
     } else {
         "HDR -> SDR libplacebo 动态峰值映射".to_string()
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_mpv_event_loop(
     app: AppHandle,
     api: Arc<LibMpvApi>,
@@ -745,6 +870,7 @@ fn spawn_mpv_event_loop(
     state: Arc<Mutex<MpvTelemetryState>>,
     compositor: Arc<WindowCompositor>,
     shutdown: Arc<AtomicBool>,
+    gl_render_done: Arc<AtomicBool>,
     hdr_mode: Arc<RwLock<String>>,
 ) {
     std::thread::spawn(move || {
@@ -853,7 +979,14 @@ fn spawn_mpv_event_loop(
                             force_emit = true;
                         } else {
                             let mode_now = hdr_mode.read().clone();
-                            update_property_state(&mut state.lock(), &name, prop, &mode_now);
+                            let (playing_now, paused_now) = {
+                                let mut guard = state.lock();
+                                update_property_state(&mut guard, &name, prop, &mode_now);
+                                (guard.playing, guard.paused)
+                            };
+                            if name == "pause" {
+                                compositor.set_playback_prevent_sleep(playing_now && !paused_now);
+                            }
                             if matches!(
                                 name.as_ref(),
                                 "pause" | "speed" | "volume" | "mute" | "video-params/gamma"
@@ -873,10 +1006,249 @@ fn spawn_mpv_event_loop(
             }
         }
 
+        // Ensure any bound libmpv render context (macOS CGL render loop) frees before mpv_terminate_destroy
+        let wait_start = Instant::now();
+        while !gl_render_done.load(Ordering::SeqCst)
+            && wait_start.elapsed() < Duration::from_millis(600)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         unsafe {
             (api.terminate_destroy)(ctx.0);
         }
     });
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_cgl_render_loop(
+    api: Arc<LibMpvApi>,
+    ctx: MpvHandlePtr,
+    compositor: Arc<WindowCompositor>,
+    shutdown: Arc<AtomicBool>,
+    gl_render_done: Arc<AtomicBool>,
+) {
+    use parking_lot::Condvar;
+
+    #[repr(C)]
+    struct MpvOpenGlInitParams {
+        get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+        get_proc_address_ctx: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct MpvOpenGlFbo {
+        fbo: c_int,
+        w: c_int,
+        h: c_int,
+        internal_format: c_int,
+    }
+
+    #[link(name = "OpenGL", kind = "framework")]
+    extern "C" {
+        fn CGLSetCurrentContext(ctx: *mut c_void) -> i32;
+        fn CGLLockContext(ctx: *mut c_void) -> i32;
+        fn CGLUnlockContext(ctx: *mut c_void) -> i32;
+        fn CGLFlushDrawable(ctx: *mut c_void) -> i32;
+        fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+        fn glClear(mask: u32);
+    }
+
+    extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    struct GlWakeSignal {
+        dirty: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    unsafe extern "C" fn macos_gl_get_proc_address(
+        _ctx: *mut c_void,
+        name: *const c_char,
+    ) -> *mut c_void {
+        if name.is_null() {
+            return std::ptr::null_mut();
+        }
+        static GL_FW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let fw_handle = *GL_FW.get_or_init(|| {
+            // RTLD_LAZY (0x1) | RTLD_LOCAL (0x4) on Darwin
+            dlopen(
+                c"/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL".as_ptr(),
+                0x5,
+            ) as usize
+        }) as *mut c_void;
+        if !fw_handle.is_null() {
+            let sym = dlsym(fw_handle, name);
+            if !sym.is_null() {
+                return sym;
+            }
+        }
+        // Fallback to Darwin `<dlfcn.h>` RTLD_DEFAULT `((void *) -2)`
+        dlsym((-2isize) as *mut c_void, name)
+    }
+
+    unsafe extern "C" fn on_mpv_gl_update(cb_ctx: *mut c_void) {
+        if cb_ctx.is_null() {
+            return;
+        }
+        let sig = &*(cb_ctx as *const GlWakeSignal);
+        *sig.dirty.lock() = true;
+        sig.cv.notify_one();
+    }
+
+    let cgl_raw = compositor.macos_cgl_context_ptr() as usize;
+    if cgl_raw == 0 {
+        gl_render_done.store(true, Ordering::SeqCst);
+        return;
+    }
+
+    let done_in_thread = gl_render_done.clone();
+    let builder = std::thread::Builder::new().name("lumina-macos-cgl-render".to_string());
+    let spawned = builder.spawn(move || {
+        let ctx = ctx;
+        let cgl_ctx = cgl_raw as *mut c_void;
+        let wake = Arc::new(GlWakeSignal {
+            dirty: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+
+        let mut render_ctx: *mut c_void = std::ptr::null_mut();
+        let mut init_params = MpvOpenGlInitParams {
+            get_proc_address: macos_gl_get_proc_address,
+            get_proc_address_ctx: std::ptr::null_mut(),
+        };
+        let mut create_params = [
+            MpvRenderParam {
+                param_type: 1, // MPV_RENDER_PARAM_API_TYPE
+                data: c"opengl".as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: 2, // MPV_RENDER_PARAM_OPENGL_INIT_PARAMS
+                data: &mut init_params as *mut MpvOpenGlInitParams as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: 0, // MPV_RENDER_PARAM_INVALID
+                data: std::ptr::null_mut(),
+            },
+        ];
+
+        unsafe {
+            let _ = CGLLockContext(cgl_ctx);
+            let _ = CGLSetCurrentContext(cgl_ctx);
+            let rc = (api.render_context_create)(&mut render_ctx, ctx.0, create_params.as_mut_ptr());
+            let _ = CGLUnlockContext(cgl_ctx);
+            if rc < 0 || render_ctx.is_null() {
+                eprintln!("macOS mpv_render_context_create failed: {}", api.err_msg(rc));
+                let _ = CGLSetCurrentContext(std::ptr::null_mut());
+                done_in_thread.store(true, Ordering::SeqCst);
+                return;
+            }
+            (api.render_context_set_update_callback)(
+                render_ctx,
+                Some(on_mpv_gl_update),
+                Arc::as_ptr(&wake) as *mut c_void,
+            );
+        }
+
+        const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+        let mut was_visible = false;
+
+        while !shutdown.load(Ordering::Relaxed) {
+            let mut should_draw = {
+                let mut guard = wake.dirty.lock();
+                let resized = compositor.take_backing_resized_flag();
+                if !*guard && !resized {
+                    wake.cv.wait_for(&mut guard, Duration::from_millis(32));
+                }
+                let d = *guard;
+                *guard = false;
+                d || resized
+            };
+
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            if compositor.take_backing_resized_flag() {
+                should_draw = true;
+            }
+
+            let flags = unsafe { (api.render_context_update)(render_ctx) };
+            if (flags & 1) != 0 {
+                should_draw = true;
+            }
+
+            let is_visible = compositor.is_video_visible();
+            if !is_visible {
+                if was_visible {
+                    // Scrub double-buffered FBO 0 to solid black on playback exit so the next
+                    // session never flashes a residual frame from the previous movie.
+                    unsafe {
+                        let _ = CGLLockContext(cgl_ctx);
+                        let _ = CGLSetCurrentContext(cgl_ctx);
+                        glClearColor(0.0, 0.0, 0.0, 1.0);
+                        glClear(GL_COLOR_BUFFER_BIT);
+                        let _ = CGLFlushDrawable(cgl_ctx);
+                        glClear(GL_COLOR_BUFFER_BIT);
+                        let _ = CGLFlushDrawable(cgl_ctx);
+                        let _ = CGLUnlockContext(cgl_ctx);
+                    }
+                    was_visible = false;
+                }
+                continue;
+            }
+            was_visible = true;
+
+            if should_draw {
+                let (pw, ph) = compositor.backing_pixel_size();
+                let mut fbo = MpvOpenGlFbo {
+                    fbo: 0,
+                    w: pw,
+                    h: ph,
+                    internal_format: 0,
+                };
+                let mut flip_y: c_int = 1;
+                let mut render_params = [
+                    MpvRenderParam {
+                        param_type: 3, // MPV_RENDER_PARAM_OPENGL_FBO
+                        data: &mut fbo as *mut MpvOpenGlFbo as *mut c_void,
+                    },
+                    MpvRenderParam {
+                        param_type: 4, // MPV_RENDER_PARAM_FLIP_Y
+                        data: &mut flip_y as *mut c_int as *mut c_void,
+                    },
+                    MpvRenderParam {
+                        param_type: 0, // MPV_RENDER_PARAM_INVALID
+                        data: std::ptr::null_mut(),
+                    },
+                ];
+
+                unsafe {
+                    let _ = CGLLockContext(cgl_ctx);
+                    let _ = CGLSetCurrentContext(cgl_ctx);
+                    let _ = (api.render_context_render)(render_ctx, render_params.as_mut_ptr());
+                    let _ = CGLFlushDrawable(cgl_ctx);
+                    let _ = CGLUnlockContext(cgl_ctx);
+                }
+            }
+        }
+
+        unsafe {
+            let _ = CGLLockContext(cgl_ctx);
+            let _ = CGLSetCurrentContext(cgl_ctx);
+            (api.render_context_set_update_callback)(render_ctx, None, std::ptr::null_mut());
+            (api.render_context_free)(render_ctx);
+            let _ = CGLSetCurrentContext(std::ptr::null_mut());
+            let _ = CGLUnlockContext(cgl_ctx);
+        }
+        done_in_thread.store(true, Ordering::SeqCst);
+    });
+
+    if spawned.is_err() {
+        gl_render_done.store(true, Ordering::SeqCst);
+    }
 }
 
 fn refresh_tracks(api: &LibMpvApi, ctx: *mut c_void, state: &Mutex<MpvTelemetryState>) {
@@ -975,38 +1347,77 @@ fn update_property_state(
     }
 }
 
-fn locate_libmpv_dll(app: &AppHandle) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+pub(crate) fn locate_libmpv_library(app: Option<&AppHandle>) -> Option<PathBuf> {
+    #[cfg(windows)]
+    const NAMES: &[&str] = &["libmpv-2.dll", "mpv-2.dll"];
+    #[cfg(target_os = "macos")]
+    const NAMES: &[&str] = &["libmpv.2.dylib", "libmpv.dylib"];
+    #[cfg(not(any(windows, target_os = "macos")))]
+    const NAMES: &[&str] = &["libmpv.so.2", "libmpv.so"];
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("libmpv-2.dll"));
-            candidates.push(dir.join("resources").join("libmpv-2.dll"));
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = dir.parent() {
+                // Standard macOS .app bundle layout: Lumina.app/Contents/{Frameworks,Resources}
+                search_dirs.push(contents_dir.join("Frameworks"));
+                search_dirs.push(contents_dir.join("Resources"));
+                search_dirs.push(contents_dir.join("Resources").join("resources"));
+            }
+            search_dirs.push(dir.to_path_buf());
+            search_dirs.push(dir.join("resources"));
+        }
+    }
+
+    if let Some(app_handle) = app {
+        use tauri::Manager;
+        if let Ok(res_dir) = app_handle.path().resource_dir() {
+            search_dirs.push(res_dir.clone());
+            search_dirs.push(res_dir.join("resources"));
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("libmpv-2.dll"));
-        candidates.push(cwd.join("resources").join("libmpv-2.dll"));
-        candidates.push(cwd.join("src-tauri").join("resources").join("libmpv-2.dll"));
+        search_dirs.push(cwd.clone());
+        search_dirs.push(cwd.join("resources"));
+        search_dirs.push(cwd.join("src-tauri").join("resources"));
     }
 
-    use tauri::Manager;
-    if let Ok(res_dir) = app.path().resource_dir() {
-        candidates.push(res_dir.join("libmpv-2.dll"));
-        candidates.push(res_dir.join("resources").join("libmpv-2.dll"));
+    #[cfg(target_os = "macos")]
+    {
+        // Apple Silicon Homebrew, Intel Homebrew, and MacPorts standard locations
+        search_dirs.push(PathBuf::from("/opt/homebrew/lib"));
+        search_dirs.push(PathBuf::from("/opt/homebrew/opt/mpv/lib"));
+        search_dirs.push(PathBuf::from("/usr/local/lib"));
+        search_dirs.push(PathBuf::from("/usr/local/opt/mpv/lib"));
+        search_dirs.push(PathBuf::from("/opt/local/lib"));
     }
 
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
+    for dir in search_dirs {
+        for name in NAMES {
+            let candidate = dir.join(name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
         }
     }
 
-    // Fallback to system PATH search if installed globally
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|p| p.join("libmpv-2.dll"))
-            .find(|p| p.exists())
+    let env_key = if cfg!(windows) {
+        "PATH"
+    } else if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+
+    std::env::var_os(env_key).and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            NAMES
+                .iter()
+                .map(|n| dir.join(n))
+                .find(|candidate| candidate.exists())
+        })
     })
 }

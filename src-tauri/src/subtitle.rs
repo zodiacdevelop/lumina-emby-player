@@ -105,7 +105,7 @@ impl SubtitleService {
         let mut results = Vec::new();
         let ua = server
             .map(|s| s.identity.resolve().3)
-            .unwrap_or_else(|| "LuminaPlayer v0.1.0".to_string());
+            .unwrap_or_else(|| concat!("LuminaPlayer v", env!("CARGO_PKG_VERSION")).to_string());
 
         // 1. Emby / Jellyfin Server Remote Subtitle Search (chi)
         if let Some(srv) = server {
@@ -190,7 +190,10 @@ impl SubtitleService {
                 .http()
                 .get("https://api.opensubtitles.com/api/v1/subtitles")
                 .header("Api-Key", os_key)
-                .header(USER_AGENT, "LuminaPlayer v0.1.0")
+                .header(
+                    USER_AGENT,
+                    concat!("LuminaPlayer v", env!("CARGO_PKG_VERSION")),
+                )
                 .query(&query_params)
                 .send()
                 .await
@@ -372,7 +375,10 @@ impl SubtitleService {
                     .http()
                     .post("https://api.opensubtitles.com/api/v1/download")
                     .header("Api-Key", os_key)
-                    .header(USER_AGENT, "LuminaPlayer v0.1.0")
+                    .header(
+                        USER_AGENT,
+                        concat!("LuminaPlayer v", env!("CARGO_PKG_VERSION")),
+                    )
                     .header(CONTENT_TYPE, "application/json")
                     .json(&serde_json::json!({ "file_id": file_id }))
                     .send()

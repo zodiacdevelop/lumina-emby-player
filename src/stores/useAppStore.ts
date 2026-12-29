@@ -40,6 +40,9 @@ export type SettingsTabId =
   | "about";
 
 let danmakuRequestSeq = 0;
+let dashboardRequestSeq = 0;
+let playbackLaunchSeq = 0;
+const VALID_SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
 export type ViewRoute =
   | { kind: "home" }
@@ -297,13 +300,87 @@ interface AppStoreState {
   ) => Promise<void>;
 }
 
+import {
+  IS_MACOS,
+  normalizeEmbyimgUrl,
+} from "../utils/platform";
+
+function normalizeLiveChannels(chs: LiveChannel[] | undefined): LiveChannel[] {
+  return (chs ?? []).map((ch) => ({
+    ...ch,
+    logoUrl: normalizeEmbyimgUrl(ch.logoUrl),
+  }));
+}
+
+function normalizeScrapedGroup(g: ScrapedMediaGroup): ScrapedMediaGroup {
+  return {
+    ...g,
+    posterUrl: normalizeEmbyimgUrl(g.posterUrl),
+    backdropUrl: normalizeEmbyimgUrl(g.backdropUrl),
+  };
+}
+
+function normalizeScrapedGroups(
+  groups: ScrapedMediaGroup[] | undefined
+): ScrapedMediaGroup[] {
+  return (groups ?? []).map(normalizeScrapedGroup);
+}
+
+let settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingProxyRefresh = false;
+let settingsFlushInFlight: Promise<void> | null = null;
+
+const DEBOUNCED_SETTING_KEYS = new Set<keyof PlayerSettings>([
+  "customProxyUrl",
+  "danmakuApiBaseUrl",
+  "danmakuAppId",
+  "danmakuAppSecret",
+  "opensubtitlesApiKey",
+  "assrtApiToken",
+  "tmdbApiKey",
+  "danmakuOpacity",
+  "danmakuFontSize",
+  "danmakuSpeed",
+]);
+
+async function flushPendingSettings(): Promise<void> {
+  if (settingsSaveTimer != null) {
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = null;
+    const shouldRefreshProxy = pendingProxyRefresh;
+    pendingProxyRefresh = false;
+    const latest = useAppStore.getState().settings;
+    const p = invoke("update_player_settings", { settings: latest })
+      .then(async () => {
+        if (shouldRefreshProxy) {
+          const proxyStatus = await invoke<ProxyStatusInfo>("get_proxy_status");
+          useAppStore.setState({ proxyStatus });
+        }
+      })
+      .catch((err) => {
+        useAppStore.getState().showToast(`保存设置失败: ${String(err)}`);
+      })
+      .finally(() => {
+        if (settingsFlushInFlight === p) {
+          settingsFlushInFlight = null;
+        }
+      });
+    settingsFlushInFlight = p;
+    await p;
+    return;
+  }
+  if (settingsFlushInFlight) {
+    await settingsFlushInFlight;
+  }
+}
+
 const DEFAULT_SETTINGS: PlayerSettings = {
   proxyMode: "system",
   customProxyUrl: "http://127.0.0.1:7897",
   hdrMode: "auto",
   audioExclusivePassthrough: false,
   audioNightMode: false,
-  hwdecMode: "d3d11va",
+  hwdecMode: IS_MACOS ? "videotoolbox" : "d3d11va",
   bufferSizeMb: 256,
   skipIntroMode: "button",
   holdSpeedMultiplier: 2.5,
@@ -403,11 +480,27 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         })),
       ]);
 
+      const normalizedSettings: PlayerSettings = {
+        ...DEFAULT_SETTINGS,
+        ...data.settings,
+        hwdecMode:
+          IS_MACOS &&
+          (data.settings.hwdecMode === "d3d11va" ||
+            data.settings.hwdecMode === "nvdec")
+            ? "videotoolbox"
+            : !IS_MACOS && data.settings.hwdecMode === "videotoolbox"
+            ? "d3d11va"
+            : data.settings.hwdecMode,
+      };
+
+      const normalizedChannels = normalizeLiveChannels(iptvData.channels);
+      const normalizedGroups = normalizeScrapedGroups(extData.groups);
+
       set({
         initialized: true,
         servers: data.servers,
         activeServerId: data.activeServerId ?? data.servers[0]?.id ?? null,
-        settings: { ...DEFAULT_SETTINGS, ...data.settings },
+        settings: normalizedSettings,
         proxyStatus: data.proxyStatus,
         seriesSkipRules: data.seriesSkipRules,
         localHistory: data.localHistory ?? [],
@@ -418,10 +511,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         monitorHdr: data.monitorHdr,
         cacheSizeBytes: data.cacheSizeBytes,
         liveSubscriptions: iptvData.subscriptions,
-        liveChannels: iptvData.channels,
+        liveChannels: normalizedChannels,
         liveGroups: iptvData.groups,
         externalSources: extData.sources,
-        scrapedGroups: extData.groups,
+        scrapedGroups: normalizedGroups,
         showAddServerModal: false,
       });
 
@@ -489,6 +582,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   requestWindowClose: async () => {
+    await flushPendingSettings();
     const behavior = get().settings.closeBehavior ?? "ask";
     if (behavior === "minimize_to_tray") {
       await get().hideToTray(false);
@@ -501,6 +595,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   hideToTray: async (rememberChoice) => {
     set({ showCloseConfirmModal: false });
+    await flushPendingSettings();
     try {
       const nextSettings = await invoke<PlayerSettings>("hide_to_tray", {
         rememberChoice,
@@ -513,11 +608,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   confirmQuitApp: async (rememberChoice) => {
     set({ showCloseConfirmModal: false });
+    await flushPendingSettings();
     await invoke("confirm_quit_app", { rememberChoice });
   },
 
   checkForUpdates: async (silent = false) => {
     if (get().updateChecking) return get().updateCheckResult;
+    await flushPendingSettings();
     set({ updateChecking: true });
     try {
       const res = await invoke<UpdateCheckResult>("check_github_update");
@@ -544,7 +641,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   applyGithubUpdate: async () => {
     const info = get().updateCheckResult;
     if (!info || !info.assetDownloadUrl || !info.assetName) {
-      get().showToast("未找到可用的 Windows 安装包资产，请前往 GitHub Release 页面手动下载");
+      get().showToast(
+        IS_MACOS
+          ? "当前 Release 暂未包含适配本机 Mac 架构的更新包，请前往 GitHub Release 查看"
+          : "未找到可用的 Windows 安装包资产，请前往 GitHub Release 页面手动下载"
+      );
+      return;
+    }
+    if (
+      !info.expectedSha256 ||
+      !VALID_SHA256_HEX_RE.test(info.expectedSha256.trim())
+    ) {
+      get().showToast(
+        "该版本缺少有效的 SHA-256 校验签名，请前往 Release 详情页核对下载"
+      );
       return;
     }
     if (get().updateApplying) return;
@@ -559,7 +669,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       },
     });
     try {
-      await invoke("download_and_apply_github_update", {
+      const outcome = await invoke<string>("download_and_apply_github_update", {
         request: {
           assetName: info.assetName,
           downloadUrl: info.assetDownloadUrl,
@@ -567,6 +677,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           installMode: info.installMode,
         },
       });
+      if (outcome === "mounted_dmg") {
+        set({ updateApplying: false, updateProgress: null });
+        get().showToast(
+          "已下载并打开 DMG 安装镜像，请在访达中将 Lumina 拖入 Applications 完成更新"
+        );
+      }
     } catch (err) {
       set({ updateApplying: false, updateProgress: null });
       get().showToast(`更新失败: ${String(err)}`);
@@ -576,6 +692,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setUpdateProgress: (progress) => set({ updateProgress: progress }),
 
   loginServer: async (payload) => {
+    await flushPendingSettings();
     const profile = await invoke<PublicServerProfile>("login_emby_server", {
       payload,
     });
@@ -625,6 +742,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   pingRoutes: async (serverId) => {
+    await flushPendingSettings();
     const res = await invoke<RoutePingResult[]>("ping_server_routes", {
       serverId,
     });
@@ -700,37 +818,87 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
 
+    const reqSeq = ++dashboardRequestSeq;
     set({ dashboardLoading: !cached, dashboardError: null });
     try {
       const data = await invoke<HomeDashboardData>("fetch_home_dashboard", {
         serverId,
       });
       set((s) => ({
-        dashboardLoading: false,
-        dashboardError: null,
+        ...(reqSeq === dashboardRequestSeq && s.activeServerId === serverId
+          ? { dashboardLoading: false, dashboardError: null }
+          : {}),
         dashboardByServer: { ...s.dashboardByServer, [serverId]: data },
       }));
     } catch (err) {
-      set({
-        dashboardLoading: false,
-        dashboardError: String(err),
-      });
+      if (reqSeq === dashboardRequestSeq && get().activeServerId === serverId) {
+        set({
+          dashboardLoading: false,
+          dashboardError: String(err),
+        });
+      }
     }
   },
 
   updateSettings: async (patch) => {
-    const merged = { ...get().settings, ...patch };
+    const prev = get().settings;
+    const proxyChanged =
+      ("proxyMode" in patch && patch.proxyMode !== prev.proxyMode) ||
+      ("customProxyUrl" in patch &&
+        patch.customProxyUrl !== prev.customProxyUrl);
+    if (proxyChanged) {
+      pendingProxyRefresh = true;
+    }
+
+    const merged = { ...prev, ...patch };
     set({ settings: merged });
-    try {
-      await invoke("update_player_settings", { settings: merged });
-      const proxyStatus = await invoke<ProxyStatusInfo>("get_proxy_status");
-      set({ proxyStatus });
-    } catch (err) {
-      get().showToast(`保存设置失败: ${String(err)}`);
+
+    const patchKeys = Object.keys(patch) as (keyof PlayerSettings)[];
+    const shouldDebounce =
+      patchKeys.length > 0 &&
+      patchKeys.every((k) => DEBOUNCED_SETTING_KEYS.has(k));
+
+    if (settingsSaveTimer != null) {
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+    }
+
+    const persistNow = () => {
+      const shouldRefreshProxy = pendingProxyRefresh;
+      pendingProxyRefresh = false;
+      const latest = get().settings;
+      const p = invoke("update_player_settings", { settings: latest })
+        .then(async () => {
+          if (shouldRefreshProxy) {
+            const proxyStatus =
+              await invoke<ProxyStatusInfo>("get_proxy_status");
+            set({ proxyStatus });
+          }
+        })
+        .catch((err) => {
+          get().showToast(`保存设置失败: ${String(err)}`);
+        })
+        .finally(() => {
+          if (settingsFlushInFlight === p) {
+            settingsFlushInFlight = null;
+          }
+        });
+      settingsFlushInFlight = p;
+      return p;
+    };
+
+    if (shouldDebounce) {
+      settingsSaveTimer = setTimeout(() => {
+        settingsSaveTimer = null;
+        void persistNow();
+      }, 180);
+    } else {
+      await persistNow();
     }
   },
 
   refreshProxyStatus: async () => {
+    await flushPendingSettings();
     try {
       const proxyStatus = await invoke<ProxyStatusInfo>("get_proxy_status");
       set({ proxyStatus });
@@ -764,6 +932,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   playMedia: async (item, options) => {
     const serverId = options?.serverIdOverride ?? get().activeServerId;
     if (!serverId) return;
+    await flushPendingSettings();
 
     try {
       // If user quick-plays a Series card directly from Home/Library/Search, resolve its target episode first!
@@ -793,6 +962,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         return;
       }
 
+      const launchSeq = ++playbackLaunchSeq;
       const prevPb = get().activePlayback;
       const inheritedSeasons =
         options?.seasons ??
@@ -820,6 +990,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         startFromBeginning: options?.startFromBeginning ?? false,
         overrideStartSec: options?.overrideStartSec ?? null,
       });
+      if (launchSeq !== playbackLaunchSeq) return;
 
       document.documentElement.setAttribute("data-playing", "true");
       useMpvStore
@@ -987,6 +1158,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   closePlayback: async () => {
+    ++playbackLaunchSeq;
     ++danmakuRequestSeq;
     const prevMode = get().activePlayback?.mode;
     const finalPos = useMpvStore.getState().telemetry?.timePos ?? null;
@@ -1041,6 +1213,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   // Standalone Local Video Playback
   // ==========================================================================
   openAndPlayLocalVideo: async (filePath, startFromBeginning = false) => {
+    await flushPendingSettings();
     try {
       let targetPath = filePath;
       if (!targetPath) {
@@ -1049,6 +1222,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         targetPath = picked;
       }
 
+      const launchSeq = ++playbackLaunchSeq;
       const launched = await invoke<LocalPlaybackLaunchResult>(
         "start_local_file_playback",
         {
@@ -1056,6 +1230,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           startFromBeginning,
         }
       );
+      if (launchSeq !== playbackLaunchSeq) return;
 
       const cleanTitle = launched.fileName.replace(/\.[^.]+$/, "");
       const syntheticItem = makeSyntheticMediaItem({
@@ -1205,12 +1380,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const res = await invoke<LiveTvStatePayload>("get_iptv_state");
     set({
       liveSubscriptions: res.subscriptions,
-      liveChannels: res.channels,
+      liveChannels: normalizeLiveChannels(res.channels),
       liveGroups: res.groups,
     });
   },
 
   addOrRefreshIptvSubscription: async (params) => {
+    await flushPendingSettings();
     const res = await invoke<LiveTvStatePayload>(
       "add_or_refresh_iptv_subscription",
       {
@@ -1221,12 +1397,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         epgUrl: params.epgUrl ?? null,
       }
     );
+    const channels = normalizeLiveChannels(res.channels);
     set({
       liveSubscriptions: res.subscriptions,
-      liveChannels: res.channels,
+      liveChannels: channels,
       liveGroups: res.groups,
     });
-    get().showToast(`直播源已更新，共 ${res.channels.length} 个聚合频道`);
+    get().showToast(`直播源已更新，共 ${channels.length} 个聚合频道`);
   },
 
   removeIptvSubscription: async (subscriptionId) => {
@@ -1235,7 +1412,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
     set({
       liveSubscriptions: res.subscriptions,
-      liveChannels: res.channels,
+      liveChannels: normalizeLiveChannels(res.channels),
       liveGroups: res.groups,
     });
     get().showToast("已移除直播订阅源");
@@ -1245,6 +1422,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const res = await invoke<LiveTvStatePayload>("toggle_iptv_favorite", {
       channelId,
     });
+    const channels = normalizeLiveChannels(res.channels);
     set((s) => {
       const updatedCurr =
         s.activePlayback?.mode === "live" && s.activePlayback.liveContext
@@ -1253,16 +1431,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               liveContext: {
                 ...s.activePlayback.liveContext,
                 channel:
-                  res.channels.find(
+                  channels.find(
                     (c) => c.id === s.activePlayback!.liveContext!.channel.id
                   ) ?? s.activePlayback.liveContext.channel,
-                channelList: res.channels,
+                channelList: channels,
               },
             }
           : s.activePlayback;
       return {
         liveSubscriptions: res.subscriptions,
-        liveChannels: res.channels,
+        liveChannels: channels,
         liveGroups: res.groups,
         activePlayback: updatedCurr,
       };
@@ -1273,13 +1451,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const res = await invoke<LiveTvStatePayload>("refresh_iptv_epg");
     set({
       liveSubscriptions: res.subscriptions,
-      liveChannels: res.channels,
+      liveChannels: normalizeLiveChannels(res.channels),
       liveGroups: res.groups,
     });
     get().showToast("已刷新电子节目单 (EPG)");
   },
 
   playLiveChannel: async (channel, sourceIndex = 0, channelList) => {
+    await flushPendingSettings();
     const safeIdx = Math.min(
       Math.max(0, sourceIndex),
       Math.max(0, channel.sources.length - 1)
@@ -1290,12 +1469,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
 
+    const launchSeq = ++playbackLaunchSeq;
     try {
       await invoke("start_live_channel_playback", {
         url: src.url,
         userAgent: src.userAgent ?? null,
         referrer: src.referrer ?? null,
       });
+      if (launchSeq !== playbackLaunchSeq) return;
 
       const syntheticItem = makeSyntheticMediaItem({
         id: `live_${channel.id}`,
@@ -1379,11 +1560,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     );
     set({
       externalSources: res.sources,
-      scrapedGroups: res.groups,
+      scrapedGroups: normalizeScrapedGroups(res.groups),
     });
   },
 
   addExternalSource: async (params) => {
+    await flushPendingSettings();
     set({ externalScanning: true });
     try {
       const res = await invoke<ExternalSourcesPayload>("add_external_source", {
@@ -1393,12 +1575,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         username: params.username ?? null,
         password: params.password ?? null,
       });
+      const groups = normalizeScrapedGroups(res.groups);
       set({
         externalSources: res.sources,
-        scrapedGroups: res.groups,
+        scrapedGroups: groups,
         externalScanning: false,
       });
-      const baseMsg = `已扫描并归类 ${res.groups.length} 部影视条目`;
+      const baseMsg = `已扫描并归类 ${groups.length} 部影视条目`;
       get().showToast(
         res.scanNotice ? `${baseMsg}（${res.scanNotice}）` : baseMsg
       );
@@ -1414,7 +1597,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
     set({
       externalSources: res.sources,
-      scrapedGroups: res.groups,
+      scrapedGroups: normalizeScrapedGroups(res.groups),
     });
     get().showToast("已移除外部存储源");
   },
@@ -1428,7 +1611,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       );
       set({
         externalSources: res.sources,
-        scrapedGroups: res.groups,
+        scrapedGroups: normalizeScrapedGroups(res.groups),
         externalScanning: false,
       });
       get().showToast(
@@ -1441,6 +1624,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   rescrapeExternalTmdb: async () => {
+    await flushPendingSettings();
     set({ externalScanning: true });
     try {
       const res = await invoke<ExternalSourcesPayload>(
@@ -1448,7 +1632,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       );
       set({
         externalSources: res.sources,
-        scrapedGroups: res.groups,
+        scrapedGroups: normalizeScrapedGroups(res.groups),
         externalScanning: false,
       });
       get().showToast("已完成 TMDB 海报墙刮削更新");
@@ -1459,6 +1643,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   playExternalMedia: async (groupId, episodeId, startFromBeginning = false) => {
+    await flushPendingSettings();
+    const launchSeq = ++playbackLaunchSeq;
     try {
       const launched = await invoke<ExternalPlaybackLaunchResult>(
         "start_external_source_playback",
@@ -1468,9 +1654,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           startFromBeginning,
         }
       );
+      if (launchSeq !== playbackLaunchSeq) return;
 
-      const { group, episode } = launched;
-      const isTv = group.mediaType === "tv" && group.episodes.length > 1;
+      const group = normalizeScrapedGroup(launched.group);
+      const { episode } = launched;
+      const isTv = group.mediaType === "tv";
 
       const syntheticItem = makeSyntheticMediaItem({
         id: episode.id,

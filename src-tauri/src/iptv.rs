@@ -145,6 +145,10 @@ impl IptvManager {
                 groups.push(ch.group.clone());
             }
             let mut enriched = ch.clone();
+            enriched.logo_url = enriched
+                .logo_url
+                .as_deref()
+                .map(crate::protocol::normalize_embyimg_url);
             enriched.is_favorite = favs.contains(&ch.id);
             enriched.epg = lookup_channel_epg(&enriched, &epg_map, now_sec);
             channels.push(enriched);
@@ -364,10 +368,10 @@ impl IptvManager {
                 .and_then(|t| t.get("Primary"))
                 .and_then(|v| v.as_str())
                 .map(|tag| {
-                    format!(
-                        "http://embyimg.localhost/{}/{}/Primary?maxWidth=240&tag={}",
+                    crate::protocol::embyimg_url(&format!(
+                        "{}/{}/Primary?maxWidth=240&tag={}",
                         server.id, item_id, tag
-                    )
+                    ))
                 });
             let (is_ipv6, is_lan) = classify_stream_host(&stream_url);
             out.push(LiveChannel {

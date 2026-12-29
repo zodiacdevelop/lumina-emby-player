@@ -154,9 +154,11 @@ export const App: React.FC = () => {
   // Global drag-and-drop video or M3U playlist onto main shell when player is closed
   useEffect(() => {
     if (hasActivePlayback) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWindow()
       .onDragDropEvent((event) => {
+        if (disposed) return;
         if (event.payload.type === "drop") {
           const paths = event.payload.paths;
           const videoFile = paths.find((p) => VIDEO_EXT_RE.test(p));
@@ -182,9 +184,14 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [hasActivePlayback]);
@@ -248,7 +255,7 @@ export const App: React.FC = () => {
       <CloseConfirmModal />
 
       {toast && (
-        <div className="glass-capsule fixed bottom-24 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2 text-xs font-medium text-zinc-100">
+        <div className="glass-capsule fixed bottom-24 left-1/2 z-[90] flex -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2 text-xs font-medium text-zinc-100">
           <span>{toast.message}</span>
           {toast.actionLabel && toast.onAction && (
             <button

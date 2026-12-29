@@ -2,6 +2,7 @@ import React from "react";
 import { X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useMpvStore } from "../../stores/useMpvStore";
+import { IS_MACOS } from "../../utils/platform";
 import { formatNetSpeed } from "../../types/emby";
 
 interface PlayerStatsPanelProps {
@@ -62,7 +63,9 @@ export const PlayerStatsPanel: React.FC<PlayerStatsPanelProps> = ({
         />
         <StatsLine
           label="硬解"
-          value={`${stats.hwdecCurrent || "SW"} (D3D11 gpu-next)`}
+          value={`${stats.hwdecCurrent || "SW"} (${
+            IS_MACOS ? "VideoToolbox · libmpv" : "D3D11 gpu-next"
+          })`}
         />
         <StatsLine
           label="音频"

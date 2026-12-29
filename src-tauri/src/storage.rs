@@ -70,7 +70,7 @@ impl ClientIdentityConfig {
                 self.custom_device
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Windows 11 PC".to_string()),
+                    .unwrap_or_else(|| default_platform_device_name().to_string()),
                 self.custom_version
                     .clone()
                     .filter(|s| !s.trim().is_empty())
@@ -78,15 +78,35 @@ impl ClientIdentityConfig {
                 self.custom_user_agent
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "LuminaPlayer/0.2.0 (Windows NT 10.0; Win64; x64)".to_string()),
+                    .unwrap_or_else(default_platform_lumina_ua),
             ),
             _ => (
                 "Lumina".to_string(),
-                "Windows 11 PC".to_string(),
+                default_platform_device_name().to_string(),
                 "0.2.0".to_string(),
-                "LuminaPlayer/0.2.0 (Windows NT 10.0; Win64; x64)".to_string(),
+                default_platform_lumina_ua(),
             ),
         }
+    }
+}
+
+fn default_platform_device_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Mac"
+    } else if cfg!(windows) {
+        "Windows 11 PC"
+    } else {
+        "Linux Desktop"
+    }
+}
+
+fn default_platform_lumina_ua() -> String {
+    if cfg!(target_os = "macos") {
+        "LuminaPlayer/0.2.0 (Macintosh; Mac OS X 15_2)".to_string()
+    } else if cfg!(windows) {
+        "LuminaPlayer/0.2.0 (Windows NT 10.0; Win64; x64)".to_string()
+    } else {
+        "LuminaPlayer/0.2.0 (X11; Linux x86_64)".to_string()
     }
 }
 
@@ -274,7 +294,11 @@ impl Default for PlayerSettings {
             hdr_mode: "auto".to_string(),
             audio_exclusive_passthrough: false,
             audio_night_mode: false,
-            hwdec_mode: "d3d11va".to_string(),
+            hwdec_mode: if cfg!(target_os = "macos") {
+                "videotoolbox".to_string()
+            } else {
+                "d3d11va".to_string()
+            },
             buffer_size_mb: 256,
             skip_intro_mode: "button".to_string(),
             hold_speed_multiplier: 2.5,
@@ -532,7 +556,7 @@ fn hydrate_runtime_secrets(cfg: &mut PersistedConfig) -> bool {
     let merge_one = |plain_slot: &mut Option<String>,
                      enc_slot: &Option<String>,
                      migrated: &mut bool| {
-        if plain_slot.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        if plain_slot.as_ref().is_some_and(|s| !s.trim().is_empty()) {
             *migrated = true;
         } else if let Some(enc) = enc_slot {
             if let Ok(dec) = dpapi_decrypt(enc) {
@@ -670,5 +694,506 @@ pub fn dpapi_decrypt(cipher_b64: &str) -> Result<String, String> {
         }
         let _ = LocalFree(out_blob.pbData as *mut core::ffi::c_void);
         String::from_utf8(decrypted).map_err(|e| format!("UTF-8 token error: {e}"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn dpapi_encrypt(plain: &str) -> Result<String, String> {
+    let key = unix_vault_master_key()?;
+    let nonce = generate_vault_nonce_16();
+    Ok(seal_with_master_key(&key, &nonce, plain.as_bytes()))
+}
+
+#[cfg(not(windows))]
+pub fn dpapi_decrypt(cipher_b64: &str) -> Result<String, String> {
+    let key = unix_vault_master_key()?;
+    let bytes = open_with_master_key(&key, cipher_b64)?;
+    String::from_utf8(bytes).map_err(|e| format!("UTF-8 token error: {e}"))
+}
+
+#[cfg(not(windows))]
+fn generate_vault_nonce_16() -> [u8; 16] {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    *Uuid::new_v4().as_bytes()
+}
+
+#[cfg(not(windows))]
+fn generate_vault_key_32() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(Uuid::new_v4().as_bytes());
+    h.update(Uuid::new_v4().as_bytes());
+    let digest = h.finalize();
+    buf.copy_from_slice(&digest);
+    buf
+}
+
+#[cfg(not(windows))]
+fn unix_vault_master_key() -> Result<[u8; 32], String> {
+    use parking_lot::Mutex;
+    static MASTER_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+    let mut guard = MASTER_KEY.lock();
+    if let Some(k) = *guard {
+        return Ok(k);
+    }
+
+    let resolved = load_or_create_unix_master_key()?;
+    *guard = Some(resolved);
+    Ok(resolved)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_keychain {
+    use std::ffi::{c_char, c_void};
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
+    const ERR_SEC_USER_CANCELED: i32 = -128;
+
+    #[repr(C)]
+    struct CfCallbackTable([u8; 0]);
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: CfCallbackTable;
+        static kCFTypeDictionaryValueCallBacks: CfCallbackTable;
+
+        fn CFDictionaryCreateMutable(
+            allocator: *const c_void,
+            capacity: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *mut c_void;
+        fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFDataCreate(alloc: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+        fn CFDataGetLength(the_data: *const c_void) -> isize;
+        fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        static kSecClass: *const c_void;
+        static kSecClassGenericPassword: *const c_void;
+        static kSecAttrService: *const c_void;
+        static kSecAttrAccount: *const c_void;
+        static kSecAttrLabel: *const c_void;
+        static kSecValueData: *const c_void;
+        static kSecReturnData: *const c_void;
+        static kSecMatchLimit: *const c_void;
+        static kSecMatchLimitOne: *const c_void;
+
+        fn SecItemCopyMatching(query: *const c_void, result: *mut *const c_void) -> i32;
+        fn SecItemAdd(attributes: *const c_void, result: *mut *const c_void) -> i32;
+    }
+
+    pub enum KeychainLookup {
+        Found([u8; 32]),
+        NotFound,
+        UserCanceled,
+        HeadlessOrLocked,
+    }
+
+    pub unsafe fn query_master_key() -> KeychainLookup {
+        let dict = CFDictionaryCreateMutable(
+            std::ptr::null(),
+            6,
+            std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+            std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+        );
+        if dict.is_null() {
+            return KeychainLookup::HeadlessOrLocked;
+        }
+
+        let service = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"com.lumina.embyplayer".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let account = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"master-vault-key".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if service.is_null() || account.is_null() {
+            if !account.is_null() {
+                CFRelease(account);
+            }
+            if !service.is_null() {
+                CFRelease(service);
+            }
+            CFRelease(dict);
+            return KeychainLookup::HeadlessOrLocked;
+        }
+
+        CFDictionarySetValue(dict, kSecClass, kSecClassGenericPassword);
+        CFDictionarySetValue(dict, kSecAttrService, service);
+        CFDictionarySetValue(dict, kSecAttrAccount, account);
+        CFDictionarySetValue(dict, kSecReturnData, kCFBooleanTrue);
+        CFDictionarySetValue(dict, kSecMatchLimit, kSecMatchLimitOne);
+
+        let mut data_ref: *const c_void = std::ptr::null();
+        let status = SecItemCopyMatching(dict, &mut data_ref);
+
+        CFRelease(account);
+        CFRelease(service);
+        CFRelease(dict);
+
+        match status {
+            ERR_SEC_SUCCESS if !data_ref.is_null() => {
+                let len = CFDataGetLength(data_ref);
+                let ptr = CFDataGetBytePtr(data_ref);
+                let parsed = if !ptr.is_null() && len >= 0 {
+                    let slice = std::slice::from_raw_parts(ptr, len as usize);
+                    if slice.len() == 32 {
+                        let mut k = [0u8; 32];
+                        k.copy_from_slice(slice);
+                        Some(k)
+                    } else if let Ok(txt) = std::str::from_utf8(slice) {
+                        hex::decode(txt.trim()).ok().and_then(|v| {
+                            if v.len() == 32 {
+                                let mut k = [0u8; 32];
+                                k.copy_from_slice(&v);
+                                Some(k)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                CFRelease(data_ref);
+                match parsed {
+                    Some(k) => KeychainLookup::Found(k),
+                    None => KeychainLookup::HeadlessOrLocked,
+                }
+            }
+            ERR_SEC_ITEM_NOT_FOUND => KeychainLookup::NotFound,
+            ERR_SEC_USER_CANCELED => KeychainLookup::UserCanceled,
+            _ => KeychainLookup::HeadlessOrLocked,
+        }
+    }
+
+    /// Non-destructive Keychain insert (`SecItemAdd` NEVER overwrites an existing Keychain entry).
+    pub unsafe fn insert_master_key_if_absent(fresh: &[u8; 32]) -> Result<[u8; 32], i32> {
+        let dict = CFDictionaryCreateMutable(
+            std::ptr::null(),
+            6,
+            std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+            std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+        );
+        if dict.is_null() {
+            return Err(-1);
+        }
+
+        let service = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"com.lumina.embyplayer".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let account = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"master-vault-key".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let label = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"Lumina Emby Player Secret Vault".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let hex_bytes = hex::encode(fresh);
+        let value_data = CFDataCreate(
+            std::ptr::null(),
+            hex_bytes.as_ptr(),
+            hex_bytes.len() as isize,
+        );
+        if service.is_null() || account.is_null() || label.is_null() || value_data.is_null() {
+            if !value_data.is_null() {
+                CFRelease(value_data);
+            }
+            if !label.is_null() {
+                CFRelease(label);
+            }
+            if !account.is_null() {
+                CFRelease(account);
+            }
+            if !service.is_null() {
+                CFRelease(service);
+            }
+            CFRelease(dict);
+            return Err(-1);
+        }
+
+        CFDictionarySetValue(dict, kSecClass, kSecClassGenericPassword);
+        CFDictionarySetValue(dict, kSecAttrService, service);
+        CFDictionarySetValue(dict, kSecAttrAccount, account);
+        CFDictionarySetValue(dict, kSecAttrLabel, label);
+        CFDictionarySetValue(dict, kSecValueData, value_data);
+
+        let status = SecItemAdd(dict, std::ptr::null_mut());
+
+        CFRelease(value_data);
+        CFRelease(label);
+        CFRelease(account);
+        CFRelease(service);
+        CFRelease(dict);
+
+        if status == ERR_SEC_SUCCESS {
+            Ok(*fresh)
+        } else if status == ERR_SEC_DUPLICATE_ITEM {
+            if let KeychainLookup::Found(existing) = query_master_key() {
+                Ok(existing)
+            } else {
+                Err(status)
+            }
+        } else {
+            Err(status)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn load_or_create_unix_master_key() -> Result<[u8; 32], String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let vault_dir = if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("com.lumina.embyplayer")
+    } else {
+        home.join(".config").join("com.lumina.embyplayer")
+    };
+    let _ = fs::create_dir_all(&vault_dir);
+    let key_file = vault_dir.join(".vault_key");
+
+    let existing_file_key: Option<[u8; 32]> = fs::read_to_string(&key_file)
+        .ok()
+        .and_then(|raw| hex::decode(raw.trim()).ok())
+        .and_then(|bytes| {
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                Some(key)
+            } else {
+                None
+            }
+        });
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use macos_keychain::{insert_master_key_if_absent, query_master_key, KeychainLookup};
+        match query_master_key() {
+            KeychainLookup::Found(k) => return Ok(k),
+            KeychainLookup::NotFound => {
+                // Migrate any pre-existing `.vault_key` into Keychain without clobbering saved credentials
+                let candidate = existing_file_key.unwrap_or_else(generate_vault_key_32);
+                if let Ok(saved) = insert_master_key_if_absent(&candidate) {
+                    return Ok(saved);
+                }
+            }
+            KeychainLookup::UserCanceled => {
+                return Err("已拒绝 macOS 钥匙串访问授权，无法解密已保存的服务器凭证".to_string());
+            }
+            KeychainLookup::HeadlessOrLocked => {
+                // Fall through to 0600 file vault ONLY for headless CI runners without a GUI Keychain session
+            }
+        }
+    }
+
+    if let Some(existing) = existing_file_key {
+        return Ok(existing);
+    }
+
+    let fresh = generate_vault_key_32();
+    let hex_data = hex::encode(fresh);
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        let mut f = opts
+            .open(&key_file)
+            .map_err(|e| format!("Failed to create 0600 local vault key: {e}"))?;
+        let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
+        f.write_all(hex_data.as_bytes())
+            .map_err(|e| format!("Failed to write local vault key: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&key_file, hex_data)
+            .map_err(|e| format!("Failed to persist local vault key: {e}"))?;
+    }
+
+    Ok(fresh)
+}
+
+#[cfg(any(not(windows), test))]
+fn seal_with_master_key(master_key: &[u8; 32], nonce: &[u8; 16], plain: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let enc_key: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(master_key);
+        h.update(b"lumina-vault-enc-v1");
+        h.update(nonce);
+        h.finalize().into()
+    };
+    let mac_key: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(master_key);
+        h.update(b"lumina-vault-mac-v1");
+        h.finalize().into()
+    };
+
+    let mut ciphertext = Vec::with_capacity(plain.len());
+    for (block_idx, chunk) in plain.chunks(32).enumerate() {
+        let mut h = Sha256::new();
+        h.update(enc_key);
+        h.update(nonce);
+        h.update((block_idx as u64).to_le_bytes());
+        let stream_block: [u8; 32] = h.finalize().into();
+        for (i, &b) in chunk.iter().enumerate() {
+            ciphertext.push(b ^ stream_block[i]);
+        }
+    }
+
+    let tag = hmac_sha256_tag(&mac_key, &[b"v1", nonce.as_slice(), &ciphertext]);
+    let mut payload = Vec::with_capacity(16 + 32 + ciphertext.len());
+    payload.extend_from_slice(nonce);
+    payload.extend_from_slice(&tag);
+    payload.extend_from_slice(&ciphertext);
+
+    format!("v1:{}", BASE64.encode(payload))
+}
+
+#[cfg(any(not(windows), test))]
+fn open_with_master_key(
+    master_key: &[u8; 32],
+    sealed: &str,
+) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+
+    let b64_part = sealed
+        .trim()
+        .strip_prefix("v1:")
+        .ok_or_else(|| "Unsupported vault token version".to_string())?;
+    let raw = BASE64
+        .decode(b64_part)
+        .map_err(|e| format!("Vault base64 error: {e}"))?;
+    if raw.len() < 48 {
+        return Err("Vault ciphertext truncated".to_string());
+    }
+
+    let nonce: [u8; 16] = raw[..16].try_into().unwrap();
+    let expected_tag = &raw[16..48];
+    let ciphertext = &raw[48..];
+
+    let mac_key: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(master_key);
+        h.update(b"lumina-vault-mac-v1");
+        h.finalize().into()
+    };
+    let actual_tag = hmac_sha256_tag(&mac_key, &[b"v1", nonce.as_slice(), ciphertext]);
+
+    let mut diff = 0u8;
+    for (a, b) in actual_tag.iter().zip(expected_tag.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err("Vault authentication tag mismatch".to_string());
+    }
+
+    let enc_key: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(master_key);
+        h.update(b"lumina-vault-enc-v1");
+        h.update(nonce);
+        h.finalize().into()
+    };
+
+    let mut plain = Vec::with_capacity(ciphertext.len());
+    for (block_idx, chunk) in ciphertext.chunks(32).enumerate() {
+        let mut h = Sha256::new();
+        h.update(enc_key);
+        h.update(nonce);
+        h.update((block_idx as u64).to_le_bytes());
+        let stream_block: [u8; 32] = h.finalize().into();
+        for (i, &b) in chunk.iter().enumerate() {
+            plain.push(b ^ stream_block[i]);
+        }
+    }
+    Ok(plain)
+}
+
+#[cfg(any(not(windows), test))]
+fn hmac_sha256_tag(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for (i, &k) in key.iter().enumerate() {
+        ipad[i] ^= k;
+        opad[i] ^= k;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    for p in parts {
+        inner.update(p);
+    }
+    let inner_hash: [u8; 32] = inner.finalize().into();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vault_authenticated_cipher_roundtrip_and_tamper_rejection() {
+        let key = [0x42u8; 32];
+        let nonce = [0x19u8; 16];
+        let secret = "emby_secret_access_token_9876543210_中文密钥";
+        let sealed = seal_with_master_key(&key, &nonce, secret.as_bytes());
+        assert!(sealed.starts_with("v1:"));
+
+        let opened = open_with_master_key(&key, &sealed).expect("valid vault token");
+        assert_eq!(String::from_utf8(opened).unwrap(), secret);
+
+        // Tampering with wrong key must fail constant-time HMAC check
+        let wrong_key = [0x43u8; 32];
+        assert!(open_with_master_key(&wrong_key, &sealed).is_err());
     }
 }

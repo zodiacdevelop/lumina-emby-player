@@ -655,7 +655,7 @@ impl EmbyClient {
             ("Fields", CARD_FIELDS.to_string()),
             ("EnableImageTypes", "Primary,Backdrop,Logo,Thumb".to_string()),
             ("StartIndex", params.start_index.to_string()),
-            ("Limit", params.limit.max(1).min(200).to_string()),
+            ("Limit", params.limit.clamp(1, 200).to_string()),
             (
                 "SortBy",
                 params
@@ -1001,6 +1001,7 @@ impl EmbyClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn report_progress(
         &self,
         server: &EmbyServerProfile,

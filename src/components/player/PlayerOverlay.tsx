@@ -45,6 +45,11 @@ import {
   formatNetSpeed,
 } from "../../types/emby";
 import {
+  IS_MACOS,
+  REVEAL_IN_FILE_MANAGER_LABEL,
+  handlePlatformWindowDragMouseDown,
+} from "../../utils/platform";
+import {
   formatShortcutDisplay,
   isBaseKeyReleaseForBinding,
   matchesShortcut,
@@ -368,7 +373,9 @@ export const PlayerOverlay: React.FC = () => {
   const normalSpeedBeforeHoldRef = useRef<number>(1.0);
   const lastMouseScreenPosRef = useRef<{ x: number; y: number } | null>(null);
   const holdingFastRef = useRef<boolean>(false);
+  const holdKeyCodeRef = useRef<string | null>(null);
   const suppressMouseWakeUntilRef = useRef<number>(0);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   // Hover lock refs so control bar NEVER auto-hides while cursor rests inside controls/drawers/menu
   const pointerInControlsRef = useRef<boolean>(false);
@@ -376,6 +383,19 @@ export const PlayerOverlay: React.FC = () => {
   drawerRef.current = drawer;
   const stageMenuOpenRef = useRef<boolean>(false);
   stageMenuOpenRef.current = stageMenu != null;
+
+  const syncLiveChromeHover = useCallback((): boolean => {
+    if (!pointerInControlsRef.current) return false;
+    if (
+      typeof document !== "undefined" &&
+      !stageMenuOpenRef.current &&
+      !document.querySelector("[data-player-chrome='true']:hover")
+    ) {
+      pointerInControlsRef.current = false;
+      return false;
+    }
+    return true;
+  }, []);
 
   const fallbackDurationSec =
     activePlayback?.session.durationSec &&
@@ -420,7 +440,7 @@ export const PlayerOverlay: React.FC = () => {
       hideTimerRef.current = null;
     }
     if (
-      pointerInControlsRef.current ||
+      syncLiveChromeHover() ||
       drawerRef.current != null ||
       stageMenuOpenRef.current
     ) {
@@ -429,14 +449,14 @@ export const PlayerOverlay: React.FC = () => {
     hideTimerRef.current = window.setTimeout(() => {
       hideTimerRef.current = null;
       if (
-        !pointerInControlsRef.current &&
+        !syncLiveChromeHover() &&
         !drawerRef.current &&
         !stageMenuOpenRef.current
       ) {
         setHudVisible(false);
       }
     }, 2600);
-  }, []);
+  }, [syncLiveChromeHover]);
 
   const wakeHud = useCallback(() => {
     setHudVisible(true);
@@ -465,7 +485,7 @@ export const PlayerOverlay: React.FC = () => {
       lastMouseScreenPosRef.current = { x: e.screenX, y: e.screenY };
       if (holdingFastRef.current) return;
       if (performance.now() < suppressMouseWakeUntilRef.current) return;
-      if (pointerInControlsRef.current) {
+      if (syncLiveChromeHover()) {
         setHudVisible(true);
         return;
       }
@@ -474,24 +494,86 @@ export const PlayerOverlay: React.FC = () => {
       if (dist < 6) return;
       wakeHud();
     },
-    [wakeHud]
+    [syncLiveChromeHover, wakeHud]
   );
 
   useEffect(() => {
-    const unlistenProm = listen<boolean>("fullscreen-changed", (ev) => {
-      setIsFullscreen(ev.payload);
+    let disposed = false;
+    const appWin = getCurrentWindow();
+    const unlistenFsProm = listen<boolean>("fullscreen-changed", (ev) => {
+      if (!disposed) setIsFullscreen(ev.payload);
     });
+    let unlistenResize: (() => void) | undefined;
+    let settleTimerA: number | undefined;
+    let settleTimerB: number | undefined;
+
+    if (IS_MACOS) {
+      const syncNativeFs = () => {
+        if (disposed) return;
+        void appWin
+          .isFullscreen()
+          .then((fs) => {
+            if (!disposed) setIsFullscreen(fs);
+          })
+          .catch(() => {});
+      };
+      void appWin
+        .onResized(() => {
+          if (disposed) return;
+          syncNativeFs();
+          if (settleTimerA != null) window.clearTimeout(settleTimerA);
+          if (settleTimerB != null) window.clearTimeout(settleTimerB);
+          settleTimerA = window.setTimeout(syncNativeFs, 260);
+          settleTimerB = window.setTimeout(syncNativeFs, 720);
+        })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenResize = fn;
+          }
+        });
+    }
+
     return () => {
-      void unlistenProm.then((fn) => fn());
+      disposed = true;
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+      void unlistenFsProm.then((fn) => fn());
+      if (unlistenResize) unlistenResize();
+      if (settleTimerA != null) window.clearTimeout(settleTimerA);
+      if (settleTimerB != null) window.clearTimeout(settleTimerB);
     };
   }, []);
 
   useEffect(() => {
+    if (singleClickTimerRef.current != null) {
+      window.clearTimeout(singleClickTimerRef.current);
+      singleClickTimerRef.current = null;
+    }
+    if (holdTimerRef.current != null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    holdingFastRef.current = false;
+    holdKeyCodeRef.current = null;
+    setHoldingFastSpeed(false);
+
     if (!activePlayback) {
       setIsFullscreen(false);
       setStageMenu(null);
+      setDrawer(null);
       pointerInControlsRef.current = false;
       return;
+    }
+    if (activePlayback.mode === "live") {
+      setDrawer((prev) =>
+        prev === "subtitles" || prev === "danmaku" || prev === "source"
+          ? null
+          : prev
+      );
     }
     setAspectMode("auto");
     setStageMenu(null);
@@ -499,16 +581,29 @@ export const PlayerOverlay: React.FC = () => {
       .then((fs) => setIsFullscreen(fs))
       .catch(() => {});
     wakeHud();
-  }, [activePlayback?.item.Id, !!activePlayback]);
+  }, [
+    activePlayback?.item.Id,
+    activePlayback?.mode,
+    activePlayback?.session.mediaSourceId,
+    !!activePlayback,
+  ]);
 
   useEffect(() => {
+    syncLiveChromeHover();
     if (!drawer && !stageMenu) {
       scheduleHudAutoHide();
     } else if (hideTimerRef.current) {
       window.clearTimeout(hideTimerRef.current);
       hideTimerRef.current = null;
     }
-  }, [drawer, stageMenu, scheduleHudAutoHide]);
+  }, [
+    drawer,
+    stageMenu,
+    showStatsHud,
+    isFullscreen,
+    syncLiveChromeHover,
+    scheduleHudAutoHide,
+  ]);
 
   const isLiveMode = activePlayback?.mode === "live";
   const liveCtx = activePlayback?.liveContext ?? null;
@@ -625,9 +720,11 @@ export const PlayerOverlay: React.FC = () => {
 
   useEffect(() => {
     if (!activePlayback) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWindow()
       .onDragDropEvent((event) => {
+        if (disposed) return;
         if (event.payload.type === "drop") {
           const paths = event.payload.paths;
           const subFile = paths.find((p) =>
@@ -652,9 +749,14 @@ export const PlayerOverlay: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [activePlayback?.item.Id, openAndPlayLocalVideo, showToast]);
@@ -723,8 +825,18 @@ export const PlayerOverlay: React.FC = () => {
     if (!activePlayback) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (useAppStore.getState().showCloseConfirmModal) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
 
       const liveSt = useMpvStore.getState().telemetry;
       const liveTime = liveSt?.timePos ?? 0;
@@ -818,6 +930,7 @@ export const PlayerOverlay: React.FC = () => {
         e.preventDefault();
         suppressMouseWakeUntilRef.current = performance.now() + 350;
         if (e.repeat) return;
+        holdKeyCodeRef.current = e.code || null;
         normalSpeedBeforeHoldRef.current = liveSpeed;
         holdTimerRef.current = window.setTimeout(() => {
           holdTimerRef.current = null;
@@ -959,11 +1072,19 @@ export const PlayerOverlay: React.FC = () => {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      const releasedHoldKey =
+        isBaseKeyReleaseForBinding(e, bindings.seekForwardHold) ||
+        (holdKeyCodeRef.current != null && e.code === holdKeyCodeRef.current) ||
+        (IS_MACOS &&
+          e.key === "Meta" &&
+          Boolean(bindings.seekForwardHold?.includes("Ctrl")));
+
       if (
         !isLiveMode &&
-        isBaseKeyReleaseForBinding(e, bindings.seekForwardHold) &&
+        releasedHoldKey &&
         (holdTimerRef.current != null || holdingFastRef.current)
       ) {
+        holdKeyCodeRef.current = null;
         suppressMouseWakeUntilRef.current = performance.now() + 350;
         if (holdTimerRef.current != null) {
           window.clearTimeout(holdTimerRef.current);
@@ -984,11 +1105,28 @@ export const PlayerOverlay: React.FC = () => {
       }
     };
 
+    const onWindowBlur = () => {
+      holdKeyCodeRef.current = null;
+      if (holdTimerRef.current != null) {
+        window.clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      if (holdingFastRef.current) {
+        holdingFastRef.current = false;
+        setHoldingFastSpeed(false);
+        void invoke("mpv_set_speed", {
+          speed: normalSpeedBeforeHoldRef.current || 1.0,
+        });
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
     };
   }, [
     activePlayback,
@@ -1013,6 +1151,26 @@ export const PlayerOverlay: React.FC = () => {
     updateSettings,
   ]);
 
+  const wheelVolumeAccumRef = useRef(0);
+  const chromeVisible =
+    Boolean(activePlayback) &&
+    (hudVisible || !!drawer || !!stageMenu) &&
+    !(isFullscreen && holdingFastSpeed && !drawer && !stageMenu);
+
+  // Sync native macOS Traffic Lights visibility with HUD auto-hide during windowed playback
+  // (Declared unconditionally BEFORE early return to strictly satisfy React 19 Rules of Hooks!)
+  useEffect(() => {
+    if (!IS_MACOS || !activePlayback) return;
+    void invoke("set_player_chrome_visible", { visible: chromeVisible }).catch(
+      () => {}
+    );
+    return () => {
+      void invoke("set_player_chrome_visible", { visible: true }).catch(
+        () => {}
+      );
+    };
+  }, [chromeVisible, Boolean(activePlayback)]);
+
   if (!activePlayback) return null;
 
   const { item, session } = activePlayback;
@@ -1027,9 +1185,6 @@ export const PlayerOverlay: React.FC = () => {
       : item.Name;
 
   const speedBadgeText = `${Number(speed.toFixed(2))}×`;
-  const chromeVisible =
-    (hudVisible || !!drawer || !!stageMenu) &&
-    !(isFullscreen && holdingFastSpeed && !drawer && !stageMenu);
 
   const activePill: HudPillData | null = holdingFastSpeed
     ? { icon: "ff", label: `${settings.holdSpeedMultiplier}×` }
@@ -1170,7 +1325,7 @@ export const PlayerOverlay: React.FC = () => {
     if (activePlayback.mode === "local") {
       entries.push({
         id: "reveal_local",
-        label: "在资源管理器中显示文件",
+        label: REVEAL_IN_FILE_MANAGER_LABEL,
         icon: <FolderOpen className="h-3.5 w-3.5" />,
         onSelect: () => {
           void invoke("reveal_in_explorer", {
@@ -1226,9 +1381,23 @@ export const PlayerOverlay: React.FC = () => {
       }}
       onWheel={(e) => {
         if (drawer || stageMenu) return;
-        const delta = e.deltaY < 0 ? 5 : -5;
+        let stepDelta = 0;
+        if (e.deltaMode === 0 && Math.abs(e.deltaY) < 48) {
+          // Continuous high-frequency MacBook Magic Trackpad / Precision Touchpad scroll
+          wheelVolumeAccumRef.current += -e.deltaY * 0.32;
+          stepDelta = Math.trunc(wheelVolumeAccumRef.current);
+          if (stepDelta === 0) return;
+          wheelVolumeAccumRef.current -= stepDelta;
+        } else {
+          // Discrete notched mouse wheel
+          wheelVolumeAccumRef.current = 0;
+          stepDelta = e.deltaY < 0 ? 5 : -5;
+        }
         const liveVol = useMpvStore.getState().telemetry?.volume ?? volume;
-        const nextVol = Math.max(0, Math.min(150, Math.round(liveVol + delta)));
+        const nextVol = Math.max(
+          0,
+          Math.min(150, Math.round(liveVol + stepDelta))
+        );
         void invoke("mpv_set_volume", {
           volume: nextVol,
           muted: false,
@@ -1269,6 +1438,7 @@ export const PlayerOverlay: React.FC = () => {
 
       {showStatsHud && (
         <div
+          data-player-chrome="true"
           onMouseEnter={() => handleControlsHoverChange(true)}
           onMouseLeave={() => handleControlsHoverChange(false)}
         >
@@ -1281,6 +1451,7 @@ export const PlayerOverlay: React.FC = () => {
 
       {!isLiveMode && (
         <div
+          data-player-chrome="true"
           onMouseEnter={() => handleControlsHoverChange(true)}
           onMouseLeave={() => handleControlsHoverChange(false)}
         >
@@ -1299,28 +1470,39 @@ export const PlayerOverlay: React.FC = () => {
 
       {/* Top Header Bar (hover-locked so fullscreen cursor on top bar never auto-hides!) */}
       <div
+        data-player-chrome="true"
         onMouseEnter={() => handleControlsHoverChange(true)}
         onMouseLeave={() => handleControlsHoverChange(false)}
         onClick={(e) => e.stopPropagation()}
-        onDoubleClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          if (IS_MACOS) return;
+          if (
+            !isFullscreen &&
+            !(e.target as HTMLElement).closest("button")
+          ) {
+            void appWin.toggleMaximize();
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
         }}
         onMouseDown={(e) => {
-          if (
-            !isFullscreen &&
-            e.button === 0 &&
-            !(e.target as HTMLElement).closest("button")
-          ) {
-            if (e.detail === 2) {
-              void appWin.toggleMaximize();
-            } else {
-              void appWin.startDragging();
-            }
+          if (dragCleanupRef.current) {
+            dragCleanupRef.current();
+            dragCleanupRef.current = null;
           }
+          handlePlatformWindowDragMouseDown(e, {
+            isFullscreen,
+            onCleanupRegister: (fn) => {
+              dragCleanupRef.current = fn;
+            },
+          });
         }}
-        className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/75 via-black/30 to-transparent px-6 pt-3.5 pb-10 transition-opacity duration-250 ${
+        className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/75 via-black/30 to-transparent pt-3.5 pb-10 pr-6 transition-opacity duration-250 ${
+          IS_MACOS && !isFullscreen ? "pl-[84px]" : "pl-6"
+        } ${
           chromeVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
@@ -1365,6 +1547,16 @@ export const PlayerOverlay: React.FC = () => {
               <Minimize className="h-3.5 w-3.5" />
               <span>退出全屏</span>
             </button>
+          ) : IS_MACOS ? (
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              className="flex h-7.5 items-center gap-1.5 rounded-full bg-white/10 px-3 text-xs font-medium text-zinc-200 backdrop-blur-md transition-colors hover:bg-white/20 hover:text-white"
+              title="进入全屏"
+            >
+              <Maximize className="h-3.5 w-3.5" />
+              <span>全屏</span>
+            </button>
           ) : (
             <div className="ml-1 flex items-center rounded-full border border-white/[0.08] bg-black/35 p-0.5 backdrop-blur-md">
               <button
@@ -1395,6 +1587,7 @@ export const PlayerOverlay: React.FC = () => {
 
       {/* Bottom Floating Capsule Bar (hover-locked so fullscreen cursor in control bar never auto-hides!) */}
       <div
+        data-player-chrome="true"
         onMouseEnter={() => handleControlsHoverChange(true)}
         onMouseLeave={() => handleControlsHoverChange(false)}
         onClick={(e) => e.stopPropagation()}
@@ -1489,7 +1682,7 @@ export const PlayerOverlay: React.FC = () => {
               <input
                 type="range"
                 min={0}
-                max={130}
+                max={150}
                 value={muted ? 0 : volume}
                 onChange={(e) =>
                   void invoke("mpv_set_volume", {
@@ -1746,6 +1939,7 @@ export const PlayerOverlay: React.FC = () => {
 
       {drawer && (
         <div
+          data-player-chrome="true"
           onMouseEnter={() => handleControlsHoverChange(true)}
           onMouseLeave={() => handleControlsHoverChange(false)}
         >

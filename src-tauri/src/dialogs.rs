@@ -1,4 +1,6 @@
+#[cfg(windows)]
 use libloading::Library;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::path::Path;
 
@@ -131,9 +133,13 @@ struct OpenFileNameW {
     flags_ex: u32,
 }
 
+#[cfg(windows)]
 const OFN_PATHMUSTEXIST: u32 = 0x00000800;
+#[cfg(windows)]
 const OFN_FILEMUSTEXIST: u32 = 0x00001000;
+#[cfg(windows)]
 const OFN_NOCHANGEDIR: u32 = 0x00000008;
+#[cfg(windows)]
 const OFN_EXPLORER: u32 = 0x00080000;
 
 #[cfg(windows)]
@@ -149,8 +155,11 @@ struct BrowseInfoW {
     i_image: i32,
 }
 
+#[cfg(windows)]
 const BIF_RETURNONLYFSDIRS: u32 = 0x00000001;
+#[cfg(windows)]
 const BIF_NEWDIALOGSTYLE: u32 = 0x00000040;
+#[cfg(windows)]
 const BIF_USENEWUI: u32 = BIF_NEWDIALOGSTYLE | 0x00000010;
 
 pub fn is_supported_video_path(path: &str) -> bool {
@@ -414,4 +423,229 @@ fn pick_folder_legacy_browse(owner_hwnd: isize, title: &str) -> Option<String> {
             Some(picked)
         }
     }
+}
+
+// ============================================================================
+// MACOS NATIVE FINDER NSOPENPANEL (COCOA MAIN-THREAD MODAL SHEET)
+// ============================================================================
+#[cfg(target_os = "macos")]
+mod macos_dialog {
+    use std::ffi::{c_char, c_void, CStr, CString};
+
+    type ObjcMsgSendRaw = unsafe extern "C" fn();
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_msgSend();
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {}
+
+    struct AutoreleasePool(*mut c_void);
+
+    impl AutoreleasePool {
+        fn new() -> Self {
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    objc_autoreleasePoolPop(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn cls(name: &CStr) -> *mut c_void {
+        objc_getClass(name.as_ptr())
+    }
+
+    unsafe fn sel(name: &CStr) -> *mut c_void {
+        sel_registerName(name.as_ptr())
+    }
+
+    unsafe fn msg_ptr0(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s)
+    }
+
+    unsafe fn msg_ptr_cstr(obj: *mut c_void, s: *mut c_void, a: *const c_char) -> *mut c_void {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s, a)
+    }
+
+    unsafe fn msg_void_i8(obj: *mut c_void, s: *mut c_void, a: i8) {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void, i8);
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s, a);
+    }
+
+    unsafe fn msg_void_ptr(obj: *mut c_void, s: *mut c_void, a: *mut c_void) {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s, a);
+    }
+
+    unsafe fn msg_bool_ptr(obj: *mut c_void, s: *mut c_void, a: *mut c_void) -> bool {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8;
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s, a) != 0
+    }
+
+    unsafe fn msg_isize0(obj: *mut c_void, s: *mut c_void) -> isize {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s)
+    }
+
+    unsafe fn make_nsstring(text: &str) -> *mut c_void {
+        let Ok(cstr) = CString::new(text) else {
+            return std::ptr::null_mut();
+        };
+        let ns_str_cls = cls(c"NSString");
+        if ns_str_cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        msg_ptr_cstr(ns_str_cls, sel(c"stringWithUTF8String:"), cstr.as_ptr())
+    }
+
+    pub unsafe fn run_ns_open_panel_on_main_thread(
+        title: &str,
+        choose_dirs: bool,
+        extensions: &[String],
+    ) -> Option<String> {
+        let _pool = AutoreleasePool::new();
+        let app_cls = cls(c"NSApplication");
+        if !app_cls.is_null() {
+            let shared_app = msg_ptr0(app_cls, sel(c"sharedApplication"));
+            if !shared_app.is_null() {
+                msg_void_i8(shared_app, sel(c"activateIgnoringOtherApps:"), 1);
+            }
+        }
+
+        let panel_cls = cls(c"NSOpenPanel");
+        if panel_cls.is_null() {
+            return None;
+        }
+        let panel = msg_ptr0(panel_cls, sel(c"openPanel"));
+        if panel.is_null() {
+            return None;
+        }
+
+        msg_void_i8(
+            panel,
+            sel(c"setCanChooseFiles:"),
+            if choose_dirs { 0 } else { 1 },
+        );
+        msg_void_i8(
+            panel,
+            sel(c"setCanChooseDirectories:"),
+            if choose_dirs { 1 } else { 0 },
+        );
+        msg_void_i8(panel, sel(c"setAllowsMultipleSelection:"), 0);
+        msg_void_i8(panel, sel(c"setResolvesAliases:"), 1);
+
+        let ns_title = make_nsstring(title);
+        if !ns_title.is_null() {
+            msg_void_ptr(panel, sel(c"setTitle:"), ns_title);
+            msg_void_ptr(panel, sel(c"setMessage:"), ns_title);
+        }
+
+        if !choose_dirs && !extensions.is_empty() {
+            let other_sel = sel(c"setAllowsOtherFileTypes:");
+            if msg_bool_ptr(panel, sel(c"respondsToSelector:"), other_sel) {
+                msg_void_i8(panel, other_sel, 1);
+            }
+            let arr_cls = cls(c"NSMutableArray");
+            let allow_sel = sel(c"setAllowedFileTypes:");
+            if !arr_cls.is_null() && msg_bool_ptr(panel, sel(c"respondsToSelector:"), allow_sel) {
+                let arr = msg_ptr0(arr_cls, sel(c"array"));
+                if !arr.is_null() {
+                    for ext in extensions {
+                        let ns_ext = make_nsstring(ext);
+                        if !ns_ext.is_null() {
+                            msg_void_ptr(arr, sel(c"addObject:"), ns_ext);
+                        }
+                    }
+                    msg_void_ptr(panel, allow_sel, arr);
+                }
+            }
+        }
+
+        let response = msg_isize0(panel, sel(c"runModal"));
+        if response != 1 {
+            return None;
+        }
+
+        let url = msg_ptr0(panel, sel(c"URL"));
+        if url.is_null() {
+            return None;
+        }
+        let ns_path = msg_ptr0(url, sel(c"path"));
+        if ns_path.is_null() {
+            return None;
+        }
+        let utf8_ptr = msg_ptr0(ns_path, sel(c"UTF8String")) as *const c_char;
+        if utf8_ptr.is_null() {
+            return None;
+        }
+        let picked = CStr::from_ptr(utf8_ptr)
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if picked.is_empty() {
+            None
+        } else {
+            Some(picked)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick_open_file_dialog(
+    _owner_hwnd: isize,
+    title: &str,
+    filter_pairs: &[(&str, &str)],
+) -> Option<String> {
+    let mut exts = Vec::new();
+    if let Some((_, first_pat)) = filter_pairs.first() {
+        for tok in first_pat.split(';') {
+            let clean = tok.trim().trim_start_matches("*.").trim_start_matches('.');
+            if !clean.is_empty() && clean != "*" {
+                exts.push(clean.to_ascii_lowercase());
+            }
+        }
+    }
+    unsafe { macos_dialog::run_ns_open_panel_on_main_thread(title, false, &exts) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick_folder_dialog(_owner_hwnd: isize, title: &str) -> Option<String> {
+    unsafe { macos_dialog::run_ns_open_panel_on_main_thread(title, true, &[]) }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn pick_open_file_dialog(
+    _owner_hwnd: isize,
+    _title: &str,
+    _filter_pairs: &[(&str, &str)],
+) -> Option<String> {
+    None
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn pick_folder_dialog(_owner_hwnd: isize, _title: &str) -> Option<String> {
+    None
 }

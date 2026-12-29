@@ -37,6 +37,7 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
     cursorIdx: 0,
   });
   const bulletsRef = useRef<ActiveBullet[]>([]);
+  const prevOffsetRef = useRef<number>(settings.danmakuOffsetSec);
   const stateRef = useRef({
     comments,
     paused,
@@ -54,10 +55,13 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
     );
   }, [comments]);
 
-  // Update timeline anchor smoothly; reset cursor on user seek (>1.5s jump)
+  // Update timeline anchor smoothly; reset cursor on user seek (>1.35s jump) or offset shift
   useEffect(() => {
     const prev = anchorRef.current;
     const now = performance.now();
+    const offsetChanged = prevOffsetRef.current !== settings.danmakuOffsetSec;
+    prevOffsetRef.current = settings.danmakuOffsetSec;
+
     const expected =
       prev.mediaTime +
       (paused ? 0 : ((now - prev.perfNow) / 1000) * playbackSpeed);
@@ -76,6 +80,12 @@ export const DanmakuCanvas: React.FC<DanmakuCanvasProps> = ({
     } else {
       anchorRef.current.mediaTime = timePos;
       anchorRef.current.perfNow = now;
+      if (offsetChanged) {
+        anchorRef.current.cursorIdx = findCommentIndex(
+          comments,
+          timePos - settings.danmakuOffsetSec
+        );
+      }
     }
   }, [timePos, paused, playbackSpeed, comments, settings.danmakuOffsetSec]);
 

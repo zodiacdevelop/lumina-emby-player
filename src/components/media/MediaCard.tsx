@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
@@ -52,6 +52,16 @@ export const MediaCard: React.FC<MediaCardProps> = ({
         resolvePosterUrl(serverId, item, 460)
       : resolvePosterUrl(serverId, item, 460) ??
         resolveBackdropUrl(serverId, item, 640);
+
+  useEffect(() => {
+    setPlayedOverride(null);
+    setFavOverride(null);
+  }, [item.Id, item.UserData?.Played, item.UserData?.IsFavorite]);
+
+  useEffect(() => {
+    setImgError(false);
+    setImgLoaded(false);
+  }, [imgUrl]);
 
   const progressPct = (() => {
     if (playedOverride === false) return 0;

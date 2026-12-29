@@ -27,13 +27,15 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   libraryName,
   favoritesOnly = false,
 }) => {
-  const { activeServerId, navigate, playMedia } = useAppStore(
-    useShallow((s) => ({
-      activeServerId: s.activeServerId,
-      navigate: s.navigate,
-      playMedia: s.playMedia,
-    }))
-  );
+  const { activeServerId, playbackClosedVersion, navigate, playMedia } =
+    useAppStore(
+      useShallow((s) => ({
+        activeServerId: s.activeServerId,
+        playbackClosedVersion: s.playbackClosedVersion,
+        navigate: s.navigate,
+        playMedia: s.playMedia,
+      }))
+    );
 
   const [sortBy, setSortBy] = useState("DateCreated,SortName");
   const [sortOrder, setSortOrder] = useState<"Descending" | "Ascending">(
@@ -60,14 +62,18 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const reqSeqRef = useRef(0);
   const itemsLenRef = useRef(0);
   itemsLenRef.current = items.length;
 
   const fetchPage = useCallback(
-    async (startIndex: number, reset: boolean) => {
+    async (startIndex: number, reset: boolean, silent = false) => {
       if (!activeServerId) return;
-      if (reset) setLoading(true);
-      else setLoadingMore(true);
+      const reqSeq = ++reqSeqRef.current;
+      if (!silent) {
+        if (reset) setLoading(true);
+        else setLoadingMore(true);
+      }
 
       try {
         const env = await invoke<EmbyItemsEnvelope>("fetch_library_items", {
@@ -88,6 +94,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             limit: PAGE_SIZE,
           },
         });
+        if (reqSeq !== reqSeqRef.current) return;
 
         setTotalCount(env.TotalRecordCount);
         setItems((prev) => {
@@ -97,15 +104,19 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           librarySnapshotCache.set(cacheKey, {
             items: next,
             totalCount: env.TotalRecordCount,
-            scrollTop: reset ? 0 : prevScroll,
+            scrollTop: reset && !silent ? 0 : prevScroll,
           });
           return next;
         });
       } catch {
-        if (reset) setItems([]);
+        if (reqSeq === reqSeqRef.current && reset && !silent) {
+          setItems([]);
+        }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqSeq === reqSeqRef.current && !silent) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [
@@ -125,16 +136,20 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     if (cached && cached.items.length > 0) {
       setItems(cached.items);
       setTotalCount(cached.totalCount);
+      setLoading(false);
       const mainEl = rootRef.current?.closest("main");
       if (mainEl) {
         requestAnimationFrame(() => {
           mainEl.scrollTop = cached.scrollTop;
         });
       }
+      if (favoritesOnly) {
+        void fetchPage(0, true, true);
+      }
       return;
     }
     void fetchPage(0, true);
-  }, [cacheKey, fetchPage]);
+  }, [cacheKey, favoritesOnly, playbackClosedVersion, fetchPage]);
 
   useEffect(() => {
     const mainEl = rootRef.current?.closest("main");

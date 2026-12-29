@@ -1,13 +1,13 @@
 <div align="center">
   <img src="public/app-icon.png" width="96" height="96" alt="Lumina Icon" />
   <h1>Lumina</h1>
-  <p>面向 Windows 10 / 11 的原生 HDR10 / 杜比视界桌面全能媒体播放器（Emby · Jellyfin · WebDAV / SMB · 电视直播）</p>
+  <p>面向 Windows 10 / 11 与 macOS (Apple Silicon / Intel) 的跨平台原生 HDR / XDR 桌面媒体播放器（Emby · Jellyfin · WebDAV / SMB · 电视直播）</p>
 
   <p>
     <a href="https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/build.yml">
-      <img src="https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/build.yml/badge.svg" alt="Build Windows Release" />
+      <img src="https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/build.yml/badge.svg" alt="Build Windows & macOS Release" />
     </a>
-    <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-27272a" alt="Platform" />
+    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%2012%2B%20(arm64%20%26%20x64)-27272a" alt="Platform" />
     <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20libmpv-27272a" alt="Tech Stack" />
   </p>
 
@@ -26,18 +26,22 @@
 
 在 macOS 与 Apple TV 上，Infuse 提供了流畅的 Emby 免转码直连与 HDR 观影体验；而在 Windows 桌面端，基于浏览器内核的播放器受限于解码与色彩管线，传统播放器外挂脚本又往往难以兼顾海报墙浏览、`302` 网盘直链代理分流、原生 HDR 输出与字幕弹幕交互。
 
-**Lumina** 基于 **Tauri v2 (Rust) + React 19 + `libmpv` (`vo=gpu-next`)** 构建，采用双层原生 Win32 窗口合成架构：底层由独立原生窗口独占 Direct3D 11 10-bit 交换链完成视频渲染，顶层通过透明 WebView2 呈现克制、干净的海报墙与播放控制界面，同时覆盖 **Emby / Jellyfin 直连**、**WebDAV（Alist / NAS）与本地 / SMB 刮削影库**、**M3U 电视直播**与**本地视频播放**。
+**Lumina** 基于 **Tauri v2 (Rust) + React 19 + `libmpv` (`vo=gpu-next`)** 构建，针对 **Windows** 与 **macOS** 分别定制底层原生图形与系统管线，在不同操作系统上发挥各自的硬件优势，同时统一覆盖 **Emby / Jellyfin 免转码直连**、**WebDAV（Alist / NAS）与本地 / SMB 刮削影库**、**M3U 电视直播**与**本地视频播放**。
 
 ---
 
 ## 功能特性
 
-### 原生音画管线
-- **双窗口 D3D11 10-bit 渲染**：底层独立 Win32 `HWND` 直接承载 `libmpv`（`vo=gpu-next`、`gpu-api=d3d11`、`rgb10_a2` 10-bit 交换链），绕过 Web 纹理合成的 8-bit SDR 色彩钳制，由 Windows DWM 硬件直接叠加透明控制层。
-- **双态自适应 HDR / 杜比视界**：通过 `DXGI`（`IDXGIOutput6`）实时检测当前显示器 HDR 状态（支持播放途中通过 `Win + Alt + B` 热切换）：
-  - **HDR 显示器开启时**：自动启用 PQ 色彩空间原生直通与 Dolby Vision RPU 动态元数据重塑。
-  - **SDR 显示器或关闭 HDR 时**：自动切换至 `libplacebo` 动态峰值检测与样条色调映射（Spline Tone-Mapping），避免画面过曝发灰。
-- **次世代音频直通与夜间模式**：支持 `WASAPI` 独占模式源码透传（`TrueHD Atmos`、`DTS-HD MA`、`EAC3`），并提供动态范围压缩（夜间人声增强）。
+### 双平台原生音画管线（因地制宜发挥平台硬件优势）
+
+| 能力维度 | Windows 10 / 11 原生管线 | macOS 12+ (Apple Silicon & Intel) 原生管线 |
+| :--- | :--- | :--- |
+| **底层图形与窗口合成** | 双层无边框 Win32 `HWND` + DWM 零边框合成，独占 **Direct3D 11 (`rgb10_a2` 10-bit)** 交换链 | 同窗 **CoreAnimation `NSView` / `CAMetalLayer` (Metal)** 视图树合成，控制栏具备实时视频高斯毛玻璃 (`-webkit-backdrop-filter`) |
+| **硬件解码器** | **D3D11VA** / **NVIDIA NVDEC** 零拷贝硬件解码 | **Apple VideoToolbox** 媒体引擎（原生硬解 4K/8K 10-bit HEVC / AV1 / ProRes，MacBook 超低功耗长续航） |
+| **HDR / 杜比视界直通** | 实时联动 `DXGI` (`IDXGIOutput6`) 与 `Win+Alt+B` 热切换，支持 HDR10 PQ 直通与 DoVi RPU 重塑 | 实时读取 `NSScreen` **Apple EDR (Liquid Retina XDR 1600 nits)** 头空余量，支持 XDR 原生直通与 SDR `libplacebo` 动态映射 |
+| **音频输出引擎** | **WASAPI** 低延迟音频管线 + HDMI 独占源码透传（TrueHD Atmos / DTS-HD MA / E-AC3） | **CoreAudio** AudioUnit 低延迟输出 + **Hog Mode** 独占采样率直通（适配外置 USB DAC / 功放） |
+| **系统安全与网络感知** | Windows **DPAPI** 会话级凭证加密 · 注册表系统代理实时感知 · `IFileOpenDialog` 原生面板 | **macOS 登录钥匙串 (Keychain)** 主密钥加密库 · `scutil --proxy` 实时感知 ClashX / Surge · 原生红绿灯标题栏与 `NSOpenPanel` 访达面板 |
+| **电源与触控交互** | `SetThreadExecutionState` 观影防息屏 · 鼠标侧键全局返回 | `IOKit` (`PreventUserIdleDisplaySleep`) 观影防息屏 · 窗口播放红绿灯随 HUD 自动隐现 · MacBook 触控板双指无级平滑调音与 `⌘` 快捷键 |
 
 ### Emby / Jellyfin 双协议直连、离线缓存与代理分流
 - **双服务端协议自适应**：原生支持 **Emby** 与 **Jellyfin** 服务端自动识别及双鉴权头兼容，100% 免转码直连（`DirectPlay`），支持同一影片多版本片源（如 `4K DoVi` / `1080p`）与多音轨即时切换，内置 `256 MB` 内存预读缓冲。
@@ -69,15 +73,16 @@
 ## 下载与安装
 
 ### 获取预编译包
-可在仓库的 [Releases](https://github.com/zodiacdevelop/lumina-emby-player/releases) 页面下载正式发布版本，或前往 [GitHub Actions](https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/build.yml) 点开最新一次成功的构建记录，在页面底部的 **Artifacts** 区域下载 `Lumina-Windows-x64`：
+可在仓库的 [Releases](https://github.com/zodiacdevelop/lumina-emby-player/releases) 页面下载正式发布版本，或前往 [GitHub Actions](https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/build.yml) 点开最新一次构建记录下载对应平台产物：
 
-- **安装版 (`Lumina_*_x64-setup.exe`)**：Windows NSIS 安装包，已内置 `libmpv-2.dll`，安装后即可直接运行。
-- **便携版 (`Lumina-Windows-x64-Portable.zip`)**：免安装绿色版，解压至任意目录后运行 `Lumina.exe`（请保持 `Lumina.exe` 与同目录下的 `libmpv-2.dll` 位于同一文件夹）。
+- **macOS Apple Silicon (`Lumina-macOS-arm64.dmg`)**：适用于 M1 / M2 / M3 / M4 系列 Mac，已将 `libmpv.2.dylib` 及完整依赖打包进 `Lumina.app/Contents/Frameworks`，无需额外安装 Homebrew，拖入 `Applications` 即可开箱运行（如遇首次打开未公证提示，可在终端执行 `xattr -cr /Applications/Lumina.app`）。
+- **macOS Intel (`Lumina-macOS-x64.dmg`)**：适用于 Intel x86_64 处理器 Mac，同样内置完整 `libmpv` 运行库。
+- **Windows 安装版 (`Lumina_*_x64-setup.exe`)**：Windows 10 / 11 NSIS 安装包，已内置 `libmpv-2.dll`。
+- **Windows 便携版 (`Lumina-Windows-x64-Portable.zip`)**：免安装绿色版，解压至任意目录后运行 `Lumina.exe`。
 
 ### 运行环境要求
-- **操作系统**：Windows 10（1809 及以上）或 Windows 11（64 位）
-- **运行库**：Microsoft Edge WebView2 Runtime（Windows 11 与新版 Windows 10 已系统自带）
-- **图形硬件**：支持 Direct3D 11 的显卡与驱动（如需 HDR10 原生直通，请在 Windows「系统 → 屏幕 → 使用 HDR」中开启对应显示器的 HDR 开关）
+- **macOS**：macOS 12.0 Monterey 及以上（原生支持 Apple Silicon `arm64` 与 Intel `x64`，在配备 Liquid Retina XDR 或外接 HDR 显示器的 Mac 上自动启用 Apple EDR 扩展动态范围输出）
+- **Windows**：Windows 10（1809 及以上）或 Windows 11（64 位，系统自带 WebView2 与 Direct3D 11）
 
 ---
 
@@ -185,34 +190,25 @@ lumina-emby-player/
 
 ## 从源码构建
 
-### 1. 准备开发环境
-- [Node.js](https://nodejs.org/) 20 或更高版本
-- [Rust](https://rustup.rs/) stable 工具链（`x86_64-pc-windows-msvc`）
-- [Visual Studio 2022 C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（勾选「使用 C++ 的桌面开发」）
+### macOS 本地开发与构建
+1. 安装 [Node.js](https://nodejs.org/) (20+)、[Rust](https://rustup.rs/) stable 工具链与 Xcode Command Line Tools (`xcode-select --install`)。
+2. 通过 Homebrew 安装 `libmpv`（Lumina 在开发模式下会自动检索 `/opt/homebrew/lib/libmpv.2.dylib` 或 `/usr/local/lib/libmpv.2.dylib`）：
+   ```bash
+   brew install mpv dylibbundler
+   npm install
+   npm run tauri dev
+   ```
+3. 构建独立 `.app` 包：`npx tauri build --bundles app`（参考 `.github/workflows/build.yml` 中的 `dylibbundler` 步骤即可将 `libmpv.2.dylib` 封装入 `Contents/Frameworks`）。
 
-### 2. 放置 `libmpv-2.dll`
-从 [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases) 下载最新的 `mpv-dev-x86_64-*.7z`（支持 `vo=gpu-next` 与 `libplacebo`），解压其中的 `libmpv-2.dll` 并放入以下路径：
-
-```text
-src-tauri/resources/libmpv-2.dll
-```
-
-### 3. 安装依赖并运行
-
-```powershell
-# 克隆仓库
-git clone https://github.com/zodiacdevelop/lumina-emby-player.git
-cd lumina-emby-player
-
-# 安装前端依赖
-npm install
-
-# 启动本地开发调试
-npm run tauri dev
-
-# 构建 Release 安装包 (产物位于 src-tauri/target/release/bundle/nsis/)
-npm run tauri build
-```
+### Windows 本地开发与构建
+1. 安装 [Node.js](https://nodejs.org/) (20+)、[Rust](https://rustup.rs/) stable (`x86_64-pc-windows-msvc`) 与 [Visual Studio 2022 C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)。
+2. 从 [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases) 下载 `mpv-dev-x86_64-*.7z`，将 `libmpv-2.dll` 放入 `src-tauri/resources/libmpv-2.dll`。
+3. 安装依赖并运行：
+   ```powershell
+   npm install
+   npm run tauri dev
+   npm run tauri build
+   ```
 
 ---
 

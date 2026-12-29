@@ -20,12 +20,14 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { type SettingsTabId, useAppStore } from "../stores/useAppStore";
 import { formatBytes, formatNetSpeed } from "../types/emby";
+import { IS_MACOS } from "../utils/platform";
 import {
   DEFAULT_KEYBINDINGS,
   SHORTCUT_DEFINITIONS,
   type ShortcutActionId,
   eventToShortcutString,
   formatShortcutDisplay,
+  isReservedSystemShortcut,
   resolveKeybindings,
 } from "../utils/shortcuts";
 
@@ -148,6 +150,11 @@ export const SettingsPage: React.FC = () => {
     if (!recordingAction) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (useAppStore.getState().showCloseConfirmModal) return;
+      if (isReservedSystemShortcut(e)) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
 
@@ -269,7 +276,7 @@ export const SettingsPage: React.FC = () => {
                   <div className="flex items-center gap-1.5 font-medium">
                     <span className="truncate text-[13px]">{tab.label}</span>
                     {showUpdateBadge && (
-                      <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30">
+                      <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30">
                         新版本
                       </span>
                     )}
@@ -288,10 +295,16 @@ export const SettingsPage: React.FC = () => {
           {/* TAB 1: GENERAL & WINDOW */}
           {activeTab === "general" && (
             <>
-              <SettingsGroup title="窗口与系统托盘">
+              <SettingsGroup
+                title={IS_MACOS ? "窗口、菜单栏与程序坞" : "窗口与系统托盘"}
+              >
                 <SettingsRow
                   label="点击关闭按钮时"
-                  desc="最小化到系统托盘后会自动暂停正在播放的画面，单击托盘图标即可恢复"
+                  desc={
+                    IS_MACOS
+                      ? "后台待命时会自动暂停正在播放的画面，点击程序坞 (Dock) 或菜单栏图标即可恢复"
+                      : "最小化到系统托盘后会自动暂停正在播放的画面，单击托盘图标即可恢复"
+                  }
                   right={
                     <select
                       value={settings.closeBehavior ?? "ask"}
@@ -306,7 +319,9 @@ export const SettingsPage: React.FC = () => {
                       className="rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-white/25"
                     >
                       <option value="ask">每次询问（推荐）</option>
-                      <option value="minimize_to_tray">最小化到系统托盘</option>
+                      <option value="minimize_to_tray">
+                        {IS_MACOS ? "隐藏至菜单栏 / 程序坞待命" : "最小化到系统托盘"}
+                      </option>
                       <option value="exit">直接退出程序</option>
                     </select>
                   }
@@ -375,23 +390,48 @@ export const SettingsPage: React.FC = () => {
 
                 <SettingsRow
                   label="硬件解码引擎"
-                  desc="D3D11VA 在 Windows 10/11 下与 gpu-next 10-bit 零拷贝管线兼容性最佳"
+                  desc={
+                    IS_MACOS
+                      ? "Apple VideoToolbox 媒体引擎支持 HEVC / AV1 / ProRes 10-bit 零拷贝硬解与超低功耗续航"
+                      : "D3D11VA 在 Windows 10/11 下与 gpu-next 10-bit 零拷贝管线兼容性最佳"
+                  }
                   right={
                     <select
-                      value={settings.hwdecMode}
+                      value={
+                        IS_MACOS &&
+                        (settings.hwdecMode === "d3d11va" ||
+                          settings.hwdecMode === "nvdec")
+                          ? "videotoolbox"
+                          : settings.hwdecMode
+                      }
                       onChange={(e) =>
                         void updateSettings({
                           hwdecMode: e.target.value as
                             | "d3d11va"
                             | "nvdec"
-                            | "auto-safe",
+                            | "videotoolbox"
+                            | "auto-safe"
+                            | "no",
                         })
                       }
                       className="rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-white/25"
                     >
-                      <option value="d3d11va">D3D11VA 原生硬解</option>
-                      <option value="nvdec">NVIDIA NVDEC</option>
-                      <option value="auto-safe">自动安全探测</option>
+                      {IS_MACOS ? (
+                        <>
+                          <option value="videotoolbox">
+                            VideoToolbox 原生媒体引擎 (推荐)
+                          </option>
+                          <option value="auto-safe">自动安全探测</option>
+                          <option value="no">纯 CPU 软件解码</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="d3d11va">D3D11VA 原生硬解 (推荐)</option>
+                          <option value="nvdec">NVIDIA NVDEC</option>
+                          <option value="auto-safe">自动安全探测</option>
+                          <option value="no">纯 CPU 软件解码</option>
+                        </>
+                      )}
                     </select>
                   }
                 />
@@ -399,8 +439,16 @@ export const SettingsPage: React.FC = () => {
 
               <SettingsGroup title="音频输出">
                 <SettingsRow
-                  label="HDMI 源码独占透传 (WASAPI Exclusive)"
-                  desc="向功放或回音壁直通输出 Dolby TrueHD / Atmos / DTS-HD MA 原始比特流"
+                  label={
+                    IS_MACOS
+                      ? "CoreAudio 独占采样率直通 (Hog Mode)"
+                      : "HDMI 源码独占透传 (WASAPI Exclusive)"
+                  }
+                  desc={
+                    IS_MACOS
+                      ? "独占音频设备并自动匹配原始采样率与 AC3/E-AC3 直通，适合外置 USB DAC 或功放"
+                      : "向功放或回音壁直通输出 Dolby TrueHD / Atmos / DTS-HD MA 原始比特流"
+                  }
                   right={
                     <ToggleSwitch
                       checked={settings.audioExclusivePassthrough}
@@ -513,7 +561,11 @@ export const SettingsPage: React.FC = () => {
               <SettingsGroup title="代理分流配置">
                 <SettingsRow
                   label="代理连接模式"
-                  desc="跟随 Windows 系统代理，或为 Lumina 单独指定本地代理客户端端口"
+                  desc={
+                    IS_MACOS
+                      ? "自动读取 macOS 系统网络代理 (ClashX / Surge / Sing-box)，或单独指定代理端口"
+                      : "跟随 Windows 系统代理，或为 Lumina 单独指定本地代理客户端端口"
+                  }
                   right={
                     <select
                       value={settings.proxyMode}
@@ -649,17 +701,19 @@ export const SettingsPage: React.FC = () => {
                     <input
                       type="text"
                       placeholder="https://api.dandanplay.net"
-                      value={
-                        settings.danmakuApiBaseUrl ??
-                        "https://api.dandanplay.net"
-                      }
+                      value={settings.danmakuApiBaseUrl ?? ""}
                       onChange={(e) =>
                         void updateSettings({
-                          danmakuApiBaseUrl:
-                            e.target.value.trim() ||
-                            "https://api.dandanplay.net",
+                          danmakuApiBaseUrl: e.target.value,
                         })
                       }
+                      onBlur={(e) => {
+                        if (!e.target.value.trim()) {
+                          void updateSettings({
+                            danmakuApiBaseUrl: "https://api.dandanplay.net",
+                          });
+                        }
+                      }}
                       className="w-56 rounded-lg border border-white/10 bg-black/45 px-3 py-1.5 text-xs text-white placeholder-zinc-600 outline-none focus:border-white/30"
                     />
                   }
@@ -700,7 +754,13 @@ export const SettingsPage: React.FC = () => {
                 />
               </SettingsGroup>
 
-              <SettingsGroup title="外部刮削与在线字幕密钥（Windows DPAPI 加密存储）">
+              <SettingsGroup
+                title={
+                  IS_MACOS
+                    ? "外部刮削与在线字幕密钥（macOS 钥匙串加密存储）"
+                    : "外部刮削与在线字幕密钥（Windows DPAPI 加密存储）"
+                }
+              >
                 <SettingsRow
                   label="TMDB API Key / Read Token"
                   desc="用于 WebDAV 与本地/SMB 挂载目录自动刮削海报墙与中文简介"
@@ -875,7 +935,9 @@ export const SettingsPage: React.FC = () => {
                         </span>
                       </div>
                       <p className="mt-1 text-xs text-zinc-400">
-                        Windows 原生 Direct3D 11 10-bit HDR 直连媒体播放器
+                        {IS_MACOS
+                          ? "macOS 原生 Metal / VideoToolbox · Liquid Retina XDR (EDR) 直连媒体播放器"
+                          : "Windows 原生 Direct3D 11 10-bit HDR 直连媒体播放器"}
                       </p>
                     </div>
                   </div>
@@ -935,6 +997,10 @@ export const SettingsPage: React.FC = () => {
                           <span>
                             {updateCheckResult.installMode === "nsis"
                               ? "NSIS 安装包"
+                              : updateCheckResult.installMode === "macos_app"
+                              ? "macOS 热更新包"
+                              : updateCheckResult.installMode === "macos_dmg"
+                              ? "macOS DMG 镜像"
                               : "便携版更新包"}
                           </span>
                           {updateCheckResult.assetSizeBytes > 0 && (
@@ -967,13 +1033,18 @@ export const SettingsPage: React.FC = () => {
                         <div className="flex items-center justify-between text-[11px] text-zinc-300">
                           <span>{updateProgress.message}</span>
                           <span className="tabular-nums text-zinc-400">
-                            {updateProgress.stage === "downloading" &&
-                            updateProgress.totalBytes > 0
-                              ? `${updatePct}% · ${formatBytes(
-                                  updateProgress.downloadedBytes
-                                )} / ${formatBytes(
-                                  updateProgress.totalBytes
-                                )} · ${formatNetSpeed(updateProgress.speedBps)}`
+                            {updateProgress.stage === "downloading"
+                              ? updateProgress.totalBytes > 0
+                                ? `${updatePct}% · ${formatBytes(
+                                    updateProgress.downloadedBytes
+                                  )} / ${formatBytes(
+                                    updateProgress.totalBytes
+                                  )} · ${formatNetSpeed(updateProgress.speedBps)}`
+                                : updateProgress.downloadedBytes > 0
+                                ? `${formatBytes(
+                                    updateProgress.downloadedBytes
+                                  )} · ${formatNetSpeed(updateProgress.speedBps)}`
+                                : ""
                               : ""}
                           </span>
                         </div>
@@ -982,11 +1053,18 @@ export const SettingsPage: React.FC = () => {
                             style={{
                               width: `${
                                 updateProgress.stage === "downloading"
-                                  ? updatePct
+                                  ? updateProgress.totalBytes > 0
+                                    ? updatePct
+                                    : 35
                                   : 100
                               }%`,
                             }}
-                            className="h-full rounded-full bg-white transition-[width] duration-200"
+                            className={`h-full rounded-full bg-white transition-[width] duration-200 ${
+                              updateProgress.stage === "downloading" &&
+                              updateProgress.totalBytes === 0
+                                ? "animate-pulse"
+                                : ""
+                            }`}
                           />
                         </div>
                       </div>
@@ -994,7 +1072,11 @@ export const SettingsPage: React.FC = () => {
 
                     {updateCheckResult.hasUpdate && (
                       <div className="mt-4 flex flex-wrap items-center gap-2.5">
-                        {updateCheckResult.assetDownloadUrl && (
+                        {updateCheckResult.assetDownloadUrl &&
+                        updateCheckResult.expectedSha256 &&
+                        /^[0-9a-fA-F]{64}$/.test(
+                          updateCheckResult.expectedSha256.trim()
+                        ) ? (
                           <button
                             type="button"
                             disabled={updateApplying}
@@ -1009,9 +1091,21 @@ export const SettingsPage: React.FC = () => {
                             <span>
                               {updateApplying
                                 ? "正在下载并校验更新..."
+                                : updateCheckResult.installMode === "macos_dmg"
+                                ? "下载并打开 DMG 更新镜像"
+                                : updateCheckResult.installMode === "nsis"
+                                ? "下载并启动安装程序"
                                 : "一键下载并重启更新"}
                             </span>
                           </button>
+                        ) : updateCheckResult.assetDownloadUrl ? (
+                          <span className="text-[11.5px] text-zinc-400">
+                            该版本缺少 SHA-256 校验签名，请前往 Release 详情页核对下载
+                          </span>
+                        ) : (
+                          <span className="text-[11.5px] text-zinc-400">
+                            该版本暂未附带当前平台与架构的自动更新包，可前往详情页手动获取
+                          </span>
                         )}
 
                         <button
@@ -1035,7 +1129,12 @@ export const SettingsPage: React.FC = () => {
                   label="libmpv 渲染内核"
                   desc={
                     mpvAvailable
-                      ? mpvDllPath || "已加载动态库 (vo=gpu-next / d3d11)"
+                      ? mpvDllPath ||
+                        (IS_MACOS
+                          ? "已加载动态库 (vo=gpu-next / Metal · VideoToolbox)"
+                          : "已加载动态库 (vo=gpu-next / d3d11)")
+                      : IS_MACOS
+                      ? "未检测到 libmpv.2.dylib（内置 Frameworks 或执行 brew install mpv 即可启用）"
                       : "未检测到 libmpv-2.dll，请确认位于程序同级或 resources 目录"
                   }
                   right={
@@ -1052,7 +1151,9 @@ export const SettingsPage: React.FC = () => {
                 />
 
                 <SettingsRow
-                  label="显示器 DXGI 色彩空间"
+                  label={
+                    IS_MACOS ? "显示器 EDR / XDR 色彩空间" : "显示器 DXGI 色彩空间"
+                  }
                   desc={`${monitorHdr.monitorName} · 峰值亮度 ${Math.round(
                     monitorHdr.maxLuminanceNits
                   )} nits`}

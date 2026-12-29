@@ -6,6 +6,7 @@ import {
   type TrickplayMeta,
   formatClock,
 } from "../../types/emby";
+import { embyimgUrl } from "../../utils/platform";
 
 interface CustomTimelineScrubberProps {
   mediaKey: string;
@@ -50,6 +51,7 @@ export const CustomTimelineScrubber: React.FC<CustomTimelineScrubberProps> = ({
   onSeekCommit,
 }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const isDraggingRef = useRef<boolean>(false);
   const [draggingSec, setDraggingSec] = useState<number | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{
     ratio: number;
@@ -159,9 +161,9 @@ export const CustomTimelineScrubber: React.FC<CustomTimelineScrubberProps> = ({
               }
             );
             if (key && mediaKeyRef.current === job.mediaKey) {
-              const url = `http://embyimg.localhost/__live_thumb/${encodeURIComponent(
-                key
-              )}`;
+              const url = embyimgUrl(
+                `__live_thumb/${encodeURIComponent(key)}`
+              );
               thumbCacheRef.current.set(job.bucketSec, url);
               setLiveThumbUrl(url);
             }
@@ -266,9 +268,9 @@ export const CustomTimelineScrubber: React.FC<CustomTimelineScrubberProps> = ({
     // 1. Server-provided .bif Trickplay
     if (trickplay?.kind === "bif" && trickplay.frameCount > 0) {
       const idx = findBifFrameIndex(trickplay.timestampsSec, hoverInfo.sec);
-      const url = `http://embyimg.localhost/__bif/${encodeURIComponent(
-        trickplay.cacheKey
-      )}/${idx}`;
+      const url = embyimgUrl(
+        `__bif/${encodeURIComponent(trickplay.cacheKey)}/${idx}`
+      );
       return (
         <div
           style={{
@@ -309,11 +311,13 @@ export const CustomTimelineScrubber: React.FC<CustomTimelineScrubberProps> = ({
         74,
         Math.round((dispW * trickplay.height) / Math.max(1, trickplay.width))
       );
-      const tileUrl = `http://embyimg.localhost/__jftile/${encodeURIComponent(
-        trickplay.serverId
-      )}/${encodeURIComponent(trickplay.itemId)}/${encodeURIComponent(
-        trickplay.mediaSourceId
-      )}/${trickplay.width}/${tileIdx}`;
+      const tileUrl = embyimgUrl(
+        `__jftile/${encodeURIComponent(
+          trickplay.serverId
+        )}/${encodeURIComponent(trickplay.itemId)}/${encodeURIComponent(
+          trickplay.mediaSourceId
+        )}/${trickplay.width}/${tileIdx}`
+      );
 
       return (
         <div
@@ -381,6 +385,7 @@ export const CustomTimelineScrubber: React.FC<CustomTimelineScrubberProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || safeDuration <= 0) return;
     e.stopPropagation();
+    isDraggingRef.current = true;
     e.currentTarget.setPointerCapture(e.pointerId);
     const { ratio, sec } = calcRatioAndSec(e.clientX);
     setDraggingSec(sec);
@@ -391,19 +396,30 @@ export const CustomTimelineScrubber: React.FC<CustomTimelineScrubberProps> = ({
     if (safeDuration <= 0) return;
     const { ratio, sec } = calcRatioAndSec(e.clientX);
     setHoverInfo({ ratio, sec });
-    if (draggingSec != null) {
+    if (isDraggingRef.current) {
       setDraggingSec(sec);
     }
   };
 
   const finishPointerDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (draggingSec == null) return;
+    if (!isDraggingRef.current && draggingSec == null) return;
     e.stopPropagation();
+    isDraggingRef.current = false;
+    const rect = trackRef.current?.getBoundingClientRect();
+    const insideTrack =
+      rect != null &&
+      e.clientX >= rect.left &&
+      e.clientX <= rect.right &&
+      e.clientY >= rect.top &&
+      e.clientY <= rect.bottom;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     const { sec } = calcRatioAndSec(e.clientX);
     setDraggingSec(null);
+    if (!insideTrack || e.type === "pointercancel") {
+      setHoverInfo(null);
+    }
     setOptimisticSeek({
       sec,
       expiresAt: performance.now() + 1200,
@@ -448,7 +464,7 @@ export const CustomTimelineScrubber: React.FC<CustomTimelineScrubberProps> = ({
         onPointerUp={finishPointerDrag}
         onPointerCancel={finishPointerDrag}
         onPointerLeave={() => {
-          if (draggingSec == null) {
+          if (!isDraggingRef.current) {
             setHoverInfo(null);
           }
         }}

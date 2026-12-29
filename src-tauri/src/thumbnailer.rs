@@ -219,7 +219,7 @@ fn run_thumbnail_worker(
     set_opt("pause", "yes");
     set_opt("keep-open", "yes");
     set_opt("hr-seek", "no");
-    set_opt("hwdec", "auto-copy");
+    set_opt("hwdec", "no");
     set_opt("vd-lavc-fast", "yes");
     set_opt("vd-lavc-skiploopfilter", "nonref");
     set_opt("vd-lavc-threads", "2");
@@ -450,6 +450,7 @@ fn run_thumbnail_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_frame_ready(
     api: &LibMpvApi,
     raw_ctx: *mut c_void,
@@ -493,7 +494,6 @@ fn wait_for_frame_ready(
                     if (flags & 1) != 0 || saw_render_flag {
                         return true;
                     }
-                    return true;
                 }
             }
             MPV_EVENT_SHUTDOWN => {
@@ -598,13 +598,20 @@ fn encode_top_down_bmp32(width: u32, height: u32, bgr0_pixels: &[u8]) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::mpv::locate_libmpv_library;
 
     #[tokio::test]
     async fn test_live_mpv_sw_thumbnailer_renders_real_frames() {
-        let dll = PathBuf::from("resources/libmpv-2.dll");
-        assert!(dll.exists(), "resources/libmpv-2.dll must exist for test");
-        let api = Arc::new(LibMpvApi::load(&dll).expect("load libmpv-2.dll"));
+        let Some(dll) = locate_libmpv_library(None) else {
+            #[cfg(windows)]
+            panic!("resources/libmpv-2.dll must exist for Windows unit test");
+            #[cfg(not(windows))]
+            {
+                eprintln!("Skipping live libmpv thumbnailer test: libmpv dylib not found in test runner");
+                return;
+            }
+        };
+        let api = Arc::new(LibMpvApi::load(&dll).expect("load platform libmpv"));
         let thumb = MpvThumbnailer::new(api);
 
         // Use FFmpeg lavfi synthetic testsrc built directly into libmpv-2.dll!

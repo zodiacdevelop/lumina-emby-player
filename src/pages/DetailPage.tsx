@@ -63,6 +63,7 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
   const [selectedSeasonId, setSelectedSeasonId] = useState<string>("");
   const [episodes, setEpisodes] = useState<EmbyMediaItem[]>([]);
   const [episodesLoading, setEpisodesLoading] = useState(false);
+  const seasonReqSeqRef = useRef(0);
 
   const [showSkipEditor, setShowSkipEditor] = useState(false);
   const [introSecInput, setIntroSecInput] = useState(85);
@@ -80,9 +81,12 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
     let cancelled = false;
     const isInitialLoad = !item || item.Id !== itemId;
     if (isInitialLoad) {
+      ++seasonReqSeqRef.current;
       setLoading(true);
       setSeasons([]);
+      setSelectedSeasonId("");
       setEpisodes([]);
+      setShowSkipEditor(false);
     }
     void invoke<EmbyMediaItem>("fetch_item_detail", {
       serverId: activeServerId,
@@ -138,6 +142,7 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
 
   const handleSelectSeason = async (seasonId: string) => {
     if (!activeServerId || !item || seasonId === selectedSeasonId) return;
+    const seq = ++seasonReqSeqRef.current;
     setSelectedSeasonId(seasonId);
     setEpisodesLoading(true);
     try {
@@ -149,9 +154,17 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
           seasonId,
         }
       );
-      setEpisodes(res.episodes);
+      if (seq === seasonReqSeqRef.current) {
+        setEpisodes(res.episodes);
+      }
+    } catch (err) {
+      if (seq === seasonReqSeqRef.current) {
+        showToast(`加载分季剧集失败: ${String(err)}`);
+      }
     } finally {
-      setEpisodesLoading(false);
+      if (seq === seasonReqSeqRef.current) {
+        setEpisodesLoading(false);
+      }
     }
   };
 
@@ -524,6 +537,8 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
                         <button
                           type="button"
                           onClick={() => {
+                            setIntroSecInput(0);
+                            setOutroSecInput(0);
                             void saveSeriesSkip(item.Id, 0, 0);
                             setShowSkipEditor(false);
                           }}

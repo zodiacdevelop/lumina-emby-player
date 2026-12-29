@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Copy,
@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
+import { IS_MACOS } from "../utils/platform";
 import type { LiveChannel } from "../types/emby";
 import {
   ContextMenu,
@@ -71,6 +72,18 @@ export const LiveTvPage: React.FC = () => {
   const [subSource, setSubSource] = useState("");
   const [subEpgUrl, setSubEpgUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!showAddModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        e.preventDefault();
+        setShowAddModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showAddModal, submitting]);
 
   const favoriteCount = useMemo(
     () => liveChannels.filter((c) => c.isFavorite).length,
@@ -350,8 +363,16 @@ export const LiveTvPage: React.FC = () => {
 
       {/* Add Subscription Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-          <div className="surface-modal relative w-full max-w-md rounded-2xl p-6">
+        <div
+          onClick={() => {
+            if (!submitting) setShowAddModal(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="surface-modal relative w-full max-w-md rounded-2xl p-6"
+          >
             <button
               type="button"
               onClick={() => setShowAddModal(false)}
@@ -445,7 +466,11 @@ export const LiveTvPage: React.FC = () => {
                   <div className="flex gap-2">
                     <input
                       type="text"
-                      placeholder="C:\path\to\channels.m3u"
+                      placeholder={
+                        IS_MACOS
+                          ? "/Users/you/Downloads/channels.m3u"
+                          : "C:\\path\\to\\channels.m3u"
+                      }
                       value={subSource}
                       onChange={(e) => setSubSource(e.target.value)}
                       className="flex-1 rounded-lg border border-white/10 bg-black/35 px-3 py-2 text-white placeholder-zinc-600 outline-none focus:border-white/30"

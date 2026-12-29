@@ -1,3 +1,5 @@
+import { IS_MACOS } from "./platform";
+
 export type ShortcutActionId =
   | "togglePlay"
   | "toggleFullscreen"
@@ -86,7 +88,9 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   {
     id: "toggleFullscreen",
     label: "全屏 / 退出全屏",
-    desc: "无边框独占全屏切换（F11 与双击画面亦始终可用）",
+    desc: IS_MACOS
+      ? "原生 macOS 全屏空间切换（绿灯按钮与双击画面亦始终可用）"
+      : "无边框独占全屏切换（F11 与双击画面亦始终可用）",
     category: "音量与画面",
     defaultKey: "F",
   },
@@ -184,12 +188,22 @@ function normalizeBaseKey(e: KeyboardEvent): string | null {
     k === "Shift" ||
     k === "Alt" ||
     k === "Meta" ||
-    k === "Process" ||
-    k === "Dead"
+    k === "Process"
   ) {
     return null;
   }
   if (k === " " || e.code === "Space") return "Space";
+
+  // On macOS, Option (⌥) combinations often yield `e.key === "Dead"` or layout-specific
+  // diacritics (`˚`, `´`, etc.); resolve physical A–Z / 0–9 keys via `e.code` when modifiers are held.
+  if (k === "Dead" || e.altKey || e.ctrlKey || e.metaKey) {
+    const letterMatch = /^Key([A-Z])$/.exec(e.code || "");
+    if (letterMatch) return letterMatch[1];
+    const digitMatch = /^Digit([0-9])$/.exec(e.code || "");
+    if (digitMatch) return digitMatch[1];
+  }
+  if (k === "Dead") return null;
+
   if (k.length === 1) {
     if (/[a-zA-Z]/.test(k)) return k.toUpperCase();
     return k;
@@ -197,16 +211,47 @@ function normalizeBaseKey(e: KeyboardEvent): string | null {
   return k;
 }
 
+export function isReservedSystemShortcut(e: KeyboardEvent): boolean {
+  const base = normalizeBaseKey(e);
+  if (!base) return false;
+
+  if (IS_MACOS) {
+    // Native macOS fullscreen (`Ctrl + Cmd + F`)
+    if (e.metaKey && e.ctrlKey && base === "F") return true;
+    // Standard macOS App / Window / Clipboard commands (`Cmd + Q/W/H/M/C/V/X/A/Z`)
+    if (
+      e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      ["Q", "W", "H", "M", "C", "V", "X", "A", "Z"].includes(base)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // Windows Alt + F4
+  if (e.altKey && !e.ctrlKey && !e.metaKey && base === "F4") {
+    return true;
+  }
+  return false;
+}
+
 export function eventToShortcutString(e: KeyboardEvent): string | null {
   const base = normalizeBaseKey(e);
   if (!base) return null;
 
   const mods: string[] = [];
-  if (e.ctrlKey || e.metaKey) mods.push("Ctrl");
+  if (IS_MACOS) {
+    // Primary command modifier on macOS is Command (⌘), stored as `"Ctrl"` for cross-platform config compatibility
+    if (e.metaKey) mods.push("Ctrl");
+    if (e.ctrlKey) mods.push("MacCtrl");
+  } else {
+    if (e.ctrlKey) mods.push("Ctrl");
+  }
   if (e.altKey) mods.push("Alt");
-  // Include Shift for letters, F-keys, Space, Arrows, Tab, or when combined with Ctrl/Alt
-  const isSinglePunctuation =
-    base.length === 1 && !/[A-Z0-9]/.test(base);
+  // Include Shift for letters, F-keys, Space, Arrows, Tab, or when combined with primary modifiers
+  const isSinglePunctuation = base.length === 1 && !/[A-Z0-9]/.test(base);
   if (e.shiftKey && (!isSinglePunctuation || mods.length > 0)) {
     mods.push("Shift");
   }
@@ -241,6 +286,14 @@ export function formatShortcutDisplay(binding: string | undefined): string {
     .split("+")
     .map((part) => {
       switch (part) {
+        case "Ctrl":
+          return IS_MACOS ? "⌘" : "Ctrl";
+        case "MacCtrl":
+          return "⌃";
+        case "Alt":
+          return IS_MACOS ? "⌥" : "Alt";
+        case "Shift":
+          return IS_MACOS ? "⇧" : "Shift";
         case "ArrowLeft":
           return "←";
         case "ArrowRight":

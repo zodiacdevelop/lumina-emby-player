@@ -82,15 +82,27 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         onClose();
       }
     };
-    const onScrollOrBlur = () => onClose();
+    const onBlur = () => onClose();
+    const onWindowScroll = (e: Event) => {
+      if (
+        menuRef.current &&
+        e.target instanceof Node &&
+        menuRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      onClose();
+    };
 
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("blur", onScrollOrBlur);
+    window.addEventListener("scroll", onWindowScroll, true);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("blur", onScrollOrBlur);
+      window.removeEventListener("scroll", onWindowScroll, true);
+      window.removeEventListener("blur", onBlur);
       onPointerPresenceChange?.(false);
     };
   }, [onClose, onPointerPresenceChange]);

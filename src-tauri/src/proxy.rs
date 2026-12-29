@@ -7,7 +7,8 @@ use reqwest::header::{
 use reqwest::{Client, Proxy, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -106,6 +107,7 @@ impl LruSessionTable {
 pub struct ProxyManager {
     config: Arc<RwLock<ProxyConfigState>>,
     sys_cache: Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>>,
+    sys_refreshing: Arc<AtomicBool>,
     socks_target: Arc<RwLock<Option<Socks5Upstream>>>,
     socks_bridge_port: u16,
     api_client: Client,
@@ -120,8 +122,10 @@ impl ProxyManager {
             mode: initial_mode,
             custom_url: initial_custom_url,
         }));
+        let initial_sys_snap = read_os_system_proxy();
         let sys_cache: Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>> =
-            Arc::new(RwLock::new(None));
+            Arc::new(RwLock::new(Some((Instant::now(), initial_sys_snap))));
+        let sys_refreshing = Arc::new(AtomicBool::new(false));
         let socks_target: Arc<RwLock<Option<Socks5Upstream>>> = Arc::new(RwLock::new(None));
 
         // Bind local HTTP-to-SOCKS5 protocol bridge so both reqwest AND libmpv work natively with pure socks5:// servers!
@@ -136,6 +140,7 @@ impl ProxyManager {
         let api_proxy = build_dynamic_reqwest_proxy(
             config.clone(),
             sys_cache.clone(),
+            sys_refreshing.clone(),
             socks_target.clone(),
             socks_bridge_port,
         );
@@ -150,6 +155,7 @@ impl ProxyManager {
         let stream_proxy = build_dynamic_reqwest_proxy(
             config.clone(),
             sys_cache.clone(),
+            sys_refreshing.clone(),
             socks_target.clone(),
             socks_bridge_port,
         );
@@ -171,6 +177,7 @@ impl ProxyManager {
         let mgr = Arc::new(Self {
             config,
             sys_cache,
+            sys_refreshing,
             socks_target: socks_target.clone(),
             socks_bridge_port,
             api_client,
@@ -204,15 +211,27 @@ impl ProxyManager {
     }
 
     pub fn update_config(&self, mode: String, custom_url: String) {
-        let mut cfg = self.config.write();
-        cfg.mode = mode;
-        cfg.custom_url = custom_url;
-        *self.sys_cache.write() = None;
+        {
+            let mut cfg = self.config.write();
+            if cfg.mode == mode && cfg.custom_url == custom_url {
+                return;
+            }
+            cfg.mode = mode;
+            cfg.custom_url = custom_url;
+        }
+        let fresh = read_os_system_proxy();
+        *self.sys_cache.write() = Some((Instant::now(), fresh));
+    }
+
+    pub fn force_refresh_status(&self) -> ProxyStatusInfo {
+        let fresh = read_os_system_proxy();
+        *self.sys_cache.write() = Some((Instant::now(), fresh));
+        self.current_status()
     }
 
     pub fn current_status(&self) -> ProxyStatusInfo {
         let cfg = self.config.read().clone();
-        let sys = read_windows_system_proxy();
+        let sys = get_cached_system_proxy(&self.sys_cache, &self.sys_refreshing);
         let system_proxy_detected = if sys.enabled {
             sys.proxy_url.clone()
         } else {
@@ -365,12 +384,17 @@ fn parse_socks5_upstream(raw: &str) -> Option<Socks5Upstream> {
 fn build_dynamic_reqwest_proxy(
     config: Arc<RwLock<ProxyConfigState>>,
     sys_cache: Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>>,
+    sys_refreshing: Arc<AtomicBool>,
     socks_target: Arc<RwLock<Option<Socks5Upstream>>>,
     socks_bridge_port: u16,
 ) -> Proxy {
     Proxy::custom(move |target_url: &Url| -> Option<String> {
         let host = target_url.host_str()?;
-        if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        let bare_host = host.trim_matches(['[', ']']);
+        if bare_host.eq_ignore_ascii_case("localhost")
+            || bare_host == "127.0.0.1"
+            || bare_host == "::1"
+        {
             return None;
         }
 
@@ -379,12 +403,12 @@ fn build_dynamic_reqwest_proxy(
             "direct" => None,
             "custom" => normalize_proxy_endpoint(&cfg.custom_url),
             _ => {
-                let snap = get_cached_system_proxy(&sys_cache);
+                let snap = get_cached_system_proxy(&sys_cache, &sys_refreshing);
                 if !snap.enabled {
                     return None;
                 }
                 let proxy_url = snap.proxy_url?;
-                if should_bypass_host(host, &snap.overrides) {
+                if should_bypass_host(bare_host, &snap.overrides) {
                     None
                 } else {
                     Some(proxy_url)
@@ -401,24 +425,38 @@ fn build_dynamic_reqwest_proxy(
     })
 }
 
+/// Non-blocking stale-while-revalidate system proxy cache:
+/// Never blocks Tokio async worker threads on subprocess/registry calls during media streaming;
+/// spawns at most one singleflight background refresh thread when the 20s TTL expires.
 fn get_cached_system_proxy(
-    cache: &RwLock<Option<(Instant, SystemProxySnapshot)>>,
+    cache: &Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>>,
+    refreshing: &Arc<AtomicBool>,
 ) -> SystemProxySnapshot {
-    {
-        let guard = cache.read();
-        if let Some((ts, snap)) = &*guard {
-            if ts.elapsed() < Duration::from_millis(1500) {
-                return snap.clone();
-            }
+    let cached_opt = cache.read().clone();
+    if let Some((ts, snap)) = cached_opt {
+        if ts.elapsed() >= Duration::from_secs(20)
+            && refreshing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let cache_cl = cache.clone();
+            let ref_cl = refreshing.clone();
+            std::thread::spawn(move || {
+                let fresh = read_os_system_proxy();
+                *cache_cl.write() = Some((Instant::now(), fresh));
+                ref_cl.store(false, Ordering::SeqCst);
+            });
         }
+        return snap;
     }
-    let fresh = read_windows_system_proxy();
+
+    let fresh = read_os_system_proxy();
     *cache.write() = Some((Instant::now(), fresh.clone()));
     fresh
 }
 
 #[cfg(windows)]
-fn read_windows_system_proxy() -> SystemProxySnapshot {
+fn read_os_system_proxy() -> SystemProxySnapshot {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
@@ -446,6 +484,31 @@ fn read_windows_system_proxy() -> SystemProxySnapshot {
         }
     }
 
+    read_env_proxy_fallback()
+}
+
+#[cfg(target_os = "macos")]
+fn read_os_system_proxy() -> SystemProxySnapshot {
+    if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(snap) = parse_macos_scutil_proxy(&text) {
+                return snap;
+            }
+        }
+    }
+    read_env_proxy_fallback()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn read_os_system_proxy() -> SystemProxySnapshot {
+    read_env_proxy_fallback()
+}
+
+fn read_env_proxy_fallback() -> SystemProxySnapshot {
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -464,10 +527,95 @@ fn read_windows_system_proxy() -> SystemProxySnapshot {
             }
         }
     }
-
     SystemProxySnapshot::default()
 }
 
+/// Parses macOS `scutil --proxy` SystemConfiguration dictionary output (ClashX, Surge,
+/// Quantumult X, Sing-box, V2RayU, and macOS System Settings Wi-Fi/Ethernet proxies).
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_scutil_proxy(output: &str) -> Option<SystemProxySnapshot> {
+    let mut kv: HashMap<String, String> = HashMap::new();
+    let mut overrides: Vec<String> = Vec::new();
+    let mut in_exceptions = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_exceptions {
+            if line.starts_with('}') {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, val)) = line.split_once(':') {
+                let pat = val.trim().to_ascii_lowercase();
+                if !pat.is_empty() {
+                    overrides.push(pat);
+                }
+            }
+            continue;
+        }
+
+        if line.starts_with("ExceptionsList") && line.contains('{') {
+            in_exceptions = true;
+            continue;
+        }
+
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() && !val.contains('{') {
+                kv.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+
+    let is_on = |flag_key: &str| kv.get(flag_key).is_some_and(|v| v == "1");
+    let host_port = |host_key: &str, port_key: &str, scheme: &str| -> Option<String> {
+        let host = kv.get(host_key)?.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let formatted_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        match kv.get(port_key).and_then(|p| p.parse::<u16>().ok()) {
+            Some(port) if port > 0 => Some(format!("{scheme}://{formatted_host}:{port}")),
+            _ => normalize_proxy_endpoint(&formatted_host),
+        }
+    };
+
+    let selected = if is_on("HTTPSEnable") {
+        host_port("HTTPSProxy", "HTTPSPort", "http")
+    } else {
+        None
+    }
+    .or_else(|| {
+        if is_on("HTTPEnable") {
+            host_port("HTTPProxy", "HTTPPort", "http")
+        } else {
+            None
+        }
+    })
+    .or_else(|| {
+        if is_on("SOCKSEnable") {
+            host_port("SOCKSProxy", "SOCKSPort", "socks5")
+        } else {
+            None
+        }
+    })?;
+
+    Some(SystemProxySnapshot {
+        enabled: true,
+        proxy_url: Some(selected),
+        overrides,
+    })
+}
+
+#[cfg(windows)]
 fn parse_windows_proxy_server(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -529,11 +677,22 @@ fn normalize_proxy_endpoint(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn should_bypass_host(host: &str, overrides: &[String]) -> bool {
-    let lower = host.to_lowercase();
+    let bare = host.trim_matches(['[', ']']);
+    let lower = bare.to_lowercase();
+    let parsed_ip = bare.parse::<IpAddr>().ok();
+
     for pat in overrides {
         if pat == "<local>" {
             if !lower.contains('.') {
                 return true;
+            }
+            continue;
+        }
+        if pat.contains('/') {
+            if let Some(ip) = parsed_ip {
+                if matches_ip_cidr(ip, pat) {
+                    return true;
+                }
             }
             continue;
         }
@@ -545,11 +704,65 @@ pub(crate) fn should_bypass_host(host: &str, overrides: &[String]) -> bool {
             if lower.ends_with(suffix) {
                 return true;
             }
-        } else if lower == *pat {
+        } else if lower == pat.trim_matches(['[', ']']) {
             return true;
         }
     }
     false
+}
+
+fn matches_ip_cidr(host_ip: IpAddr, cidr_pat: &str) -> bool {
+    let Some((net_raw, bits_raw)) = cidr_pat.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix_bits) = bits_raw.trim().parse::<u32>() else {
+        return false;
+    };
+    let clean_net = net_raw.trim().trim_matches(['[', ']']);
+
+    let net_ip = match clean_net.parse::<IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) if !clean_net.contains(':') => {
+            // Support macOS SystemConfiguration shorthand CIDRs such as `169.254/16` or `10/8`
+            let mut octets = [0u8; 4];
+            let mut count = 0usize;
+            for part in clean_net.split('.') {
+                if count >= 4 {
+                    return false;
+                }
+                let Ok(b) = part.parse::<u8>() else {
+                    return false;
+                };
+                octets[count] = b;
+                count += 1;
+            }
+            if count == 0 {
+                return false;
+            }
+            IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]))
+        }
+        Err(_) => return false,
+    };
+
+    match (host_ip, net_ip) {
+        (IpAddr::V4(h), IpAddr::V4(n)) if prefix_bits <= 32 => {
+            let mask = if prefix_bits == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix_bits)
+            };
+            (u32::from(h) & mask) == (u32::from(n) & mask)
+        }
+        (IpAddr::V6(h), IpAddr::V6(n)) if prefix_bits <= 128 => {
+            let mask = if prefix_bits == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix_bits)
+            };
+            (u128::from(h) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
 }
 
 // ============================================================================
@@ -636,13 +849,17 @@ async fn handle_socks5_bridge_client(
             if line.is_empty() {
                 continue;
             }
-            if line.to_ascii_lowercase().starts_with("proxy-connection:") {
+            let lower_line = line.to_ascii_lowercase();
+            if lower_line.starts_with("proxy-connection:") || lower_line.starts_with("connection:")
+            {
                 continue;
             }
             rewritten.push_str(line);
             rewritten.push_str("\r\n");
         }
-        rewritten.push_str("\r\n");
+        // Force single-request HTTP/1.1 framing per SOCKS5 tunnel so Keep-Alive pooling never
+        // sends a subsequent plain-HTTP request (potentially for another host) down this socket.
+        rewritten.push_str("Connection: close\r\n\r\n");
 
         socks_stream
             .write_all(rewritten.as_bytes())
@@ -1095,5 +1312,50 @@ mod tests {
         assert!(should_bypass_host("nas.local", &overrides));
         assert!(should_bypass_host("intranet", &overrides));
         assert!(!should_bypass_host("emby.example.com", &overrides));
+    }
+
+    #[test]
+    fn test_macos_scutil_proxy_parser_http_and_socks5() {
+        let clashx_out = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : localhost
+    2 : 192.168.0.0/16
+    3 : 172.16.0.0/12
+    4 : 169.254/16
+    5 : *.local
+  }
+  FTPPassive : 1
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : 127.0.0.1
+}"#;
+        let snap = parse_macos_scutil_proxy(clashx_out).expect("parsed macOS proxy");
+        assert!(snap.enabled);
+        assert_eq!(snap.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(should_bypass_host("192.168.50.2", &snap.overrides));
+        assert!(should_bypass_host("172.24.10.8", &snap.overrides));
+        assert!(should_bypass_host("169.254.12.9", &snap.overrides));
+        assert!(!should_bypass_host("172.32.0.1", &snap.overrides));
+        assert!(should_bypass_host("macmini.local", &snap.overrides));
+
+        let socks_only = r#"<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+}"#;
+        let snap_socks = parse_macos_scutil_proxy(socks_only).expect("parsed SOCKS5 proxy");
+        assert_eq!(
+            snap_socks.proxy_url.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
     }
 }

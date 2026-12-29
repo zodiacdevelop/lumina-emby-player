@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Film,
@@ -18,6 +18,10 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
+import {
+  IS_MACOS,
+  REVEAL_IN_FILE_MANAGER_LABEL,
+} from "../utils/platform";
 import {
   type ScrapedMediaGroup,
   formatBytes,
@@ -73,6 +77,18 @@ export const ExternalSourcesPage: React.FC = () => {
   const [endpoint, setEndpoint] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+
+  useEffect(() => {
+    if (!showAddModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !externalScanning) {
+        e.preventDefault();
+        setShowAddModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showAddModal, externalScanning]);
 
   const filteredGroups = useMemo(() => {
     const kw = searchTerm.trim().toLowerCase();
@@ -223,7 +239,9 @@ export const ExternalSourcesPage: React.FC = () => {
           <p className="mt-1.5 max-w-md text-xs leading-relaxed text-zinc-500">
             无需经过 Emby 服务端，可直接挂载小雅 Alist / 群晖 WebDAV、家庭 NAS
             的 SMB 共享路径（如{" "}
-            <code className="text-zinc-300">\\192.168.1.10\Movies</code>
+            <code className="text-zinc-300">
+              {IS_MACOS ? "/Volumes/Media" : "\\\\192.168.1.10\\Movies"}
+            </code>
             ）或本地硬盘影库目录，自动聚合剧集分季并生成海报墙。
           </p>
           <button
@@ -322,8 +340,16 @@ export const ExternalSourcesPage: React.FC = () => {
 
       {/* Add Storage Source Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-          <div className="surface-modal relative w-full max-w-md rounded-2xl p-6">
+        <div
+          onClick={() => {
+            if (!externalScanning) setShowAddModal(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="surface-modal relative w-full max-w-md rounded-2xl p-6"
+          >
             <button
               type="button"
               onClick={() => setShowAddModal(false)}
@@ -413,7 +439,7 @@ export const ExternalSourcesPage: React.FC = () => {
                     </div>
                     <div>
                       <label className="mb-1.5 block text-zinc-400">
-                        密码（DPAPI 加密）
+                        {IS_MACOS ? "密码（钥匙串加密）" : "密码（DPAPI 加密）"}
                       </label>
                       <input
                         type="password"
@@ -428,12 +454,18 @@ export const ExternalSourcesPage: React.FC = () => {
               ) : (
                 <div>
                   <label className="mb-1.5 block text-zinc-400">
-                    本地文件夹或 Windows SMB 路径
+                    {IS_MACOS
+                      ? "本地文件夹或访达已挂载的 SMB / NFS 网络卷"
+                      : "本地文件夹或 Windows SMB 路径"}
                   </label>
                   <div className="flex gap-2">
                     <input
                       type="text"
-                      placeholder="D:\Movies 或 \\192.168.1.10\Media"
+                      placeholder={
+                        IS_MACOS
+                          ? "/Volumes/Media 或 ~/Movies"
+                          : "D:\\Movies 或 \\\\192.168.1.10\\Media"
+                      }
                       value={endpoint}
                       onChange={(e) => setEndpoint(e.target.value)}
                       className="flex-1 rounded-lg border border-white/10 bg-black/35 px-3 py-2 text-white placeholder-zinc-600 outline-none focus:border-white/30"
@@ -508,7 +540,7 @@ export const ExternalSourcesPage: React.FC = () => {
               entries.push({ kind: "divider", id: "d1" });
               entries.push({
                 id: "reveal_ext",
-                label: "在资源管理器中显示",
+                label: REVEAL_IN_FILE_MANAGER_LABEL,
                 icon: <FolderOpen className="h-3.5 w-3.5" />,
                 onSelect: () => {
                   void invoke("reveal_in_explorer", {

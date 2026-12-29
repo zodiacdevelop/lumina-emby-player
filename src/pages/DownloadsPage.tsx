@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
+import { REVEAL_IN_FILE_MANAGER_LABEL } from "../utils/platform";
 import {
   type DownloadTask,
   type LocalPlaybackRecord,
@@ -87,7 +88,7 @@ export const DownloadsPage: React.FC = () => {
     }
     entries.push({
       id: "reveal_dl",
-      label: "在资源管理器中显示",
+      label: REVEAL_IN_FILE_MANAGER_LABEL,
       icon: <FolderOpen className="h-3.5 w-3.5" />,
       onSelect: () => {
         const target =
@@ -134,7 +135,7 @@ export const DownloadsPage: React.FC = () => {
     }
     entries.push({
       id: "reveal_rec",
-      label: "在资源管理器中显示文件",
+      label: REVEAL_IN_FILE_MANAGER_LABEL,
       icon: <FolderOpen className="h-3.5 w-3.5" />,
       onSelect: () => {
         void invoke("reveal_in_explorer", { path: rec.filePath }).catch((err) =>

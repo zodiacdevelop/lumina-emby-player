@@ -166,8 +166,7 @@ impl DownloadManager {
                     && t.item_id == item_id
                     && media_source_id
                         .filter(|m| !m.is_empty())
-                        .map(|m| t.media_source_id == m)
-                        .unwrap_or(true)
+                        .is_none_or(|m| t.media_source_id == m)
                     && PathBuf::from(&t.local_file_path).exists()
             })
             .cloned()
@@ -378,8 +377,7 @@ impl DownloadManager {
                     .iter()
                     .find(|t| t.server_id == server_id && t.item_id == item_id)
                     .and_then(|t| t.item_snapshot.run_time_ticks)
-                    .map(|rt| rt > 0 && ticks >= (rt * 93 / 100))
-                    .unwrap_or(false);
+                    .is_some_and(|rt| rt > 0 && ticks >= (rt * 93 / 100));
 
                 guard
                     .pending_syncs

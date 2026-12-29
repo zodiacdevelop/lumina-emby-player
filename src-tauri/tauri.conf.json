@@ -27,19 +27,17 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://embyimg.localhost https: http:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://embyimg.localhost"
+      "csp": "default-src 'self' ipc: http://ipc.localhost ipc://localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://embyimg.localhost embyimg: https: http:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ipc://localhost http://embyimg.localhost embyimg:"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
       "icons/icon.ico"
-    ],
-    "resources": [
-      "resources/*"
     ]
   }
 }

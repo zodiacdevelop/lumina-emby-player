@@ -38,17 +38,37 @@ export const SearchCommandModal: React.FC = () => {
   useEffect(() => {
     const searchBinding = resolveKeybindings(keybindings).globalSearch;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (hasActivePlayback) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      const inInput = tag === "INPUT" || tag === "TEXTAREA";
-      if (!showSearchModal && inInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.isComposing || e.keyCode === 229) return;
+      const st = useAppStore.getState();
+      if (
+        hasActivePlayback ||
+        st.showCloseConfirmModal ||
+        st.showAddServerModal ||
+        st.showRouteSwitcherModal
+      ) {
+        return;
+      }
+      if (e.key === "Escape" && showSearchModal) {
+        e.preventDefault();
+        setShowSearchModal(false);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const inEditable =
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(target?.isContentEditable);
+
+      // Never let single-key bindings trigger or close the search box while typing in an input
+      const hasCommandModifier = e.ctrlKey || e.metaKey || e.altKey;
+      if (inEditable && !hasCommandModifier) {
         return;
       }
       if (matchesShortcut(e, searchBinding)) {
         e.preventDefault();
         setShowSearchModal(!showSearchModal);
-      } else if (e.key === "Escape" && showSearchModal) {
-        setShowSearchModal(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -58,9 +78,11 @@ export const SearchCommandModal: React.FC = () => {
   useEffect(() => {
     if (!showSearchModal || !activeServerId || !query.trim()) {
       setResults([]);
+      setLoading(false);
       return;
     }
 
+    let cancelled = false;
     const timer = setTimeout(() => {
       setLoading(true);
       void invoke<EmbyItemsEnvelope>("fetch_library_items", {
@@ -72,12 +94,21 @@ export const SearchCommandModal: React.FC = () => {
           limit: 30,
         },
       })
-        .then((env) => setResults(env.Items))
-        .catch(() => setResults([]))
-        .finally(() => setLoading(false));
+        .then((env) => {
+          if (!cancelled) setResults(env.Items);
+        })
+        .catch(() => {
+          if (!cancelled) setResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
     }, 240);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [query, showSearchModal, activeServerId]);
 
   if (!showSearchModal) return null;

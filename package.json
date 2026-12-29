@@ -2,7 +2,7 @@
   "name": "lumina-emby-player",
   "private": true,
   "version": "0.2.0",
-  "description": "Infuse-inspired native HDR Emby Direct-Play client for Windows",
+  "description": "Infuse-inspired native HDR Emby Direct-Play client for Windows & macOS",
   "type": "module",
   "scripts": {
     "dev": "vite",

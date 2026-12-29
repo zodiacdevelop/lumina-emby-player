@@ -7,6 +7,7 @@ import {
   useAppStore,
 } from "../../stores/useAppStore";
 import { useMpvStore } from "../../stores/useMpvStore";
+import { IS_MACOS } from "../../utils/platform";
 import {
   type DanmakuEpisodeCandidate,
   type EmbyMediaItem,
@@ -556,7 +557,7 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = ({
                     <button
                       key={`${cand.source}_${cand.id}`}
                       type="button"
-                      disabled={mountingSubId === cand.id}
+                      disabled={mountingSubId !== null}
                       onClick={async () => {
                         setMountingSubId(cand.id);
                         try {
@@ -628,7 +629,9 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = ({
                 <div>
                   <div className="font-medium text-zinc-200">源码独占透传</div>
                   <div className="text-[10.5px] text-zinc-500">
-                    WASAPI Exclusive (TrueHD / DTS)
+                    {IS_MACOS
+                      ? "CoreAudio Hog Mode (AC3 / E-AC3)"
+                      : "WASAPI Exclusive (TrueHD / DTS)"}
                   </div>
                 </div>
                 <DrawerSwitch
@@ -811,7 +814,25 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = ({
             </div>
 
             <div className="border-t border-white/[0.07] pt-3">
-              <div className="flex gap-1.5">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (dmSearching || !dmSearchInput.trim()) return;
+                  setDmSearching(true);
+                  try {
+                    const list = await invoke<DanmakuEpisodeCandidate[]>(
+                      "search_danmaku_episodes",
+                      { keyword: dmSearchInput }
+                    );
+                    setDmSearchResults(list);
+                  } catch (err) {
+                    showToast(String(err));
+                  } finally {
+                    setDmSearching(false);
+                  }
+                }}
+                className="flex gap-1.5"
+              >
                 <input
                   type="text"
                   value={dmSearchInput}
@@ -820,27 +841,13 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = ({
                   className="flex-1 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1.5 text-white outline-none"
                 />
                 <button
-                  type="button"
+                  type="submit"
                   disabled={dmSearching}
-                  onClick={async () => {
-                    setDmSearching(true);
-                    try {
-                      const list = await invoke<DanmakuEpisodeCandidate[]>(
-                        "search_danmaku_episodes",
-                        { keyword: dmSearchInput }
-                      );
-                      setDmSearchResults(list);
-                    } catch (err) {
-                      showToast(String(err));
-                    } finally {
-                      setDmSearching(false);
-                    }
-                  }}
                   className="rounded-lg bg-white/14 px-3 py-1.5 font-medium text-white hover:bg-white/22"
                 >
                   {dmSearching ? "..." : "搜索"}
                 </button>
-              </div>
+              </form>
 
               <div className="mt-2 max-h-44 space-y-1 overflow-y-auto pr-1">
                 {(dmSearchResults.length > 0

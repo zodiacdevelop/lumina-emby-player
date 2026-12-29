@@ -1,4 +1,4 @@
-name: Build Windows Release
+name: Build Windows & macOS Release
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
@@ -89,9 +89,6 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Typecheck & build frontend bundle
-        run: npm run build
-
       - name: Run Rust Clippy lints & unit tests
         working-directory: src-tauri
         run: |
@@ -99,9 +96,9 @@ jobs:
           cargo test --lib
 
       - name: Build Tauri application & NSIS installer
-        run: npx tauri build
+        run: npx tauri build --bundles nsis
 
-      - name: Package Portable ZIP & checksums
+      - name: Package Windows Portable ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -118,25 +115,199 @@ jobs:
           Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
             Copy-Item $_.FullName -Destination $releaseDir -Force
           }
-
-          $hashes = Get-ChildItem $releaseDir -File | ForEach-Object {
-            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower()
-            "$h  $($_.Name)"
-          }
-          $hashes | Set-Content -Path "$releaseDir/SHA256SUMS.txt" -Encoding UTF8
           Get-ChildItem $releaseDir | Select-Object Name, Length
 
-      - name: Upload build artifacts
+      - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Lumina-Windows-x64
+          name: release-windows-x64
           path: artifacts/release/*
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
+  build-macos:
+    name: macOS (${{ matrix.arch_label }} · VideoToolbox & Apple EDR)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            rust_target: aarch64-apple-darwin
+            arch_label: arm64
+          - runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            arch_label: x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: ${{ matrix.rust_target }}
+
+      - name: Install libmpv (VideoToolbox / libplacebo / MoltenVK) & dylibbundler
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          brew install mpv molten-vk dylibbundler
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust Clippy lints & unit tests on macOS
+        working-directory: src-tauri
+        run: |
+          cargo clippy --lib -- -D warnings
+          cargo test --lib
+
+      - name: Build Tauri macOS .app bundle
+        run: npx tauri build --bundles app
+
+      - name: Bundle standalone libmpv.2.dylib + MoltenVK ICD, codesign & package DMG + .app.zip
+        run: |
+          set -euo pipefail
+          APP_BUNDLE="src-tauri/target/release/bundle/macos/Lumina.app"
+          FW_DIR="$APP_BUNDLE/Contents/Frameworks"
+          ICD_DIR="$APP_BUNDLE/Contents/Resources/vulkan/icd.d"
+          mkdir -p "$FW_DIR" "$ICD_DIR" "artifacts/release"
+
+          BREW_PREFIX="$(brew --prefix)"
+          MPV_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BREW_PREFIX/lib/libmpv.2.dylib")"
+          cp -f "$MPV_SRC" "$FW_DIR/libmpv.2.dylib"
+          chmod u+w "$FW_DIR/libmpv.2.dylib"
+          install_name_tool -id "@loader_path/libmpv.2.dylib" "$FW_DIR/libmpv.2.dylib"
+
+          MVK_PREFIX="$(brew --prefix molten-vk)"
+          if [ -f "$MVK_PREFIX/lib/libMoltenVK.dylib" ]; then
+            MVK_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$MVK_PREFIX/lib/libMoltenVK.dylib")"
+          else
+            MVK_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BREW_PREFIX/lib/libMoltenVK.dylib")"
+          fi
+          cp -f "$MVK_SRC" "$FW_DIR/libMoltenVK.dylib"
+          chmod u+w "$FW_DIR/libMoltenVK.dylib"
+          install_name_tool -id "@loader_path/libMoltenVK.dylib" "$FW_DIR/libMoltenVK.dylib"
+
+          SEARCH_FLAGS=("-s" "$BREW_PREFIX/lib" "-s" "$MVK_PREFIX/lib")
+          for opt_lib in "$BREW_PREFIX"/opt/*/lib; do
+            if [ -d "$opt_lib" ]; then
+              SEARCH_FLAGS+=("-s" "$opt_lib")
+            fi
+          done
+
+          yes quit | dylibbundler -of -b \
+            -x "$FW_DIR/libmpv.2.dylib" \
+            -x "$FW_DIR/libMoltenVK.dylib" \
+            -d "$FW_DIR" \
+            -p "@loader_path" \
+            "${SEARCH_FLAGS[@]}"
+
+          # Verify zero absolute Homebrew dylib references leaked into Contents/Frameworks
+          LEAKED=0
+          for dylib in "$FW_DIR"/*.dylib; do
+            if otool -L "$dylib" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew|/usr/local)/'; then
+              echo "ERROR: Unbundled Homebrew path leaked in $dylib" >&2
+              LEAKED=1
+            fi
+          done
+          if [ "$LEAKED" -ne 0 ]; then
+            exit 1
+          fi
+
+          cat > "$ICD_DIR/MoltenVK_icd.json" <<'EOF'
+          {
+            "file_format_version": "1.0.0",
+            "ICD": {
+              "library_path": "../../../Frameworks/libMoltenVK.dylib",
+              "api_version": "1.2.0"
+            }
+          }
+          EOF
+
+          # Individually sign every rewritten Mach-O dylib (required by Apple Silicon kernel enforcement)
+          for dylib in "$FW_DIR"/*.dylib; do
+            chmod u+w "$dylib"
+            codesign --force --sign - "$dylib"
+          done
+          codesign --force --deep --sign - "$APP_BUNDLE"
+
+          # 1. Create hot-updater archive preserving Framework symlinks & Mach-O signatures
+          ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "artifacts/release/Lumina-macOS-${{ matrix.arch_label }}.app.zip"
+
+          # 2. Create standalone drag-to-Applications DMG (with retry guard against Spotlight mds race)
+          DMG_STAGE="artifacts/dmg_stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_BUNDLE" "$DMG_STAGE/Lumina.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          DMG_OUT="artifacts/release/Lumina-macOS-${{ matrix.arch_label }}.dmg"
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "Lumina" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "hdiutil create failed after 5 attempts" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          ls -lh artifacts/release
+
+      - name: Upload macOS (${{ matrix.arch_label }}) build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch_label }}
+          path: artifacts/release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish Unified GitHub Release & Checksums
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build-windows
+      - build-macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all Windows & macOS release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-staging
+          merge-multiple: true
+
+      - name: Generate deterministic unified SHA256SUMS.txt
+        working-directory: release-staging
+        run: |
+          set -euo pipefail
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -exec basename {} + \
+            | LC_ALL=C sort \
+            | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/release/*
+          files: release-staging/*
           generate_release_notes: true

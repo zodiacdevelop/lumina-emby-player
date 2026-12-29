@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ChevronLeft,
@@ -24,6 +25,10 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../stores/useAppStore";
+import {
+  IS_MACOS,
+  handlePlatformWindowDragMouseDown,
+} from "../../utils/platform";
 import {
   formatShortcutDisplay,
   resolveKeybindings,
@@ -75,6 +80,9 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const [isMaximized, setIsMaximized] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   const activeDownloadingCount = downloads.filter(
     (d) => d.status === "downloading" || d.status === "queued"
@@ -94,43 +102,107 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
   );
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void appWin
-      .isMaximized()
-      .then((m) => setIsMaximized(m))
-      .catch(() => {});
+    let disposed = false;
+    let unlistenResize: (() => void) | undefined;
+    let settleTimerA: number | undefined;
+    let settleTimerB: number | undefined;
+
+    const syncWindowFlags = () => {
+      if (disposed) return;
+      void appWin
+        .isMaximized()
+        .then((m) => {
+          if (!disposed) setIsMaximized(m);
+        })
+        .catch(() => {});
+      void appWin
+        .isFullscreen()
+        .then((f) => {
+          if (!disposed) setIsFullscreen(f);
+        })
+        .catch(() => {});
+    };
+
+    syncWindowFlags();
+
+    const unlistenFsProm = listen<boolean>("fullscreen-changed", (ev) => {
+      if (!disposed) setIsFullscreen(ev.payload);
+    });
+
     void appWin
       .onResized(() => {
-        void appWin
-          .isMaximized()
-          .then((m) => setIsMaximized(m))
-          .catch(() => {});
+        if (disposed) return;
+        syncWindowFlags();
+        if (IS_MACOS) {
+          if (settleTimerA != null) window.clearTimeout(settleTimerA);
+          if (settleTimerB != null) window.clearTimeout(settleTimerB);
+          settleTimerA = window.setTimeout(syncWindowFlags, 260);
+          settleTimerB = window.setTimeout(syncWindowFlags, 720);
+        }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenResize = fn;
+        }
       });
+
     return () => {
-      if (unlisten) unlisten();
+      disposed = true;
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+      if (unlistenResize) unlistenResize();
+      void unlistenFsProm.then((fn) => fn());
+      if (settleTimerA != null) window.clearTimeout(settleTimerA);
+      if (settleTimerB != null) window.clearTimeout(settleTimerB);
     };
   }, []);
 
-  const handleHeaderDrag = (e: React.MouseEvent) => {
+  // Reset scroll viewport to top when switching to pages without custom scroll-position restoration
+  useEffect(() => {
     if (
-      e.button === 0 &&
-      !(e.target as HTMLElement).closest("button, input, select, a")
+      currentRoute.kind !== "home" &&
+      currentRoute.kind !== "library" &&
+      currentRoute.kind !== "favorites"
     ) {
-      if (e.detail === 2) {
-        void appWin.toggleMaximize();
-      } else {
-        void appWin.startDragging();
+      if (mainRef.current) {
+        mainRef.current.scrollTop = 0;
       }
     }
+  }, [currentRoute]);
+
+  const handleHeaderDoubleClick = (e: React.MouseEvent) => {
+    if (IS_MACOS) return;
+    if (
+      !isFullscreen &&
+      !(e.target as HTMLElement).closest("button, input, select, textarea, a")
+    ) {
+      void appWin.toggleMaximize();
+    }
   };
+
+  const handleHeaderDrag = (e: React.MouseEvent) => {
+    if (dragCleanupRef.current) {
+      dragCleanupRef.current();
+      dragCleanupRef.current = null;
+    }
+    handlePlatformWindowDragMouseDown(e, {
+      isFullscreen,
+      onCleanupRegister: (fn) => {
+        dragCleanupRef.current = fn;
+      },
+    });
+  };
+
+  const macWindowed = IS_MACOS && !isFullscreen;
 
   return (
     <div
       className={`flex h-screen w-screen overflow-hidden bg-[#0b0b0e] text-zinc-100 ${
-        isMaximized
+        IS_MACOS || isMaximized || isFullscreen
           ? "rounded-none border-0"
           : "rounded-xl border border-white/[0.07]"
       }`}
@@ -138,14 +210,21 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
       {/* Full-Height Matte Sidebar */}
       <aside
         className={`flex h-full flex-shrink-0 flex-col justify-between border-r border-white/[0.05] bg-[#101014] transition-[width] duration-250 ease-out ${
-          sidebarCollapsed ? "w-15" : "w-56"
+          sidebarCollapsed ? (macWindowed ? "w-19" : "w-15") : "w-56"
         }`}
       >
-        {/* Top Brand & Drag Header */}
+        {/* Top Brand & Drag Header (reserves native Traffic Lights space on macOS when windowed) */}
         <div
           onMouseDown={handleHeaderDrag}
-          className={`flex h-12 flex-shrink-0 items-center px-3.5 ${
-            sidebarCollapsed ? "justify-center" : "justify-between"
+          onDoubleClick={handleHeaderDoubleClick}
+          className={`flex flex-shrink-0 items-center ${
+            macWindowed
+              ? sidebarCollapsed
+                ? "h-20 flex-col justify-end px-2 pb-1.5"
+                : "h-12 justify-between pl-[78px] pr-3"
+              : sidebarCollapsed
+              ? "h-12 justify-center px-3.5"
+              : "h-12 justify-between px-3.5"
           }`}
         >
           {!sidebarCollapsed && (
@@ -153,6 +232,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
               <img
                 src="/app-icon.png"
                 alt="Lumina"
+                draggable={false}
                 className="h-5 w-5 rounded-[5px] object-cover shadow-sm"
                 onError={(e) => {
                   (e.currentTarget as HTMLImageElement).style.display = "none";
@@ -376,13 +456,17 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
 
       {/* Edge-to-Edge Main Content Stage with Floating Seamless Top Bar */}
       <div className="relative flex flex-1 flex-col overflow-hidden bg-[#0b0b0e]">
-        {/* Seamless Floating Overlay Header (No hard border box!) */}
-        <header
-          onMouseDown={handleHeaderDrag}
-          className="absolute inset-x-0 top-0 z-30 flex h-12 items-center justify-between px-5"
-        >
+        {/* Seamless Floating Overlay Header (pointer-events-none below 28px drag strip so scrolled controls & scrollbar stay interactive) */}
+        <header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex h-12 items-center justify-between px-5">
+          {/* Dedicated Top 28px Drag Strip (leaves 8px on right edge for custom scrollbar thumb) */}
+          <div
+            onMouseDown={handleHeaderDrag}
+            onDoubleClick={handleHeaderDoubleClick}
+            className="pointer-events-auto absolute left-0 right-2 top-0 h-7"
+          />
+
           {/* Left: Subtle Floating Back Button */}
-          <div>
+          <div className="pointer-events-auto relative z-10">
             {historyStack.length > 0 && (
               <button
                 type="button"
@@ -396,7 +480,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
           </div>
 
           {/* Right: Quiet Search Pill + Clean Windows Controls */}
-          <div className="flex items-center gap-2.5">
+          <div className="pointer-events-auto relative z-10 flex items-center gap-2.5">
             {servers.length > 0 && (
               <button
                 type="button"
@@ -412,34 +496,39 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
               </button>
             )}
 
-            <div className="flex items-center rounded-full border border-white/[0.07] bg-black/35 p-0.5 backdrop-blur-md">
-              <button
-                type="button"
-                onClick={() => void appWin.minimize()}
-                className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
-              >
-                <Minus className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void appWin.toggleMaximize()}
-                className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
-              >
-                <Maximize2 className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void requestWindowClose()}
-                className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-rose-500/90 hover:text-white"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
+            {!IS_MACOS && (
+              <div className="flex items-center rounded-full border border-white/[0.07] bg-black/35 p-0.5 backdrop-blur-md">
+                <button
+                  type="button"
+                  onClick={() => void appWin.minimize()}
+                  className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void appWin.toggleMaximize()}
+                  className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <Maximize2 className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void requestWindowClose()}
+                  className="flex h-6.5 w-7.5 items-center justify-center rounded-full text-zinc-400 transition-colors hover:bg-rose-500/90 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         </header>
 
         {/* Scrollable Content Viewport */}
-        <main className="relative flex-1 overflow-y-auto overflow-x-hidden">
+        <main
+          ref={mainRef}
+          className="relative flex-1 overflow-y-auto overflow-x-hidden"
+        >
           {children}
         </main>
       </div>

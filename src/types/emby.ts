@@ -50,7 +50,7 @@ export interface PlayerSettings {
   hdrMode: "auto" | "passthrough" | "tonemap_sdr";
   audioExclusivePassthrough: boolean;
   audioNightMode: boolean;
-  hwdecMode: "d3d11va" | "nvdec" | "auto-safe";
+  hwdecMode: "d3d11va" | "nvdec" | "videotoolbox" | "auto-safe" | "no";
   bufferSizeMb: number;
   skipIntroMode: "auto" | "button" | "off";
   holdSpeedMultiplier: number;
@@ -82,7 +82,7 @@ export interface UpdateCheckResult {
   releaseNotes: string;
   publishedAt?: string | null;
   htmlUrl: string;
-  installMode: "nsis" | "portable" | string;
+  installMode: "nsis" | "portable" | "macos_app" | "macos_dmg" | string;
   assetName?: string | null;
   assetDownloadUrl?: string | null;
   assetSizeBytes: number;
@@ -289,6 +289,8 @@ export interface BootstrapPayload {
   mpvDllPath?: string | null;
   monitorHdr: MonitorHdrInfo;
   cacheSizeBytes: number;
+  platform?: "windows" | "macos" | "linux";
+  arch?: string;
 }
 
 export interface EmbyUserData {
@@ -496,6 +498,8 @@ export interface OnlineSubtitleCandidate {
   score?: number | null;
 }
 
+import { embyimgUrl, normalizeEmbyimgUrl } from "../utils/platform";
+
 export function embyImageUrl(
   serverId: string,
   itemId: string,
@@ -506,10 +510,14 @@ export function embyImageUrl(
   const params = new URLSearchParams();
   if (maxWidth > 0) params.set("maxWidth", String(maxWidth));
   if (tag) params.set("tag", tag);
-  return `http://embyimg.localhost/${encodeURIComponent(serverId)}/${encodeURIComponent(
-    itemId
-  )}/${type}?${params.toString()}`;
+  return embyimgUrl(
+    `${encodeURIComponent(serverId)}/${encodeURIComponent(
+      itemId
+    )}/${type}?${params.toString()}`
+  );
 }
+
+export { normalizeEmbyimgUrl };
 
 export function resolveBackdropUrl(
   serverId: string,

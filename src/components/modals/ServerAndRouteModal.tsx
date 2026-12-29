@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Check, Loader2, Plus, Trash2, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../stores/useAppStore";
+import { IS_MACOS } from "../../utils/platform";
 import type { ClientIdentityConfig, RoutePingResult } from "../../types/emby";
 
 export const AddServerModal: React.FC = () => {
@@ -32,6 +33,18 @@ export const AddServerModal: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!showAddServerModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setShowAddServerModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showAddServerModal, setShowAddServerModal]);
+
   if (!showAddServerModal) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -53,7 +66,8 @@ export const AddServerModal: React.FC = () => {
         identity: {
           preset,
           customClient: preset === "custom" ? customClient : null,
-          customDevice: preset === "custom" ? "Windows 11" : null,
+          customDevice:
+            preset === "custom" ? (IS_MACOS ? "Mac" : "Windows 11") : null,
           customVersion: preset === "custom" ? "8.0.6" : null,
           customUserAgent: preset === "custom" ? customUserAgent : null,
         },
@@ -322,6 +336,18 @@ export const RouteSwitcherModal: React.FC = () => {
   const [newUrl, setNewUrl] = useState("");
 
   useEffect(() => {
+    if (!showRouteSwitcherModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setShowRouteSwitcherModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showRouteSwitcherModal, setShowRouteSwitcherModal]);
+
+  useEffect(() => {
     if (showRouteSwitcherModal && server) {
       setTesting(true);
       void pingRoutes(server.id)
@@ -476,6 +502,7 @@ export const RouteSwitcherModal: React.FC = () => {
               <option value="lumina">默认</option>
               <option value="hills">Hills</option>
               <option value="emby_theater">Emby Theater</option>
+              <option value="custom">自定义</option>
             </select>
           </div>
 

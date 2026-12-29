@@ -186,9 +186,14 @@ impl ExternalSourceManager {
 
     fn get_payload_with_notice(&self, scan_notice: Option<String>) -> ExternalSourcesPayload {
         let guard = self.state.read();
+        let groups = guard
+            .groups
+            .iter()
+            .map(normalize_group_image_urls)
+            .collect();
         ExternalSourcesPayload {
             sources: guard.sources.iter().map(ExternalStorageSource::from).collect(),
-            groups: guard.groups.clone(),
+            groups,
             scan_notice,
         }
     }
@@ -205,7 +210,7 @@ impl ExternalSourceManager {
         episode_id: Option<&str>,
     ) -> Option<(String, ScrapedMediaGroup, ScrapedEpisodeItem)> {
         let guard = self.state.read();
-        let group = guard.groups.iter().find(|g| g.id == group_id)?.clone();
+        let group = normalize_group_image_urls(guard.groups.iter().find(|g| g.id == group_id)?);
         let ep = if let Some(eid) = episode_id {
             group
                 .episodes
@@ -580,7 +585,7 @@ fn scan_local_or_smb_directory(
                 .to_ascii_lowercase();
             let matched_subs: Vec<String> = dir_subs
                 .iter()
-                .filter(|(sub_lower, _)| !stem_lower.is_empty() && sub_lower.starts_with(&stem_lower))
+                .filter(|(sub_lower, _)| subtitle_matches_video_stem(sub_lower, &stem_lower))
                 .map(|(_, full)| full.clone())
                 .collect();
 
@@ -626,7 +631,7 @@ pub fn find_local_sibling_subtitles(video_path: &Path) -> Vec<String> {
         let p = entry.path();
         if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
             let nl = name.to_ascii_lowercase();
-            if is_subtitle_filename(&nl) && nl.starts_with(&stem_lower) {
+            if is_subtitle_filename(&nl) && subtitle_matches_video_stem(&nl, &stem_lower) {
                 subs.push(p.display().to_string());
             }
         }
@@ -762,7 +767,7 @@ async fn scan_webdav_directory(
                 .to_ascii_lowercase();
             let matched_subs: Vec<String> = dir_subs
                 .iter()
-                .filter(|(sl, _)| !stem_lower.is_empty() && sl.starts_with(&stem_lower))
+                .filter(|(sl, _)| subtitle_matches_video_stem(sl, &stem_lower))
                 .map(|(_, u)| u.clone())
                 .collect();
 
@@ -1191,7 +1196,7 @@ fn parse_media_filename(file_name: &str, parent_folder: &str) -> ParsedFilenameM
                 let st = t.trim_matches(|c: char| "()[]".contains(c));
                 !is_release_stop_token(st)
                     && !st.eq_ignore_ascii_case("season")
-                    && !(st.len() == 4 && st.parse::<u32>().map(|y| (1950..=2030).contains(&y)).unwrap_or(false))
+                    && !(st.len() == 4 && st.parse::<u32>().is_ok_and(|y| (1950..=2030).contains(&y)))
             })
             .collect();
         let candidate = p_tokens.join(" ");
@@ -1480,7 +1485,29 @@ async fn query_tmdb_single(
 
 pub fn wrap_external_cached_image_url(remote_url: &str) -> String {
     let encoded = URL_SAFE_NO_PAD.encode(remote_url.as_bytes());
-    format!("http://embyimg.localhost/__extimg/{encoded}")
+    crate::protocol::embyimg_url(&format!("__extimg/{encoded}"))
+}
+
+fn normalize_group_image_urls(g: &ScrapedMediaGroup) -> ScrapedMediaGroup {
+    let mut cloned = g.clone();
+    cloned.poster_url = cloned
+        .poster_url
+        .as_deref()
+        .map(crate::protocol::normalize_embyimg_url);
+    cloned.backdrop_url = cloned
+        .backdrop_url
+        .as_deref()
+        .map(crate::protocol::normalize_embyimg_url);
+    cloned
+}
+
+/// Ensures `Episode 1` (`Show.S01E1`) never falsely matches `Episode 10` (`Show.S01E10.ass`)
+/// by requiring an explicit delimiter character immediately following the video stem.
+fn subtitle_matches_video_stem(sub_lower: &str, stem_lower: &str) -> bool {
+    if stem_lower.is_empty() || !sub_lower.starts_with(stem_lower) {
+        return false;
+    }
+    sub_lower[stem_lower.len()..].starts_with(['.', '_', '-', ' ', '[', '('])
 }
 
 fn now_ms() -> u64 {
@@ -1550,5 +1577,21 @@ mod tests {
         let m2 = parse_media_filename("EP07.1080p.mkv", "葬送的芙莉莲 (2023)");
         assert_eq!(m2.clean_title, "葬送的芙莉莲");
         assert_eq!(m2.episode, Some(7));
+    }
+
+    #[test]
+    fn test_sibling_subtitle_stem_boundary_prevents_ep1_matching_ep10() {
+        assert!(subtitle_matches_video_stem(
+            "show.s01e1.zh-cn.ass",
+            "show.s01e1"
+        ));
+        assert!(subtitle_matches_video_stem(
+            "show.s01e1[chs].srt",
+            "show.s01e1"
+        ));
+        assert!(!subtitle_matches_video_stem(
+            "show.s01e10.ass",
+            "show.s01e1"
+        ));
     }
 }
