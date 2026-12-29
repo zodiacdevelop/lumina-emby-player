@@ -163,11 +163,38 @@ jobs:
 
       - name: Install libmpv (VideoToolbox / libplacebo / MoltenVK) & dylibbundler
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew install mpv molten-vk dylibbundler
+          set -euo pipefail
+          if [ "${{ matrix.arch_label }}" = "x64" ]; then
+            # Homebrew terminated Intel x86_64 binary bottles in Sept 2026 (unsupported Tier 3).
+            # Install official MacPorts prebuilt binary packages (/opt/local) on macOS 15 Sequoia x86_64.
+            OS_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
+            if [ -n "${GH_TOKEN:-}" ]; then
+              REL_JSON="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/macports/macports-base/releases/latest")"
+            else
+              REL_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/macports/macports-base/releases/latest")"
+            fi
+            MP_URL="$(printf '%s' "$REL_JSON" | python3 -c "import sys,json; a=json.load(sys.stdin).get('assets',[]); print(next((x['browser_download_url'] for x in a if '-${OS_MAJOR}-' in x['name'] and x['name'].endswith('.pkg')), ''))")"
+            if [ -z "$MP_URL" ]; then
+              echo "ERROR: Could not locate MacPorts installer .pkg for macOS ${OS_MAJOR}" >&2
+              exit 1
+            fi
+            echo "Downloading MacPorts from $MP_URL..."
+            curl -fL --retry 3 -o "$RUNNER_TEMP/MacPorts.pkg" "$MP_URL"
+            sudo installer -pkg "$RUNNER_TEMP/MacPorts.pkg" -target /
+            echo "/opt/local/bin" >> "$GITHUB_PATH"
+            export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+            sudo /opt/local/bin/port -N selfupdate
+            sudo /opt/local/bin/port -N install mpv MoltenVK dylibbundler
+          else
+            brew install mpv molten-vk dylibbundler
+          fi
 
       - name: Install frontend dependencies
         run: npm ci
@@ -189,41 +216,53 @@ jobs:
           ICD_DIR="$APP_BUNDLE/Contents/Resources/vulkan/icd.d"
           mkdir -p "$FW_DIR" "$ICD_DIR" "artifacts/release"
 
-          BREW_PREFIX="$(brew --prefix)"
-          MPV_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BREW_PREFIX/lib/libmpv.2.dylib")"
+          if [ "${{ matrix.arch_label }}" = "x64" ]; then
+            export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+            PKG_PREFIX="/opt/local"
+            MVK_PREFIX="/opt/local"
+          else
+            PKG_PREFIX="$(brew --prefix)"
+            MVK_PREFIX="$(brew --prefix molten-vk)"
+          fi
+
+          MPV_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$PKG_PREFIX/lib/libmpv.2.dylib")"
           cp -f "$MPV_SRC" "$FW_DIR/libmpv.2.dylib"
           chmod u+w "$FW_DIR/libmpv.2.dylib"
           install_name_tool -id "@loader_path/libmpv.2.dylib" "$FW_DIR/libmpv.2.dylib"
 
-          MVK_PREFIX="$(brew --prefix molten-vk)"
-          if [ -f "$MVK_PREFIX/lib/libMoltenVK.dylib" ]; then
-            MVK_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$MVK_PREFIX/lib/libMoltenVK.dylib")"
-          else
-            MVK_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BREW_PREFIX/lib/libMoltenVK.dylib")"
-          fi
-          cp -f "$MVK_SRC" "$FW_DIR/libMoltenVK.dylib"
-          chmod u+w "$FW_DIR/libMoltenVK.dylib"
-          install_name_tool -id "@loader_path/libMoltenVK.dylib" "$FW_DIR/libMoltenVK.dylib"
-
-          SEARCH_FLAGS=("-s" "$BREW_PREFIX/lib" "-s" "$MVK_PREFIX/lib")
-          for opt_lib in "$BREW_PREFIX"/opt/*/lib; do
+          SEARCH_FLAGS=("-s" "$PKG_PREFIX/lib" "-s" "$MVK_PREFIX/lib")
+          for opt_lib in "$PKG_PREFIX"/opt/*/lib "$PKG_PREFIX"/libexec/*/lib; do
             if [ -d "$opt_lib" ]; then
               SEARCH_FLAGS+=("-s" "$opt_lib")
             fi
           done
 
+          BUNDLER_TARGETS=("-x" "$FW_DIR/libmpv.2.dylib")
+          if [ -f "$MVK_PREFIX/lib/libMoltenVK.dylib" ]; then
+            MVK_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$MVK_PREFIX/lib/libMoltenVK.dylib")"
+          elif [ -f "$PKG_PREFIX/lib/libMoltenVK.dylib" ]; then
+            MVK_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$PKG_PREFIX/lib/libMoltenVK.dylib")"
+          else
+            MVK_SRC=""
+          fi
+          if [ -n "$MVK_SRC" ]; then
+            cp -f "$MVK_SRC" "$FW_DIR/libMoltenVK.dylib"
+            chmod u+w "$FW_DIR/libMoltenVK.dylib"
+            install_name_tool -id "@loader_path/libMoltenVK.dylib" "$FW_DIR/libMoltenVK.dylib"
+            BUNDLER_TARGETS+=("-x" "$FW_DIR/libMoltenVK.dylib")
+          fi
+
           yes quit | dylibbundler -of -b \
-            -x "$FW_DIR/libmpv.2.dylib" \
-            -x "$FW_DIR/libMoltenVK.dylib" \
+            "${BUNDLER_TARGETS[@]}" \
             -d "$FW_DIR" \
             -p "@loader_path" \
             "${SEARCH_FLAGS[@]}"
 
-          # Verify zero absolute Homebrew dylib references leaked into Contents/Frameworks
+          # Verify zero absolute Homebrew or MacPorts dylib references leaked into Contents/Frameworks
           LEAKED=0
           for dylib in "$FW_DIR"/*.dylib; do
-            if otool -L "$dylib" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew|/usr/local)/'; then
-              echo "ERROR: Unbundled Homebrew path leaked in $dylib" >&2
+            if otool -L "$dylib" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew|/usr/local|/opt/local)/'; then
+              echo "ERROR: Unbundled package manager path leaked in $dylib" >&2
               LEAKED=1
             fi
           done

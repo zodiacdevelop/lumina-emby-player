@@ -73,15 +73,21 @@ pub struct EmbyMediaSource {
     pub id: String,
     pub name: Option<String>,
     pub path: Option<String>,
+    pub protocol: Option<String>,
     pub container: Option<String>,
     pub size: Option<u64>,
     pub bitrate: Option<i64>,
     pub run_time_ticks: Option<i64>,
     pub direct_stream_url: Option<String>,
+    pub transcoding_url: Option<String>,
+    #[serde(default)]
+    pub is_remote: bool,
     #[serde(default)]
     pub supports_direct_play: bool,
     #[serde(default)]
     pub supports_direct_stream: bool,
+    #[serde(default)]
+    pub required_http_headers: HashMap<String, String>,
     #[serde(default)]
     pub media_streams: Vec<EmbyMediaStream>,
 }
@@ -190,6 +196,8 @@ pub struct ResolvedPlaybackSession {
     pub media_source_id: String,
     pub direct_stream_url: String,
     pub user_agent: String,
+    #[serde(skip_serializing, default)]
+    pub stream_auth_header: Option<String>,
     pub start_position_sec: f64,
     pub duration_sec: f64,
     pub file_name: Option<String>,
@@ -239,18 +247,28 @@ impl EmbyClient {
         Self::build_headers(device_id, identity, token)
     }
 
-    fn build_headers(
+    fn format_mediabrowser_auth_value(
         device_id: &str,
         identity: &ClientIdentityConfig,
         token: Option<&str>,
-    ) -> HeaderMap {
-        let (client, device, version, ua) = identity.resolve();
+    ) -> String {
+        let (client, device, version, _) = identity.resolve();
         let mut auth = format!(
             "MediaBrowser Client=\"{client}\", Device=\"{device}\", DeviceId=\"{device_id}\", Version=\"{version}\""
         );
         if let Some(tok) = token {
             auth.push_str(&format!(", Token=\"{tok}\""));
         }
+        auth
+    }
+
+    fn build_headers(
+        device_id: &str,
+        identity: &ClientIdentityConfig,
+        token: Option<&str>,
+    ) -> HeaderMap {
+        let (_, _, _, ua) = identity.resolve();
+        let auth = Self::format_mediabrowser_auth_value(device_id, identity, token);
 
         let mut headers = HeaderMap::new();
         if let Ok(v) = HeaderValue::from_str(&ua) {
@@ -922,8 +940,33 @@ impl EmbyClient {
         }
         .ok_or_else(|| "当前影片没有可用的媒体源 (MediaSources 为空)".to_string())?;
 
-        let direct_stream_url =
+        let (direct_stream_url, is_external_http_stream) =
             build_direct_stream_url(&base, prefix, item_id, selected, &token, &play_session_id);
+
+        let effective_ua = selected
+            .required_http_headers
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case("user-agent") && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or(ua);
+
+        let required_auth = selected
+            .required_http_headers
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_string());
+
+        let stream_auth_header = if let Some(custom_auth) = required_auth {
+            Some(custom_auth)
+        } else if is_external_http_stream {
+            None
+        } else {
+            Some(Self::format_mediabrowser_auth_value(
+                device_id,
+                &server.identity,
+                Some(&token),
+            ))
+        };
 
         let external_subtitles = selected
             .media_streams
@@ -932,12 +975,7 @@ impl EmbyClient {
             .cloned()
             .collect();
 
-        let file_name = selected
-            .path
-            .as_deref()
-            .and_then(|p| p.rsplit(['/', '\\']).next())
-            .map(|s| s.to_string())
-            .or_else(|| selected.name.clone());
+        let file_name = extract_clean_display_file_name(selected, &item.name);
 
         let resolved_ticks = selected
             .run_time_ticks
@@ -950,7 +988,8 @@ impl EmbyClient {
             play_session_id,
             media_source_id: selected.id.clone(),
             direct_stream_url,
-            user_agent: ua,
+            user_agent: effective_ua,
+            stream_auth_header,
             start_position_sec,
             duration_sec,
             file_name,
@@ -1210,6 +1249,189 @@ pub fn normalize_server_url(raw: &str) -> String {
     }
 }
 
+fn is_known_media_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mkv"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "avi"
+            | "ts"
+            | "m2ts"
+            | "webm"
+            | "flv"
+            | "wmv"
+            | "mpg"
+            | "mpeg"
+            | "rmvb"
+            | "iso"
+    )
+}
+
+pub fn normalize_stream_container_ext(container: Option<&str>, path: Option<&str>) -> String {
+    if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+        let no_query = p.split(['?', '#']).next().unwrap_or(p);
+        if let Some(leaf) = no_query.rsplit(['/', '\\']).next() {
+            if let Some((_, raw_ext)) = leaf.rsplit_once('.') {
+                let lower = raw_ext.trim().to_ascii_lowercase();
+                if is_known_media_ext(&lower) {
+                    return lower;
+                }
+            }
+        }
+    }
+
+    if let Some(raw_cont) = container.map(str::trim).filter(|s| !s.is_empty()) {
+        let tokens: Vec<String> = raw_cont
+            .split(',')
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        // FFprobe reports MP4 as "mov,mp4,m4a,3gp,3g2,mj2" and MKV as "matroska,webm"
+        if tokens.iter().any(|t| t == "mp4") {
+            return "mp4".to_string();
+        }
+        if tokens.iter().any(|t| t == "mkv" || t == "matroska") {
+            return "mkv".to_string();
+        }
+        if tokens.iter().any(|t| t == "webm") {
+            return "webm".to_string();
+        }
+        if tokens.iter().any(|t| t == "m2ts") {
+            return "m2ts".to_string();
+        }
+        if tokens.iter().any(|t| t == "ts" || t == "mpegts") {
+            return "ts".to_string();
+        }
+        for preferred in ["m4v", "avi", "flv", "wmv", "mov", "mpg", "mpeg", "rmvb", "iso"] {
+            if tokens.iter().any(|t| t == preferred) {
+                return preferred.to_string();
+            }
+        }
+        if let Some(first) = tokens
+            .first()
+            .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return first.clone();
+        }
+    }
+
+    "mkv".to_string()
+}
+
+fn is_private_or_local_host(host: &str) -> bool {
+    let bare = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if bare.is_empty() || bare == "localhost" || bare.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    // Single-label internal Docker service hostname (e.g. `http://alist:5244/...`)
+    !bare.contains('.')
+}
+
+/// Checks whether an HTTP(S) `.strm` (`Protocol == "Http"`) URL in `MediaSource.Path` can be
+/// streamed directly by the client. Public `.strm` gateways (e.g. Jellyfin Tanhua / CDN signed
+/// URLs) MUST be streamed directly because Jellyfin returns `HTTP 400 Bad Request` on
+/// `/Videos/{id}/stream?static=true` for `Protocol == "Http"` sources; conversely, internal
+/// Docker URLs (`http://127.0.0.1:5244`, `http://alist:5244`) on a public server must fall
+/// through to `/Videos/{id}/stream` so the server's `emby2Alist` reverse proxy can rewrite them.
+fn is_client_reachable_http_strm_path(raw_path: &str, server_base: &str) -> bool {
+    let Ok(strm_url) = reqwest::Url::parse(raw_path) else {
+        return false;
+    };
+    if !matches!(strm_url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(strm_host) = strm_url.host_str() else {
+        return false;
+    };
+
+    let server_host = reqwest::Url::parse(server_base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_default();
+
+    if !server_host.is_empty() && strm_host.eq_ignore_ascii_case(&server_host) {
+        return true;
+    }
+
+    if is_private_or_local_host(strm_host) {
+        // Only reachable if the Emby/Jellyfin server itself is on a private/local LAN
+        return !server_host.is_empty() && is_private_or_local_host(&server_host);
+    }
+
+    true
+}
+
+fn extract_clean_display_file_name(
+    source: &EmbyMediaSource,
+    fallback_title: &str,
+) -> Option<String> {
+    if let Some(p) = source.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if p.starts_with("http://") || p.starts_with("https://") {
+            let no_query = p.split(['?', '#']).next().unwrap_or(p);
+            if let Some(leaf) = no_query.rsplit('/').next().filter(|s| !s.is_empty()) {
+                if let Some((_, ext)) = leaf.rsplit_once('.') {
+                    if is_known_media_ext(&ext.to_ascii_lowercase()) {
+                        return Some(leaf.to_string());
+                    }
+                }
+            }
+            return source
+                .name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(fallback_title.to_string()));
+        }
+        if let Some(leaf) = p.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
+            return Some(leaf.to_string());
+        }
+    }
+    source
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| Some(fallback_title.to_string()))
+}
+
+fn resolve_relative_server_media_url(base: &str, prefix: &str, rel_or_abs: &str, token: &str) -> String {
+    let trimmed = rel_or_abs.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    let rel = trimmed.trim_start_matches('/');
+    let sep = if trimmed.contains('?') { '&' } else { '?' };
+    let lower = trimmed.to_ascii_lowercase();
+    let with_key = if lower.contains("api_key=") || lower.contains("apikey=") {
+        String::new()
+    } else {
+        format!("{sep}api_key={token}")
+    };
+    if rel.starts_with("emby/") || prefix.is_empty() {
+        format!("{base}/{rel}{with_key}")
+    } else {
+        format!("{base}{prefix}/{rel}{with_key}")
+    }
+}
+
+/// Returns `(resolved_stream_url, is_external_http_stream)`.
 fn build_direct_stream_url(
     base: &str,
     prefix: &str,
@@ -1217,36 +1439,57 @@ fn build_direct_stream_url(
     source: &EmbyMediaSource,
     token: &str,
     play_session_id: &str,
-) -> String {
-    if let Some(ds) = &source.direct_stream_url {
-        if ds.starts_with("http://") || ds.starts_with("https://") {
-            return ds.clone();
+) -> (String, bool) {
+    // 1. Remote HTTP `.strm` / external signed URL (`Protocol == "Http"` or HTTP(S) `Path`):
+    // Jellyfin rejects `/Videos/{id}/stream?static=true` with HTTP 400 on `Protocol == "Http"`
+    // sources and expects clients (Infuse / Hills / Lumina) to stream `source.path` directly.
+    if let Some(raw_path) = source.path.as_deref().map(str::trim) {
+        if (raw_path.starts_with("http://") || raw_path.starts_with("https://"))
+            && is_client_reachable_http_strm_path(raw_path, base)
+        {
+            return (raw_path.to_string(), true);
         }
-        let rel = ds.trim_start_matches('/');
-        let sep = if ds.contains('?') { '&' } else { '?' };
-        let with_key = if ds.contains("api_key=") {
-            String::new()
-        } else {
-            format!("{sep}api_key={token}")
-        };
-        return if rel.starts_with("emby/") || prefix.is_empty() {
-            format!("{base}/{rel}{with_key}")
-        } else {
-            format!("{base}{prefix}/{rel}{with_key}")
-        };
     }
 
-    let container = source
-        .container
+    // 2. Explicit `DirectStreamUrl` returned by Emby / Jellyfin `PlaybackInfo`
+    if let Some(ds) = source
+        .direct_stream_url
         .as_deref()
-        .unwrap_or("mkv")
-        .split(',')
-        .next()
-        .unwrap_or("mkv")
-        .trim();
-    format!(
-        "{base}{prefix}/Videos/{item_id}/stream.{container}?static=true&MediaSourceId={}&PlaySessionId={play_session_id}&api_key={token}",
-        source.id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let is_abs_external = (ds.starts_with("http://") || ds.starts_with("https://"))
+            && !ds.starts_with(base);
+        return (
+            resolve_relative_server_media_url(base, prefix, ds, token),
+            is_abs_external,
+        );
+    }
+
+    // 3. Transcoding URL fallback ONLY when server explicitly disallowed both DirectPlay & DirectStream
+    if !source.supports_direct_play && !source.supports_direct_stream {
+        if let Some(tr) = source
+            .transcoding_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return (
+                resolve_relative_server_media_url(base, prefix, tr, token),
+                false,
+            );
+        }
+    }
+
+    // 4. Standard Emby / Jellyfin static Direct-Play endpoint
+    let container =
+        normalize_stream_container_ext(source.container.as_deref(), source.path.as_deref());
+    (
+        format!(
+            "{base}{prefix}/Videos/{item_id}/stream.{container}?static=true&MediaSourceId={}&PlaySessionId={play_session_id}&api_key={token}",
+            source.id
+        ),
+        false,
     )
 }
 
@@ -1344,5 +1587,91 @@ fn extract_intro_credits_segments(
         intro_start_sec,
         intro_end_sec,
         credits_start_sec,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_jellyfin_http_strm_direct_play_and_ffprobe_containers() {
+        let jf_strm = EmbyMediaSource {
+            id: "c925bfb75eb03391efc00acb2f837b86".to_string(),
+            name: Some("Episode 01".to_string()),
+            protocol: Some("Http".to_string()),
+            container: Some("mov,mp4,m4a,3gp,3g2,mj2".to_string()),
+            path: Some(
+                "https://tanhuatv.site/Tanhua/Play/amVsbHlmaW4vMTIz?t=signed_token_123".to_string(),
+            ),
+            supports_direct_play: true,
+            supports_direct_stream: true,
+            ..Default::default()
+        };
+
+        let (url, is_ext) = build_direct_stream_url(
+            "https://tanhuatv.site",
+            "",
+            "c925bfb75eb03391efc00acb2f837b86",
+            &jf_strm,
+            "jf_secret",
+            "ps_1",
+        );
+        assert!(is_ext);
+        assert_eq!(
+            url,
+            "https://tanhuatv.site/Tanhua/Play/amVsbHlmaW4vMTIz?t=signed_token_123"
+        );
+        assert_eq!(
+            normalize_stream_container_ext(jf_strm.container.as_deref(), jf_strm.path.as_deref()),
+            "mp4"
+        );
+        assert_eq!(
+            extract_clean_display_file_name(&jf_strm, "Fallback Title").as_deref(),
+            Some("Episode 01")
+        );
+
+        // Internal Docker Alist URL on a public Emby server MUST NOT be returned directly
+        let docker_internal_strm = EmbyMediaSource {
+            id: "ms_docker".to_string(),
+            protocol: Some("Http".to_string()),
+            container: Some("matroska,webm".to_string()),
+            path: Some("http://172.17.0.1:5244/d/Movies/Dune.mkv".to_string()),
+            supports_direct_play: true,
+            ..Default::default()
+        };
+        let (docker_url, docker_ext) = build_direct_stream_url(
+            "https://emby.example.com",
+            "/emby",
+            "item_99",
+            &docker_internal_strm,
+            "tok_99",
+            "ps_99",
+        );
+        assert!(!docker_ext);
+        assert_eq!(
+            docker_url,
+            "https://emby.example.com/emby/Videos/item_99/stream.mkv?static=true&MediaSourceId=ms_docker&PlaySessionId=ps_99&api_key=tok_99"
+        );
+
+        // Home LAN NAS `.strm` pointing to LAN Alist MUST still be allowed directly
+        let lan_strm = EmbyMediaSource {
+            id: "ms_lan".to_string(),
+            protocol: Some("Http".to_string()),
+            container: Some("matroska,webm".to_string()),
+            path: Some("http://192.168.1.50:5244/d/Movies/Dune.mkv".to_string()),
+            supports_direct_play: true,
+            ..Default::default()
+        };
+        let (lan_url, lan_ext) = build_direct_stream_url(
+            "http://192.168.1.50:8096",
+            "",
+            "item_lan",
+            &lan_strm,
+            "tok_lan",
+            "ps_lan",
+        );
+        assert!(lan_ext);
+        assert_eq!(lan_url, "http://192.168.1.50:5244/d/Movies/Dune.mkv");
     }
 }

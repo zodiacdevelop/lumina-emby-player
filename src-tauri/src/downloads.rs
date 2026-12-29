@@ -205,15 +205,10 @@ impl DownloadManager {
             .find(|m| m.id == resolved.media_source_id)
             .or_else(|| resolved.media_sources.first());
 
-        let container = selected_source
-            .and_then(|s| s.container.as_deref())
-            .filter(|c| !c.trim().is_empty())
-            .unwrap_or("mkv")
-            .split(',')
-            .next()
-            .unwrap_or("mkv")
-            .trim()
-            .to_string();
+        let container = crate::emby::normalize_stream_container_ext(
+            selected_source.and_then(|s| s.container.as_deref()),
+            selected_source.and_then(|s| s.path.as_deref()),
+        );
 
         let task_id = format!("{}_{}_{}", server_id, item_id, resolved.media_source_id);
         let safe_filename = sanitize_file_stem(&task_id);
@@ -579,7 +574,7 @@ impl DownloadManager {
             .open_binary_download_stream(
                 &resolved.direct_stream_url,
                 &resolved.user_agent,
-                None,
+                resolved.stream_auth_header.as_deref(),
                 existing_len,
             )
             .await?;

@@ -55,20 +55,42 @@ mod imp {
         CreateWindowExW, DefWindowProcW, EnumChildWindows, GetClassNameW, GetWindowLongPtrW,
         GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
         RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, HCURSOR, HICON, NCCALCSIZE_PARAMS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-        SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-        WM_DESTROY, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
-        WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_BORDER,
-        WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+        ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON,
+        NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+        SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+        WM_KEYDOWN, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE,
+        WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_STATICEDGE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     };
 
     #[repr(C)]
+    #[derive(Clone, Copy, Default)]
     struct Win32Point {
         x: i32,
         y: i32,
+    }
+
+    #[repr(C)]
+    struct Win32MinMaxInfo {
+        pt_reserved: Win32Point,
+        pt_max_size: Win32Point,
+        pt_max_position: Win32Point,
+        pt_min_track_size: Win32Point,
+        pt_max_track_size: Win32Point,
+    }
+
+    #[repr(C)]
+    struct Win32WindowPos {
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
     }
 
     #[link(name = "user32")]
@@ -76,6 +98,17 @@ mod imp {
         fn SetFocus(hWnd: isize) -> isize;
         fn GetClientRect(hWnd: isize, lpRect: *mut RECT) -> i32;
         fn ClientToScreen(hWnd: isize, lpPoint: *mut Win32Point) -> i32;
+        fn GetWindowDC(hWnd: isize) -> isize;
+        fn ReleaseDC(hWnd: isize, hDC: isize) -> i32;
+        fn SetWindowRgn(hWnd: isize, hRgn: isize, bRedraw: i32) -> i32;
+        fn GetWindowRgn(hWnd: isize, hRgn: isize) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn PatBlt(hdc: isize, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32;
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -90,7 +123,16 @@ mod imp {
     const WM_APP_SET_FULLSCREEN: u32 = WM_APP + 0x42;
     const WM_APP_SET_VIDEO_VISIBLE: u32 = WM_APP + 0x43;
     const WM_APP_SET_PREVENT_SLEEP: u32 = WM_APP + 0x44;
+    const WM_SETTEXT_MSG: u32 = 0x000C;
+    const WM_ERASEBKGND_MSG: u32 = 0x0014;
+    const WM_GETMINMAXINFO_MSG: u32 = 0x0024;
+    const WM_WINDOWPOSCHANGING_MSG: u32 = 0x0046;
     const WM_STYLECHANGING_MSG: u32 = 0x007C;
+    const WM_STYLECHANGED_MSG: u32 = 0x007D;
+    const WM_SETICON_MSG: u32 = 0x0080;
+    const WM_NCUAHDRAWCAPTION_MSG: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME_MSG: u32 = 0x00AF;
+    const ROP_BLACKNESS: u32 = 0x0000_0042;
     const VK_ESCAPE_CODE: usize = 0x1B;
     const VK_F11_CODE: usize = 0x7A;
 
@@ -100,6 +142,7 @@ mod imp {
     const DWMWA_BORDER_COLOR: u32 = 34;
 
     const DWMNCRP_DISABLED: u32 = 1;
+    const DWMNCRP_ENABLED: u32 = 2;
     const DWMWCP_DONOTROUND: u32 = 1;
     const DWMWCP_ROUND: u32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
@@ -149,8 +192,16 @@ mod imp {
     ) {
         if disable_transitions {
             set_dwm_u32(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
-            set_dwm_u32(hwnd, DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED);
         }
+        set_dwm_u32(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            if square_corners {
+                DWMNCRP_DISABLED
+            } else {
+                DWMNCRP_ENABLED
+            },
+        );
         set_dwm_u32(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
         set_dwm_u32(
             hwnd,
@@ -161,6 +212,92 @@ mod imp {
                 DWMWCP_ROUND
             },
         );
+    }
+
+    #[inline]
+    fn forbidden_chrome_styles() -> u32 {
+        (WS_CAPTION | WS_BORDER | WS_DLGFRAME).0
+    }
+
+    #[inline]
+    fn forbidden_chrome_exstyles() -> u32 {
+        // Note: win32kfull automatically forces WS_EX_WINDOWEDGE whenever WS_THICKFRAME is set,
+        // so stripping WS_EX_WINDOWEDGE would cause redundant SetWindowLongPtrW calls on WM_MOVE.
+        // With WS_CAPTION stripped + DWMNCRP_ENABLED + DWMWA_COLOR_NONE, zero border is drawn.
+        (WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0
+    }
+
+    unsafe fn clear_uxtheme_window_region(hwnd: HWND) {
+        let probe = CreateRectRgn(0, 0, 0, 0);
+        if probe != 0 {
+            let rgn_type = GetWindowRgn(hwnd.0 as isize, probe);
+            let _ = DeleteObject(probe);
+            if rgn_type != 0 {
+                let _ = SetWindowRgn(hwnd.0 as isize, 0, 0);
+            }
+        }
+    }
+
+    /// Zeroes `main_hwnd`'s 32bpp DWM GDI Redirection Bitmap to `ARGB(0, 0, 0, 0)`.
+    /// Because `tao` enables `DwmEnableBlurBehindWindow` with an empty region on
+    /// transparent windows, `ROP_BLACKNESS` (`0x00000000`) produces 100% alpha-transparent
+    /// pixels, wiping out any classic/Vista non-client frame painted by `user32`/`uxtheme`.
+    unsafe fn scrub_transparent_gdi_surface(hwnd: HWND) {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let w = (rect.right - rect.left).max(1);
+            let h = (rect.bottom - rect.top).max(1);
+            let hdc = GetWindowDC(hwnd.0 as isize);
+            if hdc != 0 {
+                let _ = PatBlt(hdc, 0, 0, w, h, ROP_BLACKNESS);
+                let _ = ReleaseDC(hwnd.0 as isize, hdc);
+            }
+        }
+    }
+
+    /// Permanently strips `WS_CAPTION | WS_BORDER | WS_DLGFRAME` and 3D border extended
+    /// styles from `main_hwnd` while keeping `WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX
+    /// | WS_MAXIMIZEBOX` in windowed/maximized mode so 8-edge resize, Aero Snap, drag,
+    /// and taskbar minimize/maximize continue to work natively.
+    unsafe fn sanitize_main_window_styles(hwnd: HWND, is_fullscreen: bool) {
+        let curr_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let desired_style = if is_fullscreen {
+            let strip = (WS_CAPTION
+                | WS_BORDER
+                | WS_DLGFRAME
+                | WS_THICKFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_MAXIMIZE)
+                .0 as isize;
+            let add = (WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0 as isize;
+            (curr_style & !strip) | add
+        } else {
+            let strip = (WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_POPUP).0 as isize;
+            let add = (WS_THICKFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_CLIPCHILDREN
+                | WS_CLIPSIBLINGS)
+                .0 as isize;
+            (curr_style & !strip) | add
+        };
+        if desired_style != curr_style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, desired_style);
+        }
+
+        let curr_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired_ex = curr_ex & !(forbidden_chrome_exstyles() as isize);
+        if desired_ex != curr_ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_ex);
+        }
+
+        clear_uxtheme_window_region(hwnd);
     }
 
     #[repr(C)]
@@ -219,8 +356,6 @@ mod imp {
             let ref_ptr = Arc::into_raw(comp.clone()) as usize;
             unsafe {
                 let main_hwnd = HWND(main_hwnd_isize as *mut c_void);
-                apply_borderless_dwm_attributes(main_hwnd, IsZoomed(main_hwnd).as_bool(), false);
-
                 let ok = SetWindowSubclass(
                     main_hwnd,
                     Some(main_window_subclass_proc),
@@ -230,6 +365,10 @@ mod imp {
                 if !ok.as_bool() {
                     return Err("SetWindowSubclass failed on main Tauri window".to_string());
                 }
+
+                sanitize_main_window_styles(main_hwnd, false);
+                apply_borderless_dwm_attributes(main_hwnd, IsZoomed(main_hwnd).as_bool(), false);
+
                 let _ = SetWindowPos(
                     main_hwnd,
                     HWND::default(),
@@ -241,9 +380,11 @@ mod imp {
                         | SWP_NOACTIVATE
                         | SWP_NOOWNERZORDER
                         | SWP_NOZORDER
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                        | SWP_NOMOVE
+                        | SWP_NOSIZE,
                 );
+                clear_uxtheme_window_region(main_hwnd);
+                scrub_transparent_gdi_surface(main_hwnd);
             }
 
             Ok(comp)
@@ -323,8 +464,12 @@ mod imp {
             let is_fs = self.is_fullscreen.load(Ordering::SeqCst);
             let square = is_fs || IsZoomed(main_hwnd).as_bool();
 
+            sanitize_main_window_styles(main_hwnd, is_fs);
             apply_borderless_dwm_attributes(main_hwnd, square, false);
             apply_borderless_dwm_attributes(video_hwnd, square, true);
+            if visible {
+                scrub_transparent_gdi_surface(main_hwnd);
+            }
 
             if visible && !IsIconic(main_hwnd).as_bool() && IsWindowVisible(main_hwnd).as_bool() {
                 sync_video_bounds(main_hwnd, video_hwnd, is_fs);
@@ -444,19 +589,7 @@ mod imp {
                     apply_borderless_dwm_attributes(video_hwnd, true, true);
                 }
 
-                let chrome_bits = (WS_CAPTION
-                    | WS_THICKFRAME
-                    | WS_BORDER
-                    | WS_DLGFRAME
-                    | WS_SYSMENU
-                    | WS_MINIMIZEBOX
-                    | WS_MAXIMIZEBOX
-                    | WS_MAXIMIZE)
-                    .0 as isize;
-                let curr_style = GetWindowLongPtrW(main_hwnd, GWL_STYLE);
-                let fs_style = (curr_style & !chrome_bits)
-                    | ((WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0 as isize);
-                SetWindowLongPtrW(main_hwnd, GWL_STYLE, fs_style);
+                sanitize_main_window_styles(main_hwnd, true);
 
                 let _ = SetWindowPos(
                     main_hwnd,
@@ -467,6 +600,8 @@ mod imp {
                     mon_h,
                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
                 );
+                clear_uxtheme_window_region(main_hwnd);
+                scrub_transparent_gdi_surface(main_hwnd);
             } else {
                 self.is_fullscreen.store(false, Ordering::SeqCst);
 
@@ -475,19 +610,23 @@ mod imp {
                     (st.saved_rect, st.saved_style, st.was_maximized)
                 };
 
+                let strip_bits =
+                    (WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_POPUP | WS_MAXIMIZE).0 as isize;
+                let keep_bits = (WS_THICKFRAME
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX
+                    | WS_SYSMENU
+                    | WS_CLIPCHILDREN
+                    | WS_CLIPSIBLINGS
+                    | WS_VISIBLE)
+                    .0 as isize;
                 let base_style = if saved_style != 0 {
-                    (saved_style & !((WS_POPUP | WS_MAXIMIZE).0 as isize))
-                        | ((WS_THICKFRAME
-                            | WS_MINIMIZEBOX
-                            | WS_MAXIMIZEBOX
-                            | WS_SYSMENU
-                            | WS_VISIBLE)
-                            .0 as isize)
+                    (saved_style & !strip_bits) | keep_bits
                 } else {
-                    (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0
-                        as isize
+                    keep_bits
                 };
                 SetWindowLongPtrW(main_hwnd, GWL_STYLE, base_style);
+                sanitize_main_window_styles(main_hwnd, false);
 
                 let mut target_rect = saved_rect;
                 let rw = target_rect.right - target_rect.left;
@@ -516,6 +655,8 @@ mod imp {
                 if video_raw != 0 {
                     apply_borderless_dwm_attributes(video_hwnd, square, true);
                 }
+                clear_uxtheme_window_region(main_hwnd);
+                scrub_transparent_gdi_surface(main_hwnd);
             }
 
             if self.video_visible.load(Ordering::SeqCst) && video_raw != 0 {
@@ -523,6 +664,26 @@ mod imp {
             }
             restore_webview_focus(main_hwnd);
         }
+    }
+
+    /// Computes the exact maximized work-area rectangle for a borderless window without
+    /// `WS_CAPTION`. Without explicit `WM_GETMINMAXINFO` / `WM_WINDOWPOSCHANGING` bounds,
+    /// `win32kfull` maximizes a captionless `WS_THICKFRAME` window across the entire
+    /// `rcMonitor` (plus padded frame overhang), causing Windows Shell (`CRudeAppLauncher`)
+    /// to treat the window as fullscreen, demote `Shell_TrayWnd` behind `main_hwnd`, and let
+    /// `main_hwnd`'s transparent overhang swallow all clicks on the Windows Taskbar.
+    fn maximized_work_rect(mi: &MONITORINFO) -> RECT {
+        let mut rc = mi.rcWork;
+        if rc.left <= mi.rcMonitor.left
+            && rc.top <= mi.rcMonitor.top
+            && rc.right >= mi.rcMonitor.right
+            && rc.bottom >= mi.rcMonitor.bottom
+        {
+            // Auto-hide taskbar (`rcWork == rcMonitor`): keep 1px clear so Windows Shell
+            // never classifies maximized mode as exclusive fullscreen.
+            rc.bottom = (rc.bottom - 1).max(rc.top + 1);
+        }
+        rc
     }
 
     fn centered_work_rect(work: &RECT, pref_w: i32, pref_h: i32) -> RECT {
@@ -651,17 +812,100 @@ mod imp {
                     return LRESULT(0);
                 }
                 WM_STYLECHANGING_MSG => {
-                    if (wparam.0 as i32) == GWL_STYLE.0 && lparam.0 != 0 {
+                    if lparam.0 != 0 {
+                        let which = wparam.0 as i32;
                         let ss = &mut *(lparam.0 as *mut Win32StyleStruct);
-                        if comp.is_fullscreen.load(Ordering::SeqCst) {
-                            let forbidden = (WS_CAPTION
-                                | WS_THICKFRAME
-                                | WS_BORDER
-                                | WS_DLGFRAME
-                                | WS_SYSMENU)
-                                .0;
-                            ss.style_new = (ss.style_new & !forbidden) | WS_POPUP.0;
+                        if which == GWL_STYLE.0 {
+                            if comp.is_fullscreen.load(Ordering::SeqCst) {
+                                let forbidden = (WS_CAPTION
+                                    | WS_THICKFRAME
+                                    | WS_BORDER
+                                    | WS_DLGFRAME
+                                    | WS_SYSMENU
+                                    | WS_MINIMIZEBOX
+                                    | WS_MAXIMIZEBOX)
+                                    .0;
+                                ss.style_new = (ss.style_new & !forbidden)
+                                    | (WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0;
+                            } else {
+                                ss.style_new = (ss.style_new & !forbidden_chrome_styles())
+                                    | (WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0;
+                            }
                             return LRESULT(0);
+                        } else if which == GWL_EXSTYLE.0 {
+                            ss.style_new &= !forbidden_chrome_exstyles();
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                WM_STYLECHANGED_MSG => {
+                    clear_uxtheme_window_region(hwnd);
+                    scrub_transparent_gdi_surface(hwnd);
+                    return LRESULT(0);
+                }
+                WM_ERASEBKGND_MSG => {
+                    if wparam.0 != 0 {
+                        let mut rect = RECT::default();
+                        let (w, h) = if GetWindowRect(hwnd, &mut rect).is_ok() {
+                            (
+                                (rect.right - rect.left).max(1),
+                                (rect.bottom - rect.top).max(1),
+                            )
+                        } else {
+                            (4096, 4096)
+                        };
+                        let _ = PatBlt(wparam.0 as isize, 0, 0, w, h, ROP_BLACKNESS);
+                    }
+                    return LRESULT(1);
+                }
+                WM_GETMINMAXINFO_MSG => {
+                    let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    if !comp.is_fullscreen.load(Ordering::SeqCst) && lparam.0 != 0 {
+                        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                            let work = maximized_work_rect(&mi);
+                            let work_w = (work.right - work.left).max(1);
+                            let work_h = (work.bottom - work.top).max(1);
+                            let mmi = &mut *(lparam.0 as *mut Win32MinMaxInfo);
+                            mmi.pt_max_position.x = work.left - mi.rcMonitor.left;
+                            mmi.pt_max_position.y = work.top - mi.rcMonitor.top;
+                            mmi.pt_max_size.x = work_w;
+                            mmi.pt_max_size.y = work_h;
+                            mmi.pt_max_track_size.x = mmi.pt_max_track_size.x.max(work_w);
+                            mmi.pt_max_track_size.y = mmi.pt_max_track_size.y.max(work_h);
+                        }
+                    }
+                    return res;
+                }
+                WM_WINDOWPOSCHANGING_MSG => {
+                    if !comp.is_fullscreen.load(Ordering::SeqCst)
+                        && IsZoomed(hwnd).as_bool()
+                        && lparam.0 != 0
+                    {
+                        let wp = &mut *(lparam.0 as *mut Win32WindowPos);
+                        let moving = (wp.flags & SWP_NOMOVE.0) == 0;
+                        let sizing = (wp.flags & SWP_NOSIZE.0) == 0;
+                        if moving || sizing {
+                            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                            let mut mi = MONITORINFO {
+                                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                                ..Default::default()
+                            };
+                            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                                let work = maximized_work_rect(&mi);
+                                if moving {
+                                    wp.x = work.left;
+                                    wp.y = work.top;
+                                }
+                                if sizing {
+                                    wp.cx = (work.right - work.left).max(1);
+                                    wp.cy = (work.bottom - work.top).max(1);
+                                }
+                            }
                         }
                     }
                 }
@@ -676,7 +920,7 @@ mod imp {
                         let target_opt = if comp.is_fullscreen.load(Ordering::SeqCst) && has_mon {
                             Some(mi.rcMonitor)
                         } else if IsZoomed(hwnd).as_bool() && has_mon {
-                            Some(mi.rcWork)
+                            Some(maximized_work_rect(&mi))
                         } else {
                             None
                         };
@@ -694,14 +938,20 @@ mod imp {
                     return LRESULT(0);
                 }
                 WM_NCACTIVATE => {
-                    if comp.is_fullscreen.load(Ordering::SeqCst)
-                        || comp.video_visible.load(Ordering::Relaxed)
-                    {
-                        return LRESULT(1);
-                    }
-                    return DefWindowProcW(hwnd, msg, wparam, LPARAM(-1));
+                    let is_fs = comp.is_fullscreen.load(Ordering::Relaxed);
+                    sanitize_main_window_styles(hwnd, is_fs);
+                    let res = DefSubclassProc(hwnd, msg, wparam, LPARAM(-1));
+                    scrub_transparent_gdi_surface(hwnd);
+                    return res;
                 }
-                WM_NCPAINT => {
+                WM_SETTEXT_MSG | WM_SETICON_MSG => {
+                    let is_fs = comp.is_fullscreen.load(Ordering::Relaxed);
+                    sanitize_main_window_styles(hwnd, is_fs);
+                    let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    scrub_transparent_gdi_surface(hwnd);
+                    return res;
+                }
+                WM_NCPAINT | WM_NCUAHDRAWCAPTION_MSG | WM_NCUAHDRAWFRAME_MSG => {
                     return LRESULT(0);
                 }
                 WM_KEYDOWN => {
@@ -717,7 +967,11 @@ mod imp {
                 WM_WINDOWPOSCHANGED | WM_MOVE | WM_SIZE | WM_ACTIVATE | WM_SHOWWINDOW => {
                     let is_fs = comp.is_fullscreen.load(Ordering::Relaxed);
                     let square = is_fs || IsZoomed(hwnd).as_bool();
+                    sanitize_main_window_styles(hwnd, is_fs);
                     apply_borderless_dwm_attributes(hwnd, square, false);
+                    if msg == WM_SIZE || msg == WM_SHOWWINDOW {
+                        scrub_transparent_gdi_surface(hwnd);
+                    }
 
                     let video_hwnd =
                         HWND(comp.video_hwnd_raw.load(Ordering::Relaxed) as *mut c_void);
@@ -725,8 +979,10 @@ mod imp {
                         if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                             let _ = ShowWindow(video_hwnd, SW_HIDE);
                         } else {
+                            if !IsWindowVisible(video_hwnd).as_bool() {
+                                let _ = ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
+                            }
                             sync_video_bounds(hwnd, video_hwnd, is_fs);
-                            let _ = ShowWindow(video_hwnd, SW_SHOWNOACTIVATE);
                         }
                     } else if !video_hwnd.0.is_null() {
                         let _ = ShowWindow(video_hwnd, SW_HIDE);
@@ -734,6 +990,7 @@ mod imp {
                 }
                 WM_DISPLAYCHANGE => {
                     comp.display_changed_flag.store(true, Ordering::SeqCst);
+                    scrub_transparent_gdi_surface(hwnd);
                 }
                 WM_DESTROY => {
                     let _ = SetThreadExecutionState(ES_CONTINUOUS);
@@ -754,7 +1011,9 @@ mod imp {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_NCCALCSIZE | WM_NCPAINT => return LRESULT(0),
+            WM_NCCALCSIZE | WM_NCPAINT | WM_NCUAHDRAWCAPTION_MSG | WM_NCUAHDRAWFRAME_MSG => {
+                return LRESULT(0)
+            }
             WM_NCACTIVATE => return LRESULT(1),
             WM_KEYDOWN if wparam.0 == VK_ESCAPE_CODE || wparam.0 == VK_F11_CODE => {
                 let owner_raw = GetWindowLongPtrW(

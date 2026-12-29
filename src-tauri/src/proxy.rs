@@ -1204,7 +1204,7 @@ async fn fetch_with_manual_redirects(
     let origin_host = origin_url.host_str().unwrap_or("").to_ascii_lowercase();
     let mut current_url = origin_url;
 
-    for _hop in 0..8 {
+    for hop in 0..8 {
         let mut headers = HeaderMap::new();
         if let Ok(ua) = HeaderValue::from_str(user_agent) {
             headers.insert(USER_AGENT, ua);
@@ -1215,11 +1215,14 @@ async fn fetch_with_manual_redirects(
                 headers.insert(RANGE, rv);
             }
         }
-        if let Some(auth_val) = initial_auth_header {
-            let curr_host = current_url.host_str().unwrap_or("").to_ascii_lowercase();
-            if curr_host == origin_host {
-                if let Ok(av) = HeaderValue::from_str(auth_val) {
-                    headers.insert(reqwest::header::AUTHORIZATION, av);
+        if hop == 0 {
+            if let Some(auth_val) = initial_auth_header {
+                let curr_host = current_url.host_str().unwrap_or("").to_ascii_lowercase();
+                if curr_host == origin_host {
+                    if let Ok(av) = HeaderValue::from_str(auth_val) {
+                        headers.insert(reqwest::header::AUTHORIZATION, av.clone());
+                        headers.insert("X-Emby-Authorization", av);
+                    }
                 }
             }
         }

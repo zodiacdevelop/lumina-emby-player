@@ -22,9 +22,9 @@ use danmaku::{
 use dialogs::{is_supported_video_path, pick_folder_dialog, pick_open_file_dialog};
 use downloads::{DownloadManager, DownloadTask};
 use emby::{
-    normalize_server_url, EmbyClient, EmbyChapterInfo, EmbyItemsEnvelope, EmbyMediaItem,
-    EmbyMediaSource, EmbyMediaStream, HomeDashboardData, IntroCreditsSegment, LibraryQueryParams,
-    ResolvedPlaybackSession, RoutePingResult,
+    normalize_server_url, normalize_stream_container_ext, EmbyChapterInfo, EmbyClient,
+    EmbyItemsEnvelope, EmbyMediaItem, EmbyMediaSource, EmbyMediaStream, HomeDashboardData,
+    IntroCreditsSegment, LibraryQueryParams, ResolvedPlaybackSession, RoutePingResult,
 };
 use iptv::{IptvManager, LiveTvStatePayload};
 use mpv::{MpvEngine, MpvTelemetryState};
@@ -794,6 +794,7 @@ async fn start_playback(
             media_source_id: offline_task.media_source_id,
             direct_stream_url: offline_task.local_file_path,
             user_agent: "LuminaOfflineCache/1.0".to_string(),
+            stream_auth_header: None,
             start_position_sec: start_pos,
             duration_sec: dur_sec,
             file_name,
@@ -832,15 +833,20 @@ async fn start_playback(
         &mut resolved.segments,
     );
 
-    let container_ext = resolved
+    let selected_src = resolved
         .media_sources
         .iter()
         .find(|m| m.id == resolved.media_source_id)
-        .and_then(|m| m.container.as_deref());
-    let local_relay_stream_url = state.proxy.register_stream(
+        .or_else(|| resolved.media_sources.first());
+    let container_ext = normalize_stream_container_ext(
+        selected_src.and_then(|m| m.container.as_deref()),
+        selected_src.and_then(|m| m.path.as_deref()),
+    );
+    let local_relay_stream_url = state.proxy.register_authenticated_stream(
         resolved.direct_stream_url.clone(),
         resolved.user_agent.clone(),
-        container_ext,
+        resolved.stream_auth_header.clone(),
+        Some(&container_ext),
     );
 
     state.mpv.load_stream(
