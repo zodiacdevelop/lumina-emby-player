@@ -127,12 +127,13 @@ jobs:
 
   build-macos:
     name: macOS (${{ matrix.arch_label }} · VideoToolbox & Apple EDR)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest
+          - runner: macos-15
             rust_target: aarch64-apple-darwin
             arch_label: arm64
           - runner: macos-15-intel
@@ -191,7 +192,7 @@ jobs:
             echo "/opt/local/bin" >> "$GITHUB_PATH"
             export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
             sudo /opt/local/bin/port -N selfupdate
-            sudo /opt/local/bin/port -N install mpv MoltenVK dylibbundler
+            sudo /opt/local/bin/port -N install mpv dylibbundler
           else
             brew install mpv molten-vk dylibbundler
           fi

@@ -503,7 +503,7 @@ fn parse_extm3u(sub_id: &str, content: &str) -> (Vec<LiveChannel>, Option<String
                 .rsplit_once(',')
                 .map(|(_, t)| t.trim())
                 .filter(|t| !t.is_empty())
-                .or_else(|| pending_tvg_name.as_deref())
+                .or(pending_tvg_name.as_deref())
                 .unwrap_or("未命名频道")
                 .to_string();
             pending_name = Some(title);

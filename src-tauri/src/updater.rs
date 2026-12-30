@@ -1802,7 +1802,7 @@ pub fn extract_sha256_for_filename(sums_text: &str, asset_name: &str) -> Option<
 
 pub fn normalize_version_str(v: &str) -> String {
     v.trim()
-        .trim_start_matches(|c| c == 'v' || c == 'V')
+        .trim_start_matches(['v', 'V'])
         .trim()
         .to_string()
 }

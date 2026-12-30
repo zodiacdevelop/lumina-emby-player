@@ -811,31 +811,29 @@ mod imp {
                     }
                     return LRESULT(0);
                 }
-                WM_STYLECHANGING_MSG => {
-                    if lparam.0 != 0 {
-                        let which = wparam.0 as i32;
-                        let ss = &mut *(lparam.0 as *mut Win32StyleStruct);
-                        if which == GWL_STYLE.0 {
-                            if comp.is_fullscreen.load(Ordering::SeqCst) {
-                                let forbidden = (WS_CAPTION
-                                    | WS_THICKFRAME
-                                    | WS_BORDER
-                                    | WS_DLGFRAME
-                                    | WS_SYSMENU
-                                    | WS_MINIMIZEBOX
-                                    | WS_MAXIMIZEBOX)
-                                    .0;
-                                ss.style_new = (ss.style_new & !forbidden)
-                                    | (WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0;
-                            } else {
-                                ss.style_new = (ss.style_new & !forbidden_chrome_styles())
-                                    | (WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0;
-                            }
-                            return LRESULT(0);
-                        } else if which == GWL_EXSTYLE.0 {
-                            ss.style_new &= !forbidden_chrome_exstyles();
-                            return LRESULT(0);
+                WM_STYLECHANGING_MSG if lparam.0 != 0 => {
+                    let which = wparam.0 as i32;
+                    let ss = &mut *(lparam.0 as *mut Win32StyleStruct);
+                    if which == GWL_STYLE.0 {
+                        if comp.is_fullscreen.load(Ordering::SeqCst) {
+                            let forbidden = (WS_CAPTION
+                                | WS_THICKFRAME
+                                | WS_BORDER
+                                | WS_DLGFRAME
+                                | WS_SYSMENU
+                                | WS_MINIMIZEBOX
+                                | WS_MAXIMIZEBOX)
+                                .0;
+                            ss.style_new = (ss.style_new & !forbidden)
+                                | (WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0;
+                        } else {
+                            ss.style_new = (ss.style_new & !forbidden_chrome_styles())
+                                | (WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0;
                         }
+                        return LRESULT(0);
+                    } else if which == GWL_EXSTYLE.0 {
+                        ss.style_new &= !forbidden_chrome_exstyles();
+                        return LRESULT(0);
                     }
                 }
                 WM_STYLECHANGED_MSG => {
@@ -881,30 +879,29 @@ mod imp {
                     }
                     return res;
                 }
-                WM_WINDOWPOSCHANGING_MSG => {
+                WM_WINDOWPOSCHANGING_MSG
                     if !comp.is_fullscreen.load(Ordering::SeqCst)
                         && IsZoomed(hwnd).as_bool()
-                        && lparam.0 != 0
-                    {
-                        let wp = &mut *(lparam.0 as *mut Win32WindowPos);
-                        let moving = (wp.flags & SWP_NOMOVE.0) == 0;
-                        let sizing = (wp.flags & SWP_NOSIZE.0) == 0;
-                        if moving || sizing {
-                            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                            let mut mi = MONITORINFO {
-                                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                                ..Default::default()
-                            };
-                            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                                let work = maximized_work_rect(&mi);
-                                if moving {
-                                    wp.x = work.left;
-                                    wp.y = work.top;
-                                }
-                                if sizing {
-                                    wp.cx = (work.right - work.left).max(1);
-                                    wp.cy = (work.bottom - work.top).max(1);
-                                }
+                        && lparam.0 != 0 =>
+                {
+                    let wp = &mut *(lparam.0 as *mut Win32WindowPos);
+                    let moving = (wp.flags & SWP_NOMOVE.0) == 0;
+                    let sizing = (wp.flags & SWP_NOSIZE.0) == 0;
+                    if moving || sizing {
+                        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                            let work = maximized_work_rect(&mi);
+                            if moving {
+                                wp.x = work.left;
+                                wp.y = work.top;
+                            }
+                            if sizing {
+                                wp.cx = (work.right - work.left).max(1);
+                                wp.cy = (work.bottom - work.top).max(1);
                             }
                         }
                     }

@@ -1301,9 +1301,9 @@ async fn start_external_source_playback(
         .find_episode_for_playback(&group_id, episode_id.as_deref())
         .ok_or_else(|| "未找到目标媒体条目".to_string())?;
 
-    let start_pos = if start_from_beginning {
-        0.0
-    } else if episode.duration_sec > 30.0 && episode.position_sec >= episode.duration_sec * 0.94 {
+    let start_pos = if start_from_beginning
+        || (episode.duration_sec > 30.0 && episode.position_sec >= episode.duration_sec * 0.94)
+    {
         0.0
     } else {
         episode.position_sec.max(0.0)

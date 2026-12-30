@@ -238,17 +238,13 @@ fn is_allowed_external_image_url(url: &Url) -> bool {
         Some(url::Host::Ipv6(ip)) => !is_non_public_ipv6(ip),
         Some(url::Host::Domain(d)) => {
             let dl = d.trim_end_matches('.').to_ascii_lowercase();
-            if dl.is_empty()
+            !(dl.is_empty()
                 || dl == "localhost"
                 || dl.ends_with(".localhost")
                 || dl.ends_with(".local")
                 || dl.ends_with(".lan")
                 || dl.ends_with(".internal")
-                || !dl.contains('.')
-            {
-                return false;
-            }
-            true
+                || !dl.contains('.'))
         }
         None => false,
     }

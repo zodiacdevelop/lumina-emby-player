@@ -243,7 +243,7 @@ fn run_thumbnail_worker(
     let mut create_params = [
         MpvRenderParam {
             param_type: MPV_RENDER_PARAM_API_TYPE,
-            data: b"sw\0".as_ptr() as *mut c_void,
+            data: c"sw".as_ptr() as *mut c_void,
         },
         MpvRenderParam {
             param_type: MPV_RENDER_PARAM_INVALID,
@@ -395,7 +395,7 @@ fn run_thumbnail_worker(
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_FORMAT,
-                data: b"bgr0\0".as_ptr() as *mut c_void,
+                data: c"bgr0".as_ptr() as *mut c_void,
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_STRIDE,
@@ -488,12 +488,10 @@ fn wait_for_frame_ready(
         }
         let ev = unsafe { &*ev_ptr };
         match ev.event_id {
-            MPV_EVENT_NONE => {
-                if saw_new_start && saw_restart {
-                    let flags = unsafe { (api.render_context_update)(render_ctx) };
-                    if (flags & 1) != 0 || saw_render_flag {
-                        return true;
-                    }
+            MPV_EVENT_NONE if saw_new_start && saw_restart => {
+                let flags = unsafe { (api.render_context_update)(render_ctx) };
+                if (flags & 1) != 0 || saw_render_flag {
+                    return true;
                 }
             }
             MPV_EVENT_SHUTDOWN => {
@@ -504,22 +502,18 @@ fn wait_for_frame_ready(
                 saw_restart = false;
                 saw_render_flag = false;
             }
-            MPV_EVENT_END_FILE => {
-                // Ignore END_FILE emitted for the previous file being replaced before START_FILE!
-                if saw_new_start {
-                    return false;
-                }
+            // Ignore END_FILE emitted for the previous file being replaced before START_FILE!
+            MPV_EVENT_END_FILE if saw_new_start => {
+                return false;
             }
             MPV_EVENT_FILE_LOADED => {
                 saw_new_start = true;
             }
-            MPV_EVENT_PLAYBACK_RESTART => {
-                if saw_new_start {
-                    saw_restart = true;
-                    let flags = unsafe { (api.render_context_update)(render_ctx) };
-                    if (flags & 1) != 0 || saw_render_flag {
-                        return true;
-                    }
+            MPV_EVENT_PLAYBACK_RESTART if saw_new_start => {
+                saw_restart = true;
+                let flags = unsafe { (api.render_context_update)(render_ctx) };
+                if (flags & 1) != 0 || saw_render_flag {
+                    return true;
                 }
             }
             _ => {}

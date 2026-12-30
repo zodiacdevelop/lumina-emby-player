@@ -529,10 +529,8 @@ async fn read_bounded_bytes(
 
 fn fold_u64_le_words(acc: u64, buf: &[u8]) -> u64 {
     let mut sum = acc;
-    for word in buf.chunks_exact(8) {
-        if let Ok(arr) = word.try_into() {
-            sum = sum.wrapping_add(u64::from_le_bytes(arr));
-        }
+    for &word in buf.as_chunks::<8>().0 {
+        sum = sum.wrapping_add(u64::from_le_bytes(word));
     }
     sum
 }
