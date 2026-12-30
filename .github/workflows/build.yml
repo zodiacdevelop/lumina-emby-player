@@ -253,7 +253,7 @@ jobs:
             BUNDLER_TARGETS+=("-x" "$FW_DIR/libMoltenVK.dylib")
           fi
 
-          yes quit | dylibbundler -of -b \
+          (yes quit || true) | dylibbundler -of -b \
             "${BUNDLER_TARGETS[@]}" \
             -d "$FW_DIR" \
             -p "@loader_path" \
@@ -271,7 +271,8 @@ jobs:
             exit 1
           fi
 
-          cat > "$ICD_DIR/MoltenVK_icd.json" <<'EOF'
+          if [ -f "$FW_DIR/libMoltenVK.dylib" ]; then
+            cat > "$ICD_DIR/MoltenVK_icd.json" <<'EOF'
           {
             "file_format_version": "1.0.0",
             "ICD": {
@@ -280,6 +281,7 @@ jobs:
             }
           }
           EOF
+          fi
 
           # Individually sign every rewritten Mach-O dylib (required by Apple Silicon kernel enforcement)
           for dylib in "$FW_DIR"/*.dylib; do
@@ -341,9 +343,16 @@ jobs:
         working-directory: release-staging
         run: |
           set -euo pipefail
-          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -exec basename {} + \
-            | LC_ALL=C sort \
-            | xargs sha256sum > SHA256SUMS.txt
+          shopt -s nullglob
+          rm -f SHA256SUMS.txt
+          export LC_ALL=C
+          FILES=(*)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No staged release artifacts found" >&2
+            exit 1
+          fi
+          sha256sum -- "${FILES[@]}" > /tmp/SHA256SUMS.txt
+          mv /tmp/SHA256SUMS.txt SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
