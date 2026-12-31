@@ -2377,9 +2377,21 @@ mod imp {
                     let restore_btns = move || unsafe {
                         let ns_win_raw = shared.ns_window_raw.load(Ordering::SeqCst);
                         let ns_view_raw = shared.video_nsview_raw.load(Ordering::SeqCst);
+                        let metal_view =
+                            shared.metal_nsview_raw.load(Ordering::SeqCst) as *mut c_void;
+                        let metal_layer =
+                            shared.metal_layer_raw.load(Ordering::SeqCst) as *mut c_void;
                         let live_fs = shared.is_fullscreen.load(Ordering::SeqCst);
                         if ns_view_raw != 0 {
                             sync_gl_view_corner_mask(ns_view_raw as *mut c_void, live_fs);
+                        }
+                        if !metal_view.is_null() && !metal_layer.is_null() {
+                            sync_metal_layer_metrics(
+                                ns_win_raw as *mut c_void,
+                                metal_view,
+                                metal_layer,
+                                live_fs,
+                            );
                         }
                         if ns_win_raw != 0 {
                             set_nswindow_traffic_lights_hidden(ns_win_raw as *mut c_void, false);

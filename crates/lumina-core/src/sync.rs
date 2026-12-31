@@ -4,7 +4,7 @@ use crate::storage::{
     SeriesSkipRule, StorageManager,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
 
 const SYNC_ENVELOPE_FORMAT: &str = "lumina-e2e-sync-v1";
 const SYNC_AEAD_AAD: &[u8] = b"lumina-e2e-sync-v1";
@@ -230,6 +229,9 @@ impl CloudSyncService {
         let mut cfg = self.storage.config.write();
 
         // 1. Merge servers (re-encrypting tokens with this machine's DPAPI / macOS Keychain!)
+        // Matches either by UUID `id` OR by logical server identity `(server_type, user_id, route_url)`
+        // so two devices that logged into the same Emby/Jellyfin server independently before enabling
+        // sync merge cleanly without creating duplicate server entries or breaking local downloads.
         for rs in remote.servers {
             let Ok(re_encrypted) = dpapi_encrypt(&rs.access_token) else {
                 continue;
@@ -246,16 +248,43 @@ impl CloudSyncService {
                 encrypted_token: re_encrypted,
                 identity: rs.identity,
             };
-            if let Some(existing) = cfg.servers.iter_mut().find(|s| s.id == profile.id) {
+            if let Some(existing) = cfg
+                .servers
+                .iter_mut()
+                .find(|s| is_same_logical_server(s, &profile))
+            {
+                let preserved_local_id = existing.id.clone();
+                let merged_routes = merge_server_routes(&existing.routes, &profile.routes);
+                let next_active_route = if merged_routes
+                    .iter()
+                    .any(|r| r.id == existing.active_route_id)
+                {
+                    existing.active_route_id.clone()
+                } else {
+                    merged_routes
+                        .first()
+                        .map(|r| r.id.clone())
+                        .unwrap_or_else(|| profile.active_route_id.clone())
+                };
                 *existing = profile;
+                existing.id = preserved_local_id;
+                existing.routes = merged_routes;
+                existing.active_route_id = next_active_route;
             } else {
                 cfg.servers.push(profile);
             }
         }
-        if cfg.active_server_id.is_none() {
-            cfg.active_server_id = remote
+        if cfg.active_server_id.is_none()
+            || !cfg
+                .servers
+                .iter()
+                .any(|s| Some(s.id.as_str()) == cfg.active_server_id.as_deref())
+        {
+            let remote_valid = remote
                 .active_server_id
-                .or_else(|| cfg.servers.first().map(|s| s.id.clone()));
+                .filter(|rid| cfg.servers.iter().any(|s| &s.id == rid));
+            cfg.active_server_id =
+                remote_valid.or_else(|| cfg.servers.first().map(|s| s.id.clone()));
         }
 
         // 2. Merge series skip rules
@@ -266,19 +295,10 @@ impl CloudSyncService {
         // 3. Merge local playback history keeping newest timestamp per path
         merge_local_history(&mut cfg.local_history, remote.local_history);
 
-        // 4. Apply portable settings while preserving THIS device's cloud_sync auth & platform hwdec
-        let local_sync = cfg.settings.cloud_sync.clone();
-        let local_hwdec = cfg.settings.hwdec_mode.clone();
-        let mut merged_settings = remote.settings;
-        merged_settings.cloud_sync = local_sync;
-        merged_settings.hwdec_mode = local_hwdec;
-        for (k, v) in &cfg.settings.keybindings {
-            merged_settings
-                .keybindings
-                .entry(k.clone())
-                .or_insert_with(|| v.clone());
-        }
-        cfg.settings = merged_settings;
+        // 4. Apply portable settings while strictly preserving THIS device's machine-local
+        // settings (sync auth, OS hardware decoder, macOS render backend, local proxy, local
+        // filesystem shader paths, window close behavior, and non-empty local API keys).
+        cfg.settings = merge_portable_player_settings(&cfg.settings, remote.settings);
 
         Ok((cfg.servers.len(), cfg.local_history.len()))
     }
@@ -407,12 +427,41 @@ impl CloudSyncService {
             .json()
             .await
             .map_err(|e| format!("解析 Gist 响应失败: {e}"))?;
-        val.get("files")
+        let file_obj = val
+            .get("files")
             .and_then(|f| f.get(GIST_SYNC_FILENAME))
-            .and_then(|f| f.get("content"))
+            .ok_or_else(|| format!("Gist 中未找到 {GIST_SYNC_FILENAME}"))?;
+
+        if file_obj.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(raw_url) = file_obj
+                .get("raw_url")
+                .and_then(|v| v.as_str())
+                .filter(|u| u.starts_with("https://"))
+            {
+                let raw_resp = self
+                    .proxy
+                    .api_client()
+                    .get(raw_url)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(USER_AGENT, "Lumina-Sync/0.3")
+                    .send()
+                    .await
+                    .map_err(|e| format!("拉取 Gist raw_url 失败: {e}"))?;
+                if !raw_resp.status().is_success() {
+                    return Err(format!("Gist raw_url 返回 HTTP {}", raw_resp.status()));
+                }
+                return raw_resp
+                    .text()
+                    .await
+                    .map_err(|e| format!("读取 Gist 完整内容失败: {e}"));
+            }
+        }
+
+        file_obj
+            .get("content")
             .and_then(|c| c.as_str())
             .map(|s| s.to_string())
-            .ok_or_else(|| format!("Gist 中未找到 {GIST_SYNC_FILENAME}"))
+            .ok_or_else(|| format!("Gist 文件 {GIST_SYNC_FILENAME} 内容为空"))
     }
 
     async fn s3_url_put(&self, cfg: &CloudSyncConfig, body: &str) -> Result<(), String> {
@@ -574,14 +623,118 @@ pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [
     acc
 }
 
+fn normalize_route_url_key(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn is_same_logical_server(a: &EmbyServerProfile, b: &EmbyServerProfile) -> bool {
+    if a.id == b.id {
+        return true;
+    }
+    if !a.server_type.eq_ignore_ascii_case(&b.server_type) {
+        return false;
+    }
+    if a.user_id.trim().is_empty() || a.user_id != b.user_id {
+        return false;
+    }
+    a.routes.iter().any(|ra| {
+        let ka = normalize_route_url_key(&ra.url);
+        !ka.is_empty() && b.routes.iter().any(|rb| normalize_route_url_key(&rb.url) == ka)
+    })
+}
+
+fn merge_server_routes(
+    local_routes: &[crate::storage::ServerRoute],
+    remote_routes: &[crate::storage::ServerRoute],
+) -> Vec<crate::storage::ServerRoute> {
+    let mut merged = local_routes.to_vec();
+    for rr in remote_routes {
+        let rk = normalize_route_url_key(&rr.url);
+        if rk.is_empty() {
+            continue;
+        }
+        if !merged
+            .iter()
+            .any(|lr| normalize_route_url_key(&lr.url) == rk)
+        {
+            merged.push(rr.clone());
+        }
+    }
+    merged
+}
+
+fn merge_portable_player_settings(
+    local: &PlayerSettings,
+    remote: PlayerSettings,
+) -> PlayerSettings {
+    let mut merged = remote;
+    // Machine-local / OS-specific fields must NEVER be overwritten by another device's snapshot
+    merged.cloud_sync = local.cloud_sync.clone();
+    merged.hwdec_mode = local.hwdec_mode.clone();
+    merged.macos_render_backend = local.macos_render_backend.clone();
+    merged.proxy_mode = local.proxy_mode.clone();
+    merged.custom_proxy_url = local.custom_proxy_url.clone();
+    merged.close_behavior = local.close_behavior.clone();
+    merged.custom_shader_paths = local.custom_shader_paths.clone();
+    if merged.shader_preset.eq_ignore_ascii_case("custom") && merged.custom_shader_paths.is_empty()
+    {
+        merged.shader_preset = "off".to_string();
+    }
+
+    // Preserve non-empty local API keys if remote snapshot did not include them
+    if merged
+        .tmdb_api_key
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        merged.tmdb_api_key = local.tmdb_api_key.clone();
+    }
+    if merged
+        .assrt_api_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        merged.assrt_api_token = local.assrt_api_token.clone();
+    }
+    if merged
+        .opensubtitles_api_key
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        merged.opensubtitles_api_key = local.opensubtitles_api_key.clone();
+    }
+    if merged
+        .danmaku_app_secret
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        merged.danmaku_app_secret = local.danmaku_app_secret.clone();
+    }
+
+    for (k, v) in &local.keybindings {
+        merged
+            .keybindings
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    merged
+}
+
+fn build_envelope_aad(format: &str, kdf: &str, iterations: u32) -> Vec<u8> {
+    format!("{format}|{kdf}|{iterations}").into_bytes()
+}
+
 fn random_bytes_16() -> [u8; 16] {
-    *Uuid::new_v4().as_bytes()
+    let key = ChaCha20Poly1305::generate_key(&mut OsRng);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&key[..16]);
+    out
 }
 
 fn random_nonce_12() -> [u8; 12] {
-    let raw = *Uuid::new_v4().as_bytes();
+    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
     let mut out = [0u8; 12];
-    out.copy_from_slice(&raw[..12]);
+    out.copy_from_slice(&nonce);
     out
 }
 
@@ -593,7 +746,9 @@ pub fn seal_sync_snapshot(
         serde_json::to_vec(snapshot).map_err(|e| format!("序列化快照失败: {e}"))?;
     let salt = random_bytes_16();
     let nonce_bytes = random_nonce_12();
+    let kdf = "pbkdf2-hmac-sha256";
     let key = pbkdf2_hmac_sha256_32(passphrase.as_bytes(), &salt, PBKDF2_ITERATIONS);
+    let aad = build_envelope_aad(SYNC_ENVELOPE_FORMAT, kdf, PBKDF2_ITERATIONS);
 
     let cipher = ChaCha20Poly1305::new((&key).into());
     let ciphertext = cipher
@@ -601,14 +756,14 @@ pub fn seal_sync_snapshot(
             Nonce::from_slice(&nonce_bytes),
             Payload {
                 msg: &plaintext,
-                aad: SYNC_AEAD_AAD,
+                aad: &aad,
             },
         )
         .map_err(|_| "ChaCha20-Poly1305 加密失败".to_string())?;
 
     Ok(EncryptedSyncEnvelope {
         format: SYNC_ENVELOPE_FORMAT.to_string(),
-        kdf: "pbkdf2-hmac-sha256".to_string(),
+        kdf: kdf.to_string(),
         iterations: PBKDF2_ITERATIONS,
         salt_b64: BASE64.encode(salt),
         nonce_b64: BASE64.encode(nonce_bytes),
@@ -625,9 +780,18 @@ pub fn open_sync_snapshot(
     if envelope.format != SYNC_ENVELOPE_FORMAT {
         return Err(format!("不支持的同步包版本: {}", envelope.format));
     }
+    if envelope.kdf != "pbkdf2-hmac-sha256" {
+        return Err(format!("不支持的密钥派生算法: {}", envelope.kdf));
+    }
+    if !(10_000..=2_000_000).contains(&envelope.iterations) {
+        return Err("同步包迭代参数超出安全范围".to_string());
+    }
     let salt = BASE64
         .decode(&envelope.salt_b64)
         .map_err(|_| "同步包 salt 解码失败".to_string())?;
+    if salt.len() < 16 {
+        return Err("同步包 salt 长度不足".to_string());
+    }
     let nonce_bytes = BASE64
         .decode(&envelope.nonce_b64)
         .map_err(|_| "同步包 nonce 解码失败".to_string())?;
@@ -638,18 +802,29 @@ pub fn open_sync_snapshot(
         .decode(&envelope.ciphertext_b64)
         .map_err(|_| "同步包密文解码失败".to_string())?;
 
-    let iters = envelope.iterations.clamp(1_000, 1_000_000);
-    let key = pbkdf2_hmac_sha256_32(passphrase.as_bytes(), &salt, iters);
+    let key = pbkdf2_hmac_sha256_32(passphrase.as_bytes(), &salt, envelope.iterations);
     let cipher = ChaCha20Poly1305::new((&key).into());
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &ciphertext,
-                aad: SYNC_AEAD_AAD,
-            },
-        )
-        .map_err(|_| "解密失败：同步口令错误或云端数据已被篡改".to_string())?;
+    let bound_aad = build_envelope_aad(&envelope.format, &envelope.kdf, envelope.iterations);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let plaintext = match cipher.decrypt(
+        nonce,
+        Payload {
+            msg: &ciphertext,
+            aad: &bound_aad,
+        },
+    ) {
+        Ok(pt) => pt,
+        // Backward compatibility for envelopes sealed with legacy static AAD
+        Err(_) => cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &ciphertext,
+                    aad: SYNC_AEAD_AAD,
+                },
+            )
+            .map_err(|_| "解密失败：同步口令错误或云端数据已被篡改".to_string())?,
+    };
 
     serde_json::from_slice::<SyncSnapshotPayload>(&plaintext)
         .map_err(|e| format!("解析同步内容失败: {e}"))
@@ -708,6 +883,62 @@ mod tests {
         raw[0] ^= 0xFF;
         tampered.ciphertext_b64 = BASE64.encode(raw);
         assert!(open_sync_snapshot(&tampered, "my-strong-sync-pass").is_err());
+
+        // Tampering with envelope KDF iterations must fail AAD / key verification
+        let mut downgraded = env.clone();
+        downgraded.iterations = 20_000;
+        assert!(open_sync_snapshot(&downgraded, "my-strong-sync-pass").is_err());
+    }
+
+    #[test]
+    fn test_merge_portable_settings_preserves_machine_local_fields_and_dedups_servers() {
+        let mut local = PlayerSettings::default();
+        local.hwdec_mode = "videotoolbox".to_string();
+        local.macos_render_backend = "metal_gpu_next".to_string();
+        local.proxy_mode = "direct".to_string();
+        local.custom_shader_paths = vec!["/Users/mac/shaders/cas.glsl".to_string()];
+        local.tmdb_api_key = Some("local-tmdb-key".to_string());
+
+        let mut remote = PlayerSettings::default();
+        remote.hwdec_mode = "d3d11va".to_string();
+        remote.macos_render_backend = "opengl_edr".to_string();
+        remote.proxy_mode = "custom".to_string();
+        remote.custom_shader_paths = vec![r"C:\Shaders\win.glsl".to_string()];
+        remote.buffer_size_mb = 512;
+        remote.tmdb_api_key = None;
+
+        let merged = merge_portable_player_settings(&local, remote);
+        assert_eq!(merged.hwdec_mode, "videotoolbox");
+        assert_eq!(merged.macos_render_backend, "metal_gpu_next");
+        assert_eq!(merged.proxy_mode, "direct");
+        assert_eq!(
+            merged.custom_shader_paths,
+            vec!["/Users/mac/shaders/cas.glsl".to_string()]
+        );
+        assert_eq!(merged.tmdb_api_key.as_deref(), Some("local-tmdb-key"));
+        assert_eq!(merged.buffer_size_mb, 512);
+
+        let srv_win = EmbyServerProfile {
+            id: "uuid-win".to_string(),
+            name: "Home Emby".to_string(),
+            server_system_name: None,
+            server_type: "emby".to_string(),
+            routes: vec![crate::storage::ServerRoute {
+                id: "r1".to_string(),
+                label: "Main".to_string(),
+                url: "https://emby.example.com/".to_string(),
+                last_ping_ms: None,
+            }],
+            active_route_id: "r1".to_string(),
+            username: "alice".to_string(),
+            user_id: "u-123".to_string(),
+            encrypted_token: "enc1".to_string(),
+            identity: crate::storage::ClientIdentityConfig::default(),
+        };
+        let mut srv_mac = srv_win.clone();
+        srv_mac.id = "uuid-mac".to_string();
+        srv_mac.routes[0].url = "https://EMBY.example.com".to_string();
+        assert!(is_same_logical_server(&srv_mac, &srv_win));
     }
 
     #[test]
