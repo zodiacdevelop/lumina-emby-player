@@ -1,4 +1,4 @@
-use crate::dialogs::is_supported_video_path;
+use crate::media_ext::is_supported_video_path;
 use crate::fs_utils::AtomicJsonStore;
 use crate::proxy::ProxyManager;
 use crate::storage::{dpapi_decrypt, dpapi_encrypt, StorageManager};
@@ -1507,7 +1507,7 @@ fn parse_kodi_nfo_xml(xml: &str) -> Option<LocalNfoMeta> {
 
 pub fn wrap_local_image_url(local_path: &str) -> String {
     let encoded = URL_SAFE_NO_PAD.encode(local_path.as_bytes());
-    crate::protocol::embyimg_url(&format!("__localimg/{encoded}"))
+    crate::media_ext::embyimg_url(&format!("__localimg/{encoded}"))
 }
 
 /// Clean zero-regex filename & release-tag parser extracting Title, Year, SxxExx, and HDR/4K badges
@@ -2009,7 +2009,7 @@ async fn query_tmdb_candidates(
 
 pub fn wrap_external_cached_image_url(remote_url: &str) -> String {
     let encoded = URL_SAFE_NO_PAD.encode(remote_url.as_bytes());
-    crate::protocol::embyimg_url(&format!("__extimg/{encoded}"))
+    crate::media_ext::embyimg_url(&format!("__extimg/{encoded}"))
 }
 
 fn normalize_group_image_urls(g: &ScrapedMediaGroup) -> ScrapedMediaGroup {
@@ -2017,11 +2017,11 @@ fn normalize_group_image_urls(g: &ScrapedMediaGroup) -> ScrapedMediaGroup {
     cloned.poster_url = cloned
         .poster_url
         .as_deref()
-        .map(crate::protocol::normalize_embyimg_url);
+        .map(crate::media_ext::normalize_embyimg_url);
     cloned.backdrop_url = cloned
         .backdrop_url
         .as_deref()
-        .map(crate::protocol::normalize_embyimg_url);
+        .map(crate::media_ext::normalize_embyimg_url);
     cloned
 }
 

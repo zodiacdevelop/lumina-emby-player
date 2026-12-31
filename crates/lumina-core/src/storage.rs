@@ -74,7 +74,7 @@ impl ClientIdentityConfig {
                 self.custom_version
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "0.2.0".to_string()),
+                    .unwrap_or_else(|| "0.3.0".to_string()),
                 self.custom_user_agent
                     .clone()
                     .filter(|s| !s.trim().is_empty())
@@ -83,7 +83,7 @@ impl ClientIdentityConfig {
             _ => (
                 "Lumina".to_string(),
                 default_platform_device_name().to_string(),
-                "0.2.0".to_string(),
+                "0.3.0".to_string(),
                 default_platform_lumina_ua(),
             ),
         }
@@ -102,11 +102,11 @@ fn default_platform_device_name() -> &'static str {
 
 fn default_platform_lumina_ua() -> String {
     if cfg!(target_os = "macos") {
-        "LuminaPlayer/0.2.0 (Macintosh; Mac OS X 15_2)".to_string()
+        "LuminaPlayer/0.3.0 (Macintosh; Mac OS X 15_2)".to_string()
     } else if cfg!(windows) {
-        "LuminaPlayer/0.2.0 (Windows NT 10.0; Win64; x64)".to_string()
+        "LuminaPlayer/0.3.0 (Windows NT 10.0; Win64; x64)".to_string()
     } else {
-        "LuminaPlayer/0.2.0 (X11; Linux x86_64)".to_string()
+        "LuminaPlayer/0.3.0 (X11; Linux x86_64)".to_string()
     }
 }
 

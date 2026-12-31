@@ -1,21 +1,30 @@
 pub mod compositor;
-pub mod danmaku;
 pub mod dialogs;
-pub mod downloads;
-pub mod emby;
-pub mod fs_utils;
-pub mod iptv;
 pub mod mpv;
 pub mod protocol;
-pub mod proxy;
-pub mod shaders;
-pub mod sources;
-pub mod storage;
-pub mod subtitle;
-pub mod sync;
 pub mod thumbnailer;
-pub mod trickplay;
 pub mod updater;
+
+pub use lumina_core::{
+    danmaku, downloads, emby, fs_utils, iptv, media_ext, proxy, shaders, sources, storage,
+    subtitle, sync, traits, trickplay,
+};
+
+struct TauriEventSink(AppHandle);
+
+impl traits::CoreEventSink for TauriEventSink {
+    fn emit_json(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.0.emit(event, payload);
+    }
+}
+
+struct TauriSpawner;
+
+impl traits::CoreSpawner for TauriSpawner {
+    fn spawn(&self, fut: traits::BoxFuture) {
+        tauri::async_runtime::spawn(fut);
+    }
+}
 
 use compositor::{MonitorHdrInfo, WindowCompositor};
 use danmaku::{
@@ -2537,16 +2546,21 @@ pub fn run() {
 
             let storage = Arc::new(StorageManager::new(app_data_dir, app_cache_dir.clone()));
             let initial_settings = storage.config.read().settings.clone();
+            let spawner: Arc<dyn traits::CoreSpawner> = Arc::new(TauriSpawner);
+            let event_sink: Arc<dyn traits::CoreEventSink> =
+                Arc::new(TauriEventSink(app.handle().clone()));
             let proxy = ProxyManager::new(
                 initial_settings.proxy_mode.clone(),
                 initial_settings.custom_proxy_url.clone(),
+                spawner.clone(),
             );
             let emby = Arc::new(EmbyClient::new(proxy.clone()));
             let danmaku = Arc::new(DanmakuService::new(proxy.clone()));
             let subtitle = Arc::new(SubtitleService::new(proxy.clone()));
             let trickplay = TrickplayService::new(proxy.clone(), &app_cache_dir);
             let downloads = DownloadManager::new(
-                app.handle().clone(),
+                event_sink,
+                spawner,
                 storage.clone(),
                 proxy.clone(),
                 emby.clone(),

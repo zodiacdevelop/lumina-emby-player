@@ -10,28 +10,7 @@ use tauri::{http, AppHandle, Manager};
 
 const MAX_EXT_IMAGE_BYTES: usize = 10 * 1024 * 1024; // 10 MB strict cap for external images
 
-/// Tauri v2 custom URI scheme origin:
-/// - Windows (WebView2 / Chromium): `http://embyimg.localhost`
-/// - macOS & Linux (WKWebView / WebKitGTK): `embyimg://localhost`
-#[cfg(windows)]
-pub const EMBYIMG_ORIGIN: &str = "http://embyimg.localhost";
-#[cfg(not(windows))]
-pub const EMBYIMG_ORIGIN: &str = "embyimg://localhost";
-
-pub fn embyimg_url(path: &str) -> String {
-    let clean = path.trim_start_matches('/');
-    format!("{EMBYIMG_ORIGIN}/{clean}")
-}
-
-pub fn normalize_embyimg_url(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("http://embyimg.localhost/") {
-        return embyimg_url(rest);
-    }
-    if let Some(rest) = url.strip_prefix("embyimg://localhost/") {
-        return embyimg_url(rest);
-    }
-    url.to_string()
-}
+pub use lumina_core::media_ext::{embyimg_url, normalize_embyimg_url, EMBYIMG_ORIGIN};
 
 pub async fn handle_emby_image_protocol(
     app: &AppHandle,

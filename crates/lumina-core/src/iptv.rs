@@ -148,7 +148,7 @@ impl IptvManager {
             enriched.logo_url = enriched
                 .logo_url
                 .as_deref()
-                .map(crate::protocol::normalize_embyimg_url);
+                .map(crate::media_ext::normalize_embyimg_url);
             enriched.is_favorite = favs.contains(&ch.id);
             enriched.epg = lookup_channel_epg(&enriched, &epg_map, now_sec);
             channels.push(enriched);
@@ -368,7 +368,7 @@ impl IptvManager {
                 .and_then(|t| t.get("Primary"))
                 .and_then(|v| v.as_str())
                 .map(|tag| {
-                    crate::protocol::embyimg_url(&format!(
+                    crate::media_ext::embyimg_url(&format!(
                         "{}/{}/Primary?maxWidth=240&tag={}",
                         server.id, item_id, tag
                     ))

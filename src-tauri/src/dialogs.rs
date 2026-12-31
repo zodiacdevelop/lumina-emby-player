@@ -2,7 +2,7 @@
 use libloading::Library;
 #[cfg(windows)]
 use std::ffi::c_void;
-use std::path::Path;
+pub use lumina_core::media_ext::is_supported_video_path;
 
 #[cfg(windows)]
 #[repr(C)]
@@ -161,32 +161,6 @@ const BIF_RETURNONLYFSDIRS: u32 = 0x00000001;
 const BIF_NEWDIALOGSTYLE: u32 = 0x00000040;
 #[cfg(windows)]
 const BIF_USENEWUI: u32 = BIF_NEWDIALOGSTYLE | 0x00000010;
-
-pub fn is_supported_video_path(path: &str) -> bool {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ext.as_str(),
-        "mkv"
-            | "mp4"
-            | "m4v"
-            | "mov"
-            | "avi"
-            | "ts"
-            | "m2ts"
-            | "mts"
-            | "webm"
-            | "flv"
-            | "wmv"
-            | "mpg"
-            | "mpeg"
-            | "rmvb"
-            | "iso"
-    )
-}
 
 #[cfg(windows)]
 pub fn pick_open_file_dialog(

@@ -1,3 +1,4 @@
+use crate::traits::{spawn_core, CoreSpawner};
 use futures_util::StreamExt;
 use parking_lot::RwLock;
 use reqwest::header::{
@@ -117,7 +118,11 @@ pub struct ProxyManager {
 }
 
 impl ProxyManager {
-    pub fn new(initial_mode: String, initial_custom_url: String) -> Arc<Self> {
+    pub fn new(
+        initial_mode: String,
+        initial_custom_url: String,
+        spawner: Arc<dyn CoreSpawner>,
+    ) -> Arc<Self> {
         let config = Arc::new(RwLock::new(ProxyConfigState {
             mode: initial_mode,
             custom_url: initial_custom_url,
@@ -187,13 +192,13 @@ impl ProxyManager {
         });
 
         let mgr_clone = mgr.clone();
-        tauri::async_runtime::spawn(async move {
+        spawn_core(&spawner, async move {
             if let Ok(listener) = TcpListener::from_std(std_listener) {
                 run_local_stream_relay(listener, mgr_clone).await;
             }
         });
 
-        tauri::async_runtime::spawn(async move {
+        spawn_core(&spawner, async move {
             if let Ok(listener) = TcpListener::from_std(socks_std_listener) {
                 run_http_to_socks5_bridge(listener, socks_target).await;
             }
