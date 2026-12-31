@@ -84,10 +84,10 @@ enum ActiveSessionTracker {
 
 #[derive(Debug, Clone)]
 struct SavedMiniPlayerBounds {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+    logical_x: f64,
+    logical_y: f64,
+    logical_width: f64,
+    logical_height: f64,
     was_maximized: bool,
 }
 
@@ -337,6 +337,10 @@ fn apply_mini_player_mode(app: &AppHandle, state: &AppState, enabled: bool) -> b
     if curr == enabled {
         return curr;
     }
+    // Never shrink the main library/settings UI into a chrome-less PiP window when nothing is playing
+    if enabled && state.active_session.lock().is_none() {
+        return false;
+    }
     let Some(win) = app.get_webview_window("main") else {
         return curr;
     };
@@ -346,17 +350,24 @@ fn apply_mini_player_mode(app: &AppHandle, state: &AppState, enabled: bool) -> b
             state.compositor.set_borderless_fullscreen(false);
             let _ = app.emit("fullscreen-changed", false);
         }
+        let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
         let was_maximized = win.is_maximized().unwrap_or(false);
         if was_maximized {
-            let _ = win.unmaximize();
-        }
-        if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
             *state.mini_player_saved_bounds.lock() = Some(SavedMiniPlayerBounds {
-                x: pos.x,
-                y: pos.y,
-                width: size.width,
-                height: size.height,
-                was_maximized,
+                logical_x: 120.0,
+                logical_y: 80.0,
+                logical_width: 1380.0,
+                logical_height: 860.0,
+                was_maximized: true,
+            });
+            let _ = win.unmaximize();
+        } else if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+            *state.mini_player_saved_bounds.lock() = Some(SavedMiniPlayerBounds {
+                logical_x: (pos.x as f64) / scale,
+                logical_y: (pos.y as f64) / scale,
+                logical_width: ((size.width as f64) / scale).max(1024.0),
+                logical_height: ((size.height as f64) / scale).max(640.0),
+                was_maximized: false,
             });
         }
 
@@ -386,13 +397,17 @@ fn apply_mini_player_mode(app: &AppHandle, state: &AppState, enabled: bool) -> b
         let _ = win.set_always_on_top(false);
         let _ = win.set_min_size(Some(tauri::LogicalSize::new(1024.0, 640.0)));
         if let Some(saved) = state.mini_player_saved_bounds.lock().take() {
-            let _ = win.set_size(tauri::PhysicalSize::new(
-                saved.width.max(1024),
-                saved.height.max(640),
+            let _ = win.set_size(tauri::LogicalSize::new(
+                saved.logical_width.max(1024.0),
+                saved.logical_height.max(640.0),
             ));
-            let _ = win.set_position(tauri::PhysicalPosition::new(saved.x, saved.y));
             if saved.was_maximized {
                 let _ = win.maximize();
+            } else {
+                let _ = win.set_position(tauri::LogicalPosition::new(
+                    saved.logical_x,
+                    saved.logical_y,
+                ));
             }
         } else {
             let _ = win.set_size(tauri::LogicalSize::new(1380.0, 860.0));
@@ -420,20 +435,44 @@ fn get_mpv_telemetry(state: State<'_, AppState>) -> MpvTelemetryState {
     state.mpv.state.lock().clone()
 }
 
+fn mpv_relevant_settings_changed(a: &PlayerSettings, b: &PlayerSettings) -> bool {
+    a.hdr_mode != b.hdr_mode
+        || a.audio_exclusive_passthrough != b.audio_exclusive_passthrough
+        || a.audio_night_mode != b.audio_night_mode
+        || a.hwdec_mode != b.hwdec_mode
+        || a.buffer_size_mb != b.buffer_size_mb
+        || a.hdr_subtitle_peak_nits != b.hdr_subtitle_peak_nits
+        || a.pgs_hdr_gray_dimming != b.pgs_hdr_gray_dimming
+        || (a.subtitle_scale - b.subtitle_scale).abs() > 1e-4
+        || a.secondary_sub_pos != b.secondary_sub_pos
+        || a.secondary_sub_ass_override != b.secondary_sub_ass_override
+        || a.shader_preset != b.shader_preset
+        || a.custom_shader_paths != b.custom_shader_paths
+        || a.custom_mpv_conf != b.custom_mpv_conf
+}
+
 #[tauri::command]
 fn update_player_settings(
     state: State<'_, AppState>,
     settings: PlayerSettings,
 ) -> Result<PlayerSettings, String> {
-    {
+    let (proxy_changed, mpv_changed) = {
         let mut cfg = state.storage.config.write();
+        let p_chg = cfg.settings.proxy_mode != settings.proxy_mode
+            || cfg.settings.custom_proxy_url != settings.custom_proxy_url;
+        let m_chg = mpv_relevant_settings_changed(&cfg.settings, &settings);
         cfg.settings = settings.clone();
-    }
+        (p_chg, m_chg)
+    };
     state.storage.save();
-    state
-        .proxy
-        .update_config(settings.proxy_mode.clone(), settings.custom_proxy_url.clone());
-    state.mpv.apply_hdr_and_audio_settings(&settings);
+    if proxy_changed {
+        state
+            .proxy
+            .update_config(settings.proxy_mode.clone(), settings.custom_proxy_url.clone());
+    }
+    if mpv_changed {
+        state.mpv.apply_hdr_and_audio_settings(&settings);
+    }
     Ok(settings)
 }
 
@@ -893,7 +932,14 @@ async fn cloud_sync_push(state: State<'_, AppState>) -> Result<CloudSyncOutcome,
 
 #[tauri::command]
 async fn cloud_sync_pull(state: State<'_, AppState>) -> Result<CloudSyncOutcome, String> {
-    state.sync.pull_and_merge().await
+    let outcome = state.sync.pull_and_merge().await?;
+    let merged_settings = state.storage.config.read().settings.clone();
+    state.proxy.update_config(
+        merged_settings.proxy_mode.clone(),
+        merged_settings.custom_proxy_url.clone(),
+    );
+    state.mpv.apply_hdr_and_audio_settings(&merged_settings);
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -1916,7 +1962,7 @@ fn mpv_set_video_eq(
 }
 
 #[tauri::command]
-fn mpv_take_screenshot(
+async fn mpv_take_screenshot(
     app: AppHandle,
     state: State<'_, AppState>,
     include_subtitles: bool,
@@ -1949,13 +1995,26 @@ fn mpv_take_screenshot(
     } else {
         safe_title
     };
-    let ts = std::time::SystemTime::now()
+    let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
-    let file_path = base_dir.join(format!("Lumina_{title_part}_{ts}.png"));
-    state.mpv.take_screenshot(&file_path, include_subtitles)?;
-    Ok(file_path.display().to_string())
+    let mut file_path = base_dir.join(format!("Lumina_{title_part}_{ts_ms}.png"));
+    if file_path.exists() {
+        for suffix in 1..=99u32 {
+            let candidate = base_dir.join(format!("Lumina_{title_part}_{ts_ms}_{suffix}.png"));
+            if !candidate.exists() {
+                file_path = candidate;
+                break;
+            }
+        }
+    }
+    let mpv_cl = state.mpv.clone();
+    let out_str = file_path.display().to_string();
+    tokio::task::spawn_blocking(move || mpv_cl.take_screenshot(&file_path, include_subtitles))
+        .await
+        .map_err(|e| format!("截图任务异常: {e}"))??;
+    Ok(out_str)
 }
 
 #[tauri::command]
@@ -2701,6 +2760,9 @@ pub fn run() {
                     }
                     "menu_toggle_fullscreen" => {
                         if let Some(st) = app_handle.try_state::<AppState>() {
+                            if st.mini_player_active.load(Ordering::SeqCst) {
+                                let _ = apply_mini_player_mode(app_handle, &st, false);
+                            }
                             let curr = st.compositor.is_borderless_fullscreen();
                             let next = st.compositor.set_borderless_fullscreen(!curr);
                             let _ = app_handle.emit("fullscreen-changed", next);
@@ -2969,11 +3031,20 @@ pub fn run() {
                             }
                         })
                     }) {
-                        if let Some(st) = app_handle.try_state::<AppState>() {
-                            restore_window_from_tray_inner(app_handle, &st);
-                            *st.pending_opened_video.lock() = Some(path_str.clone());
+                        let should_emit_live =
+                            if let Some(st) = app_handle.try_state::<AppState>() {
+                                restore_window_from_tray_inner(app_handle, &st);
+                                let consumed = *st.startup_video_consumed.lock();
+                                if !consumed {
+                                    *st.pending_opened_video.lock() = Some(path_str.clone());
+                                }
+                                consumed
+                            } else {
+                                false
+                            };
+                        if should_emit_live {
+                            let _ = app_handle.emit("open-local-video-request", path_str);
                         }
-                        let _ = app_handle.emit("open-local-video-request", path_str);
                     }
                     return;
                 }

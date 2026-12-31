@@ -643,8 +643,15 @@ fn scan_local_or_smb_directory(
             .unwrap_or("")
             .to_string();
         let size = fs::metadata(&root).map(|m| m.len()).unwrap_or(0);
-        let (local_nfo, local_poster_path, local_fanart_path) =
-            probe_local_nfo_and_artwork(&root);
+        let parsed = parse_media_filename(&fname, &parent_name);
+        let (local_nfo, local_poster_path, local_fanart_path) = probe_local_nfo_and_artwork(
+            &root,
+            LocalArtworkScope {
+                is_tv_episode: parsed.episode.is_some(),
+                allow_shared_movie_files: false,
+                allow_parent_show_dir: false,
+            },
+        );
         return Ok((
             vec![RawDiscoveredVideo {
                 file_name: fname,
@@ -720,6 +727,19 @@ fn scan_local_or_smb_directory(
             }
         }
 
+        let mut distinct_movies: std::collections::HashSet<(String, Option<u32>)> =
+            std::collections::HashSet::new();
+        let mut has_tv_episodes = false;
+        for (_, vname, _) in &dir_videos {
+            let pm = parse_media_filename(vname, &parent_label);
+            if pm.episode.is_some() {
+                has_tv_episodes = true;
+            } else {
+                distinct_movies.insert((pm.clean_title.trim().to_lowercase(), pm.year));
+            }
+        }
+        let is_dedicated_single_movie_dir = !has_tv_episodes && distinct_movies.len() == 1;
+
         for (vpath, vname, vsize) in dir_videos {
             if discovered.len() >= MAX_LOCAL_FILES {
                 truncated = true;
@@ -736,8 +756,16 @@ fn scan_local_or_smb_directory(
                 .map(|(_, full)| full.clone())
                 .collect();
 
-            let (local_nfo, local_poster_path, local_fanart_path) =
-                probe_local_nfo_and_artwork(&vpath);
+            let parsed_item = parse_media_filename(&vname, &parent_label);
+            let is_tv_ep = parsed_item.episode.is_some();
+            let (local_nfo, local_poster_path, local_fanart_path) = probe_local_nfo_and_artwork(
+                &vpath,
+                LocalArtworkScope {
+                    is_tv_episode: is_tv_ep,
+                    allow_shared_movie_files: !is_tv_ep && is_dedicated_single_movie_dir,
+                    allow_parent_show_dir: is_tv_ep && depth > 0,
+                },
+            );
             discovered.push(RawDiscoveredVideo {
                 file_name: vname,
                 parent_folder: parent_label.clone(),
@@ -1343,8 +1371,20 @@ fn apply_local_nfo_and_art_to_group(
     }
 }
 
+#[derive(Clone, Copy)]
+struct LocalArtworkScope {
+    is_tv_episode: bool,
+    /// True only when a directory holds a single logical movie (including multi-version copies),
+    /// preventing flat multi-movie directories from sharing one stray `movie.nfo` or `poster.jpg`.
+    allow_shared_movie_files: bool,
+    /// True only for TV episodes inside subfolders (`depth > 0`) so `../tvshow.nfo` & `../poster.jpg`
+    /// never escape outside the mounted external source root.
+    allow_parent_show_dir: bool,
+}
+
 fn probe_local_nfo_and_artwork(
     video_path: &Path,
+    scope: LocalArtworkScope,
 ) -> (Option<LocalNfoMeta>, Option<String>, Option<String>) {
     let Some(dir) = video_path.parent() else {
         return (None, None, None);
@@ -1353,16 +1393,25 @@ fn probe_local_nfo_and_artwork(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let parent_dir = dir.parent();
+    let parent_dir = if scope.allow_parent_show_dir {
+        dir.parent()
+    } else {
+        None
+    };
 
-    // Check Kodi/Emby standard NFO priority: <stem>.nfo -> movie.nfo -> tvshow.nfo -> ../tvshow.nfo
-    let mut nfo_candidates = vec![
-        dir.join(format!("{stem}.nfo")),
-        dir.join("movie.nfo"),
-        dir.join("tvshow.nfo"),
-    ];
-    if let Some(pd) = parent_dir {
-        nfo_candidates.push(pd.join("tvshow.nfo"));
+    let mut nfo_candidates = Vec::new();
+    if scope.is_tv_episode {
+        nfo_candidates.push(dir.join("tvshow.nfo"));
+        if let Some(pd) = parent_dir {
+            nfo_candidates.push(pd.join("tvshow.nfo"));
+        }
+    } else {
+        if !stem.is_empty() {
+            nfo_candidates.push(dir.join(format!("{stem}.nfo")));
+        }
+        if scope.allow_shared_movie_files {
+            nfo_candidates.push(dir.join("movie.nfo"));
+        }
     }
     let nfo_meta = nfo_candidates.into_iter().find_map(|p| {
         if p.is_file() {
@@ -1374,48 +1423,77 @@ fn probe_local_nfo_and_artwork(
         }
     });
 
-    let find_first_img = |names: &[String]| -> Option<String> {
-        for base in [Some(dir), parent_dir].into_iter().flatten() {
-            for name in names {
-                let p = base.join(name);
-                if p.is_file() {
-                    return Some(p.display().to_string());
+    let stem_poster_names = if stem.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            format!("{stem}-poster.jpg"),
+            format!("{stem}-poster.png"),
+            format!("{stem}-poster.webp"),
+        ]
+    };
+    let shared_poster_names = [
+        "poster.jpg",
+        "poster.png",
+        "poster.webp",
+        "folder.jpg",
+        "cover.jpg",
+    ];
+
+    let stem_fanart_names = if stem.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            format!("{stem}-fanart.jpg"),
+            format!("{stem}-fanart.png"),
+            format!("{stem}-backdrop.jpg"),
+            format!("{stem}-backdrop.png"),
+        ]
+    };
+    let shared_fanart_names = [
+        "fanart.jpg",
+        "fanart.png",
+        "backdrop.jpg",
+        "backdrop.png",
+    ];
+
+    let find_img = |stem_names: &[String], shared_names: &[&str]| -> Option<String> {
+        for name in stem_names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p.display().to_string());
+            }
+        }
+        if scope.is_tv_episode || scope.allow_shared_movie_files {
+            for base in [Some(dir), parent_dir].into_iter().flatten() {
+                for name in shared_names {
+                    let p = base.join(name);
+                    if p.is_file() {
+                        return Some(p.display().to_string());
+                    }
                 }
             }
         }
         None
     };
 
-    let poster_names = vec![
-        format!("{stem}-poster.jpg"),
-        format!("{stem}-poster.png"),
-        "poster.jpg".to_string(),
-        "poster.png".to_string(),
-        "poster.webp".to_string(),
-        "folder.jpg".to_string(),
-        "cover.jpg".to_string(),
-    ];
-    let fanart_names = vec![
-        format!("{stem}-fanart.jpg"),
-        format!("{stem}-backdrop.jpg"),
-        "fanart.jpg".to_string(),
-        "fanart.png".to_string(),
-        "backdrop.jpg".to_string(),
-        "backdrop.png".to_string(),
-    ];
-
     (
         nfo_meta,
-        find_first_img(&poster_names),
-        find_first_img(&fanart_names),
+        find_img(&stem_poster_names, &shared_poster_names),
+        find_img(&stem_fanart_names, &shared_fanart_names),
     )
 }
 
-/// Parses Kodi / Emby / Jellyfin standard `<movie>` or `<tvshow>` `.nfo` XML files.
+/// Parses Kodi / Emby / Jellyfin standard `<movie>` or `<tvshow>` `.nfo` XML files
+/// (including both legacy `<rating>` and Kodi v18+ `<ratings><rating><value>` blocks,
+/// while rejecting `<episodedetails>` files so episode titles never overwrite show titles).
 fn parse_kodi_nfo_xml(xml: &str) -> Option<LocalNfoMeta> {
     let mut reader = Reader::from_str(xml);
     let mut meta = LocalNfoMeta::default();
+    let mut root_tag = String::new();
     let mut current_tag = String::new();
+    let mut inside_rating_block = false;
+    let mut rating_scale_max: f64 = 10.0;
     let mut current_uniqueid_is_tmdb = false;
     let mut buf_text = String::new();
 
@@ -1425,10 +1503,31 @@ fn parse_kodi_nfo_xml(xml: &str) -> Option<LocalNfoMeta> {
                 let local = e.local_name();
                 let local_str: &str = local.as_ref();
                 let name = local_str.to_ascii_lowercase();
+                if root_tag.is_empty() {
+                    root_tag = name.clone();
+                    if root_tag == "episodedetails" {
+                        return None;
+                    }
+                }
                 current_tag = name.clone();
                 buf_text.clear();
                 current_uniqueid_is_tmdb = false;
-                if name == "uniqueid" {
+                if name == "rating" {
+                    inside_rating_block = true;
+                    rating_scale_max = 10.0;
+                    for attr in e.attributes().flatten() {
+                        let key_local = attr.key.local_name();
+                        let key: &str = key_local.as_ref();
+                        let raw_v: &str = attr.value.as_ref();
+                        if key.eq_ignore_ascii_case("max") {
+                            if let Ok(m) = raw_v.trim().parse::<f64>() {
+                                if m > 0.0 {
+                                    rating_scale_max = m;
+                                }
+                            }
+                        }
+                    }
+                } else if name == "uniqueid" {
                     for attr in e.attributes().flatten() {
                         let key_local = attr.key.local_name();
                         let key: &str = key_local.as_ref();
@@ -1467,13 +1566,26 @@ fn parse_kodi_nfo_xml(xml: &str) -> Option<LocalNfoMeta> {
                                 meta.original_title = Some(val.to_string())
                             }
                             "year" if meta.year.is_none() => {
-                                meta.year = val.parse::<u32>().ok().filter(|y| (1900..=2100).contains(y));
+                                meta.year =
+                                    val.parse::<u32>().ok().filter(|y| (1900..=2100).contains(y));
                             }
                             "plot" | "outline" if meta.overview.is_none() => {
                                 meta.overview = Some(val.to_string());
                             }
-                            "rating" if meta.rating.is_none() => {
-                                meta.rating = val.parse::<f64>().ok().filter(|&r| r > 0.0 && r <= 10.0);
+                            "rating" | "value"
+                                if (name == "rating" || inside_rating_block)
+                                    && meta.rating.is_none() =>
+                            {
+                                if let Ok(r) = val.parse::<f64>() {
+                                    let norm = if rating_scale_max > 10.0 {
+                                        (r / rating_scale_max) * 10.0
+                                    } else {
+                                        r
+                                    };
+                                    if norm > 0.0 && norm <= 10.0 {
+                                        meta.rating = Some(norm);
+                                    }
+                                }
                             }
                             "tmdbid" if meta.tmdb_id.is_none() => {
                                 meta.tmdb_id = val.parse::<u64>().ok();
@@ -1487,6 +1599,10 @@ fn parse_kodi_nfo_xml(xml: &str) -> Option<LocalNfoMeta> {
                     current_tag.clear();
                     buf_text.clear();
                     current_uniqueid_is_tmdb = false;
+                }
+                if name == "rating" {
+                    inside_rating_block = false;
+                    rating_scale_max = 10.0;
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -2162,5 +2278,50 @@ mod tests {
         assert_eq!(groups[0].title, "沙丘2");
         assert_eq!(groups[0].episodes.len(), 2, "Both movie versions should be listed");
         assert!(groups[0].poster_url.as_deref().is_some_and(|u| u.contains("__localimg/")));
+    }
+
+    #[test]
+    fn test_kodi_v18_ratings_and_flat_folder_isolation() {
+        let modern_nfo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tvshow>
+  <title>人生切割术</title>
+  <ratings>
+    <rating name="themoviedb" max="10" default="true">
+      <value>8.7</value>
+      <votes>1540</votes>
+    </rating>
+  </ratings>
+  <uniqueid type="tmdb">95396</uniqueid>
+</tvshow>"#;
+        let tv_parsed = parse_kodi_nfo_xml(modern_nfo).expect("should parse v18 ratings");
+        assert_eq!(tv_parsed.title.as_deref(), Some("人生切割术"));
+        assert!((tv_parsed.rating.unwrap() - 8.7).abs() < 0.01);
+
+        // Episode-level <episodedetails> must NOT be treated as a group/show NFO
+        let ep_nfo = "<episodedetails><title>Good News About Hell</title></episodedetails>";
+        assert!(parse_kodi_nfo_xml(ep_nfo).is_none());
+
+        // Flat multi-movie directory must NOT let one stray poster.jpg / movie.nfo pollute every movie
+        let tmp = std::env::temp_dir().join(format!("lumina_flat_scan_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("Dune.2021.mkv"), b"v1").unwrap();
+        fs::write(tmp.join("Matrix.1999.mkv"), b"v2").unwrap();
+        fs::write(tmp.join("poster.jpg"), b"stray").unwrap();
+        fs::write(tmp.join("movie.nfo"), "<movie><title>WrongShared</title></movie>").unwrap();
+        fs::write(tmp.join("Dune.2021-poster.jpg"), b"dune_specific").unwrap();
+
+        let (raw, _) = scan_local_or_smb_directory(&tmp.display().to_string()).unwrap();
+        assert_eq!(raw.len(), 2);
+        let dune = raw.iter().find(|v| v.file_name.starts_with("Dune")).unwrap();
+        let matrix = raw.iter().find(|v| v.file_name.starts_with("Matrix")).unwrap();
+        assert!(dune.local_nfo.is_none());
+        assert!(matrix.local_nfo.is_none());
+        assert!(
+            dune.local_poster_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("Dune.2021-poster.jpg"))
+        );
+        assert!(matrix.local_poster_path.is_none());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

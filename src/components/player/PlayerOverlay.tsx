@@ -1231,6 +1231,8 @@ export const PlayerOverlay: React.FC = () => {
   const wheelVolumeAccumRef = useRef(0);
   const trackpadSeekAccumRef = useRef(0);
   const trackpadSeekTimerRef = useRef<number | null>(null);
+  const trackpadMomentumCooldownUntilRef = useRef(0);
+  const trackpadLastCommitAbsXRef = useRef(0);
   const pinchCooldownUntilRef = useRef(0);
   const chromeVisible =
     Boolean(activePlayback) &&
@@ -1517,12 +1519,34 @@ export const PlayerOverlay: React.FC = () => {
         }
 
         // 2. macOS / Precision Touchpad two-finger horizontal swipe -> smooth debounced timeline scrub
+        // Absorbs macOS decaying inertia/momentum tail after commit so seeks never overshoot or fire twice.
         if (
           !isLiveMode &&
           e.deltaMode === 0 &&
           Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.4 &&
           Math.abs(e.deltaX) >= 2
         ) {
+          e.preventDefault();
+          const now = performance.now();
+          const absX = Math.abs(e.deltaX);
+
+          // Absorb post-commit decaying momentum unless user starts a deliberate new swipe impulse
+          if (
+            trackpadSeekTimerRef.current == null &&
+            now < trackpadMomentumCooldownUntilRef.current &&
+            absX <= Math.max(8.5, trackpadLastCommitAbsXRef.current * 1.35)
+          ) {
+            trackpadLastCommitAbsXRef.current = absX;
+            return;
+          }
+
+          // Ignore sub-4px decaying tail once a swipe is already queued so commit fires crisply on finger lift
+          if (trackpadSeekTimerRef.current != null && absX < 4.0) {
+            trackpadLastCommitAbsXRef.current = absX;
+            return;
+          }
+
+          trackpadLastCommitAbsXRef.current = absX;
           trackpadSeekAccumRef.current += e.deltaX * 0.12;
           const liveNow = useMpvStore.getState().telemetry?.timePos ?? 0;
           const liveDur =
@@ -1530,7 +1554,9 @@ export const PlayerOverlay: React.FC = () => {
           const deltaRounded = Math.round(trackpadSeekAccumRef.current);
           const previewTarget = Math.max(
             0,
-            liveDur > 0 ? Math.min(liveDur, liveNow + deltaRounded) : liveNow + deltaRounded
+            liveDur > 0
+              ? Math.min(liveDur, liveNow + deltaRounded)
+              : liveNow + deltaRounded
           );
           if (deltaRounded !== 0) {
             flashHudPill({
@@ -1547,13 +1573,14 @@ export const PlayerOverlay: React.FC = () => {
             trackpadSeekTimerRef.current = null;
             const commitDelta = Math.round(trackpadSeekAccumRef.current);
             trackpadSeekAccumRef.current = 0;
+            trackpadMomentumCooldownUntilRef.current = performance.now() + 420;
             if (Math.abs(commitDelta) >= 1) {
               void invoke("mpv_seek", {
                 positionSec: commitDelta,
                 relative: true,
               });
             }
-          }, 130);
+          }, 140);
           return;
         }
 

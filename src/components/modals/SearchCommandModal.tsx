@@ -128,6 +128,9 @@ export const SearchCommandModal: React.FC = () => {
     setShowSearchModal(false);
     if (hit.serverId !== activeServerId) {
       await switchServer(hit.serverId);
+      if (useAppStore.getState().activeServerId !== hit.serverId) {
+        return;
+      }
     }
     navigate({
       kind: "detail",
