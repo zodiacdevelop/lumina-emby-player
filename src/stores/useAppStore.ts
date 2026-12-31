@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   BootstrapPayload,
   ClientIdentityConfig,
+  CloudSyncOutcome,
   DanmakuComment,
   DanmakuEpisodeCandidate,
   DanmakuLoadResult,
@@ -25,6 +26,7 @@ import type {
   RoutePingResult,
   ScrapedMediaGroup,
   SeriesSkipRule,
+  TmdbMatchCandidate,
   TrickplayMeta,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -293,6 +295,12 @@ interface AppStoreState {
   removeExternalSource: (sourceId: string) => Promise<void>;
   rescanExternalSource: (sourceId: string) => Promise<void>;
   rescrapeExternalTmdb: () => Promise<void>;
+  applyExternalTmdbMatch: (
+    groupId: string,
+    candidate: TmdbMatchCandidate
+  ) => Promise<void>;
+  cloudSyncPush: () => Promise<void>;
+  cloudSyncPull: (silent?: boolean) => Promise<void>;
   playExternalMedia: (
     groupId: string,
     episodeId?: string,
@@ -342,6 +350,7 @@ const DEBOUNCED_SETTING_KEYS = new Set<keyof PlayerSettings>([
   "danmakuFontSize",
   "danmakuSpeed",
   "customMpvConf",
+  "cloudSync",
 ]);
 
 async function flushPendingSettings(): Promise<void> {
@@ -409,6 +418,18 @@ const DEFAULT_SETTINGS: PlayerSettings = {
   opensubtitlesApiKey: null,
   assrtApiToken: null,
   tmdbApiKey: null,
+  cloudSync: {
+    enabled: false,
+    provider: "webdav",
+    endpoint: "",
+    username: null,
+    gistId: null,
+    autoSyncOnStartup: false,
+    lastSyncMs: null,
+    lastSyncStatus: null,
+    secretToken: null,
+    passphrase: null,
+  },
 };
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
@@ -536,6 +557,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         setTimeout(() => {
           void get().checkForUpdates(true);
         }, 3500);
+      }
+      if (
+        mergedSettings.cloudSync?.enabled &&
+        mergedSettings.cloudSync?.autoSyncOnStartup &&
+        mergedSettings.cloudSync?.passphrase
+      ) {
+        setTimeout(() => {
+          void get().cloudSyncPull(true);
+        }, 1800);
       }
     } catch (err) {
       set({ initialized: true });
@@ -1646,6 +1676,61 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } catch (err) {
       set({ externalScanning: false });
       get().showToast(String(err));
+    }
+  },
+
+  applyExternalTmdbMatch: async (groupId, candidate) => {
+    try {
+      const res = await invoke<ExternalSourcesPayload>(
+        "apply_external_tmdb_match",
+        { groupId, candidate }
+      );
+      set({
+        externalSources: res.sources,
+        scrapedGroups: normalizeScrapedGroups(res.groups),
+      });
+      get().showToast(`已修正匹配为「${candidate.title}」`);
+    } catch (err) {
+      get().showToast(`修正匹配失败: ${String(err)}`);
+    }
+  },
+
+  cloudSyncPush: async () => {
+    await flushPendingSettings();
+    try {
+      const outcome = await invoke<CloudSyncOutcome>("cloud_sync_push");
+      const fresh = await invoke<BootstrapPayload>("get_bootstrap_state");
+      set({
+        settings: { ...DEFAULT_SETTINGS, ...fresh.settings },
+      });
+      get().showToast(outcome.message);
+    } catch (err) {
+      get().showToast(`加密上传失败: ${String(err)}`);
+    }
+  },
+
+  cloudSyncPull: async (silent = false) => {
+    await flushPendingSettings();
+    try {
+      const outcome = await invoke<CloudSyncOutcome>("cloud_sync_pull");
+      const fresh = await invoke<BootstrapPayload>("get_bootstrap_state");
+      set({
+        servers: fresh.servers,
+        activeServerId: fresh.activeServerId ?? fresh.servers[0]?.id ?? null,
+        settings: { ...DEFAULT_SETTINGS, ...fresh.settings },
+        seriesSkipRules: fresh.seriesSkipRules,
+        localHistory: fresh.localHistory ?? [],
+      });
+      if (!silent) {
+        get().showToast(outcome.message);
+      }
+      if (fresh.activeServerId || fresh.servers[0]?.id) {
+        void get().loadDashboard(false);
+      }
+    } catch (err) {
+      if (!silent) {
+        get().showToast(`拉取同步失败: ${String(err)}`);
+      }
     }
   },
 

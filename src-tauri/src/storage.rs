@@ -195,6 +195,55 @@ pub struct SeriesSkipRule {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CloudSyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// "webdav" | "gist" | "s3_url"
+    #[serde(default = "default_sync_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub gist_id: Option<String>,
+    #[serde(default)]
+    pub auto_sync_on_startup: bool,
+    #[serde(default)]
+    pub last_sync_ms: Option<u64>,
+    #[serde(default)]
+    pub last_sync_status: Option<String>,
+    /// Runtime-only secret (WebDAV password / GitHub PAT / S3 Bearer); sealed into encrypted_secrets on disk
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_token: Option<String>,
+    /// Runtime-only E2E encryption passphrase; sealed into encrypted_secrets on disk
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+}
+
+fn default_sync_provider() -> String {
+    "webdav".to_string()
+}
+
+impl Default for CloudSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_sync_provider(),
+            endpoint: String::new(),
+            username: None,
+            gist_id: None,
+            auto_sync_on_startup: false,
+            last_sync_ms: None,
+            last_sync_status: None,
+            secret_token: None,
+            passphrase: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalPlaybackRecord {
     pub file_path: String,
     pub file_name: String,
@@ -273,6 +322,8 @@ pub struct PlayerSettings {
     pub opensubtitles_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmdb_api_key: Option<String>,
+    #[serde(default)]
+    pub cloud_sync: CloudSyncConfig,
 }
 
 fn default_proxy_mode() -> String {
@@ -355,6 +406,7 @@ impl Default for PlayerSettings {
             assrt_api_token: None,
             opensubtitles_api_key: None,
             tmdb_api_key: None,
+            cloud_sync: CloudSyncConfig::default(),
         }
     }
 }
@@ -367,6 +419,10 @@ pub struct EncryptedSettingsSecrets {
     pub opensubtitles_api_key_enc: Option<String>,
     pub tmdb_api_key_enc: Option<String>,
     pub danmaku_app_secret_enc: Option<String>,
+    #[serde(default)]
+    pub sync_secret_token_enc: Option<String>,
+    #[serde(default)]
+    pub sync_passphrase_enc: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -622,6 +678,16 @@ fn hydrate_runtime_secrets(cfg: &mut PersistedConfig) -> bool {
         &cfg.encrypted_secrets.danmaku_app_secret_enc,
         &mut had_legacy_plaintext,
     );
+    merge_one(
+        &mut cfg.settings.cloud_sync.secret_token,
+        &cfg.encrypted_secrets.sync_secret_token_enc,
+        &mut had_legacy_plaintext,
+    );
+    merge_one(
+        &mut cfg.settings.cloud_sync.passphrase,
+        &cfg.encrypted_secrets.sync_passphrase_enc,
+        &mut had_legacy_plaintext,
+    );
 
     had_legacy_plaintext
 }
@@ -641,6 +707,10 @@ fn seal_secrets_for_disk(cfg: &mut PersistedConfig) {
         enc_opt(&mut cfg.settings.opensubtitles_api_key);
     cfg.encrypted_secrets.tmdb_api_key_enc = enc_opt(&mut cfg.settings.tmdb_api_key);
     cfg.encrypted_secrets.danmaku_app_secret_enc = enc_opt(&mut cfg.settings.danmaku_app_secret);
+    cfg.encrypted_secrets.sync_secret_token_enc =
+        enc_opt(&mut cfg.settings.cloud_sync.secret_token);
+    cfg.encrypted_secrets.sync_passphrase_enc =
+        enc_opt(&mut cfg.settings.cloud_sync.passphrase);
 }
 
 fn dir_size(path: &Path) -> u64 {

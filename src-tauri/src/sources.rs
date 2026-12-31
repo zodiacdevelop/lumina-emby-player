@@ -123,6 +123,30 @@ impl From<&PersistedSourceRecord> for ExternalStorageSource {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbMatchCandidate {
+    pub tmdb_id: u64,
+    pub media_type: String,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<u32>,
+    pub overview: Option<String>,
+    pub rating: Option<f64>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LocalNfoMeta {
+    title: Option<String>,
+    original_title: Option<String>,
+    year: Option<u32>,
+    overview: Option<String>,
+    rating: Option<f64>,
+    tmdb_id: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 struct RawDiscoveredVideo {
     file_name: String,
@@ -130,6 +154,9 @@ struct RawDiscoveredVideo {
     stream_target: String,
     file_size: u64,
     sibling_subtitles: Vec<String>,
+    local_nfo: Option<LocalNfoMeta>,
+    local_poster_path: Option<String>,
+    local_fanart_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +209,50 @@ impl ExternalSourceManager {
 
     pub fn get_payload(&self) -> ExternalSourcesPayload {
         self.get_payload_with_notice(None)
+    }
+
+    pub fn search_groups(&self, query: &str, limit: usize) -> Vec<ScrapedMediaGroup> {
+        let kw = query.trim().to_lowercase();
+        if kw.is_empty() {
+            return Vec::new();
+        }
+        let guard = self.state.read();
+        guard
+            .groups
+            .iter()
+            .filter(|g| {
+                g.title.to_lowercase().contains(&kw)
+                    || g.clean_query_title.to_lowercase().contains(&kw)
+                    || g.original_title
+                        .as_deref()
+                        .is_some_and(|ot| ot.to_lowercase().contains(&kw))
+            })
+            .take(limit)
+            .map(normalize_group_image_urls)
+            .collect()
+    }
+
+    /// Strict containment check ensuring `/__localimg/` can ONLY read images inside
+    /// a mounted `local_or_smb` external source root (never arbitrary host files).
+    pub fn is_path_within_mounted_local_sources(&self, candidate: &Path) -> bool {
+        let Ok(canon_target) = fs::canonicalize(candidate) else {
+            return false;
+        };
+        let guard = self.state.read();
+        for src in guard.sources.iter().filter(|s| s.kind != "webdav") {
+            let root = Path::new(&src.endpoint);
+            let root_dir = if root.is_file() {
+                root.parent().unwrap_or(root)
+            } else {
+                root
+            };
+            if let Ok(canon_root) = fs::canonicalize(root_dir) {
+                if canon_target.starts_with(&canon_root) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn get_payload_with_notice(&self, scan_notice: Option<String>) -> ExternalSourcesPayload {
@@ -387,6 +458,7 @@ impl ExternalSourceManager {
         let mut groups = build_media_groups(&src.id, &src.name, raw_videos, &prev_progress);
 
         // Reuse existing TMDB metadata first so rescans only query newly added titles
+        // (and preserve local .nfo metadata / local poster.jpg & fanart.jpg when already present!)
         for g in &mut groups {
             let exact_key = format!(
                 "{}::{}::{:?}",
@@ -400,20 +472,28 @@ impl ExternalSourceManager {
                 g.clean_query_title.trim().to_lowercase()
             );
             if let Some(cached) = prev_tmdb.get(&exact_key).or_else(|| prev_tmdb.get(&loose_key)) {
-                g.tmdb_id = Some(cached.tmdb_id);
-                g.title = cached.title.clone();
-                g.original_title = cached.original_title.clone();
-                g.overview = cached.overview.clone();
-                if cached.year.is_some() {
-                    g.year = cached.year;
+                if g.tmdb_id.is_none() {
+                    g.tmdb_id = Some(cached.tmdb_id);
                 }
-                g.rating = cached.rating;
-                g.poster_url = cached.poster_url.clone();
-                g.backdrop_url = cached.backdrop_url.clone();
+                if g.overview.is_none() {
+                    g.title = cached.title.clone();
+                    g.original_title = cached.original_title.clone();
+                    g.overview = cached.overview.clone();
+                    if cached.year.is_some() {
+                        g.year = cached.year;
+                    }
+                    g.rating = cached.rating;
+                }
+                if g.poster_url.is_none() {
+                    g.poster_url = cached.poster_url.clone();
+                }
+                if g.backdrop_url.is_none() {
+                    g.backdrop_url = cached.backdrop_url.clone();
+                }
             }
         }
 
-        // Incremental TMDB scraping only for groups still missing `tmdb_id`
+        // Incremental TMDB scraping only for groups still missing metadata & artwork
         let tmdb_key = self
             .storage
             .config
@@ -463,6 +543,68 @@ impl ExternalSourceManager {
         self.persist();
         Ok(self.get_payload())
     }
+
+    pub async fn search_tmdb_candidates(
+        &self,
+        media_type: &str,
+        query: &str,
+        year: Option<u32>,
+    ) -> Result<Vec<TmdbMatchCandidate>, String> {
+        let tmdb_key = self
+            .storage
+            .config
+            .read()
+            .settings
+            .tmdb_api_key
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "请先在「设置」中填入 TMDB API Key 或 Read Access Token".to_string())?;
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(query_tmdb_candidates(
+            self.proxy.api_client(),
+            &tmdb_key,
+            media_type,
+            trimmed,
+            year,
+        )
+        .await)
+    }
+
+    pub fn apply_manual_tmdb_match(
+        &self,
+        group_id: &str,
+        candidate: TmdbMatchCandidate,
+    ) -> Result<ExternalSourcesPayload, String> {
+        {
+            let mut guard = self.state.write();
+            let grp = guard
+                .groups
+                .iter_mut()
+                .find(|g| g.id == group_id)
+                .ok_or_else(|| "未找到目标媒体条目".to_string())?;
+            grp.tmdb_id = Some(candidate.tmdb_id);
+            grp.title = candidate.title;
+            grp.original_title = candidate.original_title;
+            if candidate.year.is_some() {
+                grp.year = candidate.year;
+            }
+            grp.overview = candidate.overview;
+            grp.rating = candidate.rating;
+            if candidate.poster_url.is_some() {
+                grp.poster_url = candidate.poster_url;
+            }
+            if candidate.backdrop_url.is_some() {
+                grp.backdrop_url = candidate.backdrop_url;
+            }
+            grp.updated_at_ms = now_ms();
+        }
+        self.persist();
+        Ok(self.get_payload())
+    }
 }
 
 fn build_basic_auth(username: Option<&str>, encrypted_pw: Option<&str>) -> Option<String> {
@@ -501,6 +643,8 @@ fn scan_local_or_smb_directory(
             .unwrap_or("")
             .to_string();
         let size = fs::metadata(&root).map(|m| m.len()).unwrap_or(0);
+        let (local_nfo, local_poster_path, local_fanart_path) =
+            probe_local_nfo_and_artwork(&root);
         return Ok((
             vec![RawDiscoveredVideo {
                 file_name: fname,
@@ -508,6 +652,9 @@ fn scan_local_or_smb_directory(
                 stream_target: root.display().to_string(),
                 file_size: size,
                 sibling_subtitles: find_local_sibling_subtitles(&root),
+                local_nfo,
+                local_poster_path,
+                local_fanart_path,
             }],
             None,
         ));
@@ -589,12 +736,17 @@ fn scan_local_or_smb_directory(
                 .map(|(_, full)| full.clone())
                 .collect();
 
+            let (local_nfo, local_poster_path, local_fanart_path) =
+                probe_local_nfo_and_artwork(&vpath);
             discovered.push(RawDiscoveredVideo {
                 file_name: vname,
                 parent_folder: parent_label.clone(),
                 stream_target: vpath.display().to_string(),
                 file_size: vsize,
                 sibling_subtitles: matched_subs,
+                local_nfo,
+                local_poster_path,
+                local_fanart_path,
             });
         }
     }
@@ -777,6 +929,9 @@ async fn scan_webdav_directory(
                 stream_target: vurl,
                 file_size: vsize,
                 sibling_subtitles: matched_subs,
+                local_nfo: None,
+                local_poster_path: None,
+                local_fanart_path: None,
             });
         }
     }
@@ -986,7 +1141,7 @@ fn build_media_groups(
     prev_progress: &HashMap<String, (f64, f64)>,
 ) -> Vec<ScrapedMediaGroup> {
     let mut tv_map: HashMap<String, ScrapedMediaGroup> = HashMap::new();
-    let mut movies: Vec<ScrapedMediaGroup> = Vec::new();
+    let mut movie_map: HashMap<String, ScrapedMediaGroup> = HashMap::new();
 
     for vid in raw_videos {
         let meta = parse_media_filename(&vid.file_name, &vid.parent_folder);
@@ -998,6 +1153,15 @@ fn build_media_groups(
         let mut ep_hasher = Md5::new();
         ep_hasher.update(format!("{source_id}_{}", vid.stream_target).as_bytes());
         let ep_id = hex::encode(ep_hasher.finalize())[..16].to_string();
+
+        let local_poster_url = vid
+            .local_poster_path
+            .as_deref()
+            .map(wrap_local_image_url);
+        let local_backdrop_url = vid
+            .local_fanart_path
+            .as_deref()
+            .map(wrap_local_image_url);
 
         if let Some(ep_num) = meta.episode {
             let s_num = meta.season.unwrap_or(1);
@@ -1034,6 +1198,12 @@ fn build_media_groups(
             if group.year.is_none() && meta.year.is_some() {
                 group.year = meta.year;
             }
+            apply_local_nfo_and_art_to_group(
+                group,
+                vid.local_nfo.as_ref(),
+                local_poster_url.as_deref(),
+                local_backdrop_url.as_deref(),
+            );
 
             group.episodes.push(ScrapedEpisodeItem {
                 id: ep_id,
@@ -1049,39 +1219,75 @@ fn build_media_groups(
                 duration_sec: dur_sec,
             });
         } else {
-            let mut gh = Md5::new();
-            gh.update(format!("mv_{source_id}_{}", vid.stream_target).as_bytes());
-            let gid = hex::encode(gh.finalize())[..16].to_string();
+            // Auto-group multi-version copies of the same movie (e.g. 4K DoVi + 1080p) under one card!
+            let movie_key = format!(
+                "{}::{}::{:?}",
+                source_id,
+                meta.clean_title.trim().to_lowercase(),
+                meta.year
+            );
+            let group = movie_map.entry(movie_key).or_insert_with(|| {
+                let mut gh = Md5::new();
+                gh.update(
+                    format!(
+                        "mv_{source_id}_{}_{:?}",
+                        meta.clean_title.to_lowercase(),
+                        meta.year
+                    )
+                    .as_bytes(),
+                );
+                let gid = hex::encode(gh.finalize())[..16].to_string();
+                ScrapedMediaGroup {
+                    id: gid,
+                    source_id: source_id.to_string(),
+                    source_name: source_name.to_string(),
+                    media_type: "movie".to_string(),
+                    clean_query_title: meta.clean_title.clone(),
+                    title: meta.clean_title.clone(),
+                    original_title: None,
+                    year: meta.year,
+                    overview: None,
+                    rating: None,
+                    poster_url: None,
+                    backdrop_url: None,
+                    tmdb_id: None,
+                    badges: meta.badges.clone(),
+                    episodes: Vec::new(),
+                    updated_at_ms: now_ms(),
+                }
+            });
 
-            movies.push(ScrapedMediaGroup {
-                id: gid,
-                source_id: source_id.to_string(),
-                source_name: source_name.to_string(),
-                media_type: "movie".to_string(),
-                clean_query_title: meta.clean_title.clone(),
-                title: meta.clean_title.clone(),
-                original_title: None,
-                year: meta.year,
-                overview: None,
-                rating: None,
-                poster_url: None,
-                backdrop_url: None,
-                tmdb_id: None,
-                badges: meta.badges.clone(),
-                episodes: vec![ScrapedEpisodeItem {
-                    id: ep_id,
-                    title: meta.clean_title,
-                    file_name: vid.file_name,
-                    season_number: 1,
-                    episode_number: 1,
-                    stream_target: vid.stream_target,
-                    file_size: vid.file_size,
-                    sibling_subtitles: vid.sibling_subtitles,
-                    badges: meta.badges,
-                    position_sec: pos_sec,
-                    duration_sec: dur_sec,
-                }],
-                updated_at_ms: now_ms(),
+            apply_local_nfo_and_art_to_group(
+                group,
+                vid.local_nfo.as_ref(),
+                local_poster_url.as_deref(),
+                local_backdrop_url.as_deref(),
+            );
+            for b in &meta.badges {
+                if !group.badges.contains(b) {
+                    group.badges.push(b.clone());
+                }
+            }
+
+            let ver_idx = (group.episodes.len() + 1) as u32;
+            let ver_label = if meta.badges.is_empty() {
+                vid.file_name.clone()
+            } else {
+                format!("{} · {}", meta.badges.join(" / "), vid.file_name)
+            };
+
+            group.episodes.push(ScrapedEpisodeItem {
+                id: ep_id,
+                title: ver_label,
+                file_name: vid.file_name,
+                season_number: 1,
+                episode_number: ver_idx,
+                stream_target: vid.stream_target,
+                file_size: vid.file_size,
+                sibling_subtitles: vid.sibling_subtitles,
+                badges: meta.badges,
+                position_sec: pos_sec,
+                duration_sec: dur_sec,
             });
         }
     }
@@ -1094,9 +1300,214 @@ fn build_media_groups(
             g
         })
         .collect();
-    all_groups.extend(movies);
+    all_groups.extend(movie_map.into_values());
     all_groups.sort_by(|a, b| a.title.cmp(&b.title));
     all_groups
+}
+
+fn apply_local_nfo_and_art_to_group(
+    group: &mut ScrapedMediaGroup,
+    nfo: Option<&LocalNfoMeta>,
+    poster_url: Option<&str>,
+    backdrop_url: Option<&str>,
+) {
+    if let Some(n) = nfo {
+        if let Some(t) = n.title.as_deref().filter(|s| !s.trim().is_empty()) {
+            group.title = t.trim().to_string();
+        }
+        if group.original_title.is_none() && n.original_title.is_some() {
+            group.original_title = n.original_title.clone();
+        }
+        if group.year.is_none() && n.year.is_some() {
+            group.year = n.year;
+        }
+        if group.overview.is_none() && n.overview.is_some() {
+            group.overview = n.overview.clone();
+        }
+        if group.rating.is_none() && n.rating.is_some() {
+            group.rating = n.rating;
+        }
+        if group.tmdb_id.is_none() && n.tmdb_id.is_some() {
+            group.tmdb_id = n.tmdb_id;
+        }
+    }
+    if group.poster_url.is_none() {
+        if let Some(p) = poster_url {
+            group.poster_url = Some(p.to_string());
+        }
+    }
+    if group.backdrop_url.is_none() {
+        if let Some(b) = backdrop_url {
+            group.backdrop_url = Some(b.to_string());
+        }
+    }
+}
+
+fn probe_local_nfo_and_artwork(
+    video_path: &Path,
+) -> (Option<LocalNfoMeta>, Option<String>, Option<String>) {
+    let Some(dir) = video_path.parent() else {
+        return (None, None, None);
+    };
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let parent_dir = dir.parent();
+
+    // Check Kodi/Emby standard NFO priority: <stem>.nfo -> movie.nfo -> tvshow.nfo -> ../tvshow.nfo
+    let mut nfo_candidates = vec![
+        dir.join(format!("{stem}.nfo")),
+        dir.join("movie.nfo"),
+        dir.join("tvshow.nfo"),
+    ];
+    if let Some(pd) = parent_dir {
+        nfo_candidates.push(pd.join("tvshow.nfo"));
+    }
+    let nfo_meta = nfo_candidates.into_iter().find_map(|p| {
+        if p.is_file() {
+            fs::read_to_string(&p)
+                .ok()
+                .and_then(|txt| parse_kodi_nfo_xml(&txt))
+        } else {
+            None
+        }
+    });
+
+    let find_first_img = |names: &[String]| -> Option<String> {
+        for base in [Some(dir), parent_dir].into_iter().flatten() {
+            for name in names {
+                let p = base.join(name);
+                if p.is_file() {
+                    return Some(p.display().to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let poster_names = vec![
+        format!("{stem}-poster.jpg"),
+        format!("{stem}-poster.png"),
+        "poster.jpg".to_string(),
+        "poster.png".to_string(),
+        "poster.webp".to_string(),
+        "folder.jpg".to_string(),
+        "cover.jpg".to_string(),
+    ];
+    let fanart_names = vec![
+        format!("{stem}-fanart.jpg"),
+        format!("{stem}-backdrop.jpg"),
+        "fanart.jpg".to_string(),
+        "fanart.png".to_string(),
+        "backdrop.jpg".to_string(),
+        "backdrop.png".to_string(),
+    ];
+
+    (
+        nfo_meta,
+        find_first_img(&poster_names),
+        find_first_img(&fanart_names),
+    )
+}
+
+/// Parses Kodi / Emby / Jellyfin standard `<movie>` or `<tvshow>` `.nfo` XML files.
+fn parse_kodi_nfo_xml(xml: &str) -> Option<LocalNfoMeta> {
+    let mut reader = Reader::from_str(xml);
+    let mut meta = LocalNfoMeta::default();
+    let mut current_tag = String::new();
+    let mut current_uniqueid_is_tmdb = false;
+    let mut buf_text = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let local = e.local_name();
+                let local_str: &str = local.as_ref();
+                let name = local_str.to_ascii_lowercase();
+                current_tag = name.clone();
+                buf_text.clear();
+                current_uniqueid_is_tmdb = false;
+                if name == "uniqueid" {
+                    for attr in e.attributes().flatten() {
+                        let key_local = attr.key.local_name();
+                        let key: &str = key_local.as_ref();
+                        let raw_v: &str = attr.value.as_ref();
+                        if key.eq_ignore_ascii_case("type") && raw_v.eq_ignore_ascii_case("tmdb") {
+                            current_uniqueid_is_tmdb = true;
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(ref t)) => {
+                if !current_tag.is_empty() {
+                    let s: &str = t.as_ref();
+                    let unescaped = quick_xml::escape::unescape(s)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| s.to_owned());
+                    buf_text.push_str(&unescaped);
+                }
+            }
+            Ok(Event::CData(ref c)) => {
+                if !current_tag.is_empty() {
+                    let s: &str = c.as_ref();
+                    buf_text.push_str(s);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let local = e.local_name();
+                let local_str: &str = local.as_ref();
+                let name = local_str.to_ascii_lowercase();
+                if name == current_tag {
+                    let val = buf_text.trim();
+                    if !val.is_empty() {
+                        match name.as_str() {
+                            "title" if meta.title.is_none() => meta.title = Some(val.to_string()),
+                            "originaltitle" if meta.original_title.is_none() => {
+                                meta.original_title = Some(val.to_string())
+                            }
+                            "year" if meta.year.is_none() => {
+                                meta.year = val.parse::<u32>().ok().filter(|y| (1900..=2100).contains(y));
+                            }
+                            "plot" | "outline" if meta.overview.is_none() => {
+                                meta.overview = Some(val.to_string());
+                            }
+                            "rating" if meta.rating.is_none() => {
+                                meta.rating = val.parse::<f64>().ok().filter(|&r| r > 0.0 && r <= 10.0);
+                            }
+                            "tmdbid" if meta.tmdb_id.is_none() => {
+                                meta.tmdb_id = val.parse::<u64>().ok();
+                            }
+                            "uniqueid" if current_uniqueid_is_tmdb && meta.tmdb_id.is_none() => {
+                                meta.tmdb_id = val.parse::<u64>().ok();
+                            }
+                            _ => {}
+                        }
+                    }
+                    current_tag.clear();
+                    buf_text.clear();
+                    current_uniqueid_is_tmdb = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    if meta.title.is_some()
+        || meta.overview.is_some()
+        || meta.tmdb_id.is_some()
+        || meta.year.is_some()
+    {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+pub fn wrap_local_image_url(local_path: &str) -> String {
+    let encoded = URL_SAFE_NO_PAD.encode(local_path.as_bytes());
+    crate::protocol::embyimg_url(&format!("__localimg/{encoded}"))
 }
 
 /// Clean zero-regex filename & release-tag parser extracting Title, Year, SxxExx, and HDR/4K badges
@@ -1354,7 +1765,9 @@ async fn enrich_groups_with_tmdb(
     let mut tasks = Vec::with_capacity(groups.len());
 
     for (idx, g) in groups.iter().enumerate() {
-        if only_missing && g.tmdb_id.is_some() {
+        // Skip groups that already have full local .nfo + artwork or previously scraped TMDB metadata
+        let has_local_complete = g.overview.is_some() && g.poster_url.is_some();
+        if only_missing && (g.tmdb_id.is_some() || has_local_complete) {
             continue;
         }
         let http = client.clone();
@@ -1483,6 +1896,117 @@ async fn query_tmdb_single(
     })
 }
 
+async fn query_tmdb_candidates(
+    client: &reqwest::Client,
+    api_key_or_bearer: &str,
+    media_type: &str,
+    query_title: &str,
+    year: Option<u32>,
+) -> Vec<TmdbMatchCandidate> {
+    let endpoint = if media_type == "tv" {
+        "https://api.themoviedb.org/3/search/tv"
+    } else {
+        "https://api.themoviedb.org/3/search/movie"
+    };
+
+    let is_bearer = api_key_or_bearer.len() > 45 || api_key_or_bearer.starts_with("eyJ");
+    let mut params = vec![
+        ("query", query_title.to_string()),
+        ("language", "zh-CN".to_string()),
+        ("include_adult", "false".to_string()),
+    ];
+    if !is_bearer {
+        params.push(("api_key", api_key_or_bearer.to_string()));
+    }
+    if let Some(y) = year {
+        let y_param = if media_type == "tv" {
+            "first_air_date_year"
+        } else {
+            "primary_release_year"
+        };
+        params.push((y_param, y.to_string()));
+    }
+
+    let mut req = client.get(endpoint).query(&params);
+    if is_bearer {
+        req = req.header(AUTHORIZATION, format!("Bearer {api_key_or_bearer}"));
+    }
+
+    let Ok(resp) = req.send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("results").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    arr.iter()
+        .take(10)
+        .filter_map(|item| {
+            let tmdb_id = item.get("id")?.as_u64()?;
+            let title = item
+                .get("title")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())?
+                .to_string();
+            let original_title = item
+                .get("original_title")
+                .or_else(|| item.get("original_name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let overview = item
+                .get("overview")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string());
+            let rating = item
+                .get("vote_average")
+                .and_then(|v| v.as_f64())
+                .filter(|&r| r > 0.0);
+            let parsed_year = item
+                .get("release_date")
+                .or_else(|| item.get("first_air_date"))
+                .and_then(|v| v.as_str())
+                .and_then(|d| d.get(0..4))
+                .and_then(|y| y.parse::<u32>().ok());
+            let poster_url = item
+                .get("poster_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|p| {
+                    wrap_external_cached_image_url(&format!(
+                        "https://image.tmdb.org/t/p/w500{p}"
+                    ))
+                });
+            let backdrop_url = item
+                .get("backdrop_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|p| {
+                    wrap_external_cached_image_url(&format!(
+                        "https://image.tmdb.org/t/p/w1280{p}"
+                    ))
+                });
+            Some(TmdbMatchCandidate {
+                tmdb_id,
+                media_type: media_type.to_string(),
+                title,
+                original_title,
+                year: parsed_year,
+                overview,
+                rating,
+                poster_url,
+                backdrop_url,
+            })
+        })
+        .collect()
+}
+
 pub fn wrap_external_cached_image_url(remote_url: &str) -> String {
     let encoded = URL_SAFE_NO_PAD.encode(remote_url.as_bytes());
     crate::protocol::embyimg_url(&format!("__extimg/{encoded}"))
@@ -1593,5 +2117,50 @@ mod tests {
             "show.s01e10.ass",
             "show.s01e1"
         ));
+    }
+
+    #[test]
+    fn test_kodi_nfo_xml_parser_and_multiversion_movie_grouping() {
+        let nfo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>沙丘2</title>
+  <originaltitle>Dune: Part Two</originaltitle>
+  <year>2024</year>
+  <rating>8.5</rating>
+  <plot>保罗·厄崔迪与弗雷曼人联手反击哈克南家族。</plot>
+  <uniqueid type="tmdb" default="true">693134</uniqueid>
+</movie>"#;
+        let parsed = parse_kodi_nfo_xml(nfo).expect("should parse nfo");
+        assert_eq!(parsed.title.as_deref(), Some("沙丘2"));
+        assert_eq!(parsed.year, Some(2024));
+        assert_eq!(parsed.tmdb_id, Some(693134));
+
+        let videos = vec![
+            RawDiscoveredVideo {
+                file_name: "Dune.Part.Two.2024.2160p.DoVi.mkv".to_string(),
+                parent_folder: "Movies".to_string(),
+                stream_target: "/Movies/Dune.Part.Two.2024.2160p.DoVi.mkv".to_string(),
+                file_size: 20_000,
+                sibling_subtitles: vec![],
+                local_nfo: Some(parsed),
+                local_poster_path: Some("/Movies/poster.jpg".to_string()),
+                local_fanart_path: None,
+            },
+            RawDiscoveredVideo {
+                file_name: "Dune.Part.Two.2024.1080p.HEVC.mkv".to_string(),
+                parent_folder: "Movies".to_string(),
+                stream_target: "/Movies/Dune.Part.Two.2024.1080p.HEVC.mkv".to_string(),
+                file_size: 6_000,
+                sibling_subtitles: vec![],
+                local_nfo: None,
+                local_poster_path: None,
+                local_fanart_path: None,
+            },
+        ];
+        let groups = build_media_groups("src1", "NAS", videos, &HashMap::new());
+        assert_eq!(groups.len(), 1, "Two versions of same movie should merge into 1 group");
+        assert_eq!(groups[0].title, "沙丘2");
+        assert_eq!(groups[0].episodes.len(), 2, "Both movie versions should be listed");
+        assert!(groups[0].poster_url.as_deref().is_some_and(|u| u.contains("__localimg/")));
     }
 }

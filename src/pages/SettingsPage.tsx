@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  Captions,
   Check,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
+  Captions,
   Download,
   ExternalLink,
   Eye,
@@ -357,6 +360,251 @@ export const SettingsPage: React.FC = () => {
                     </button>
                   }
                 />
+              </SettingsGroup>
+
+              <SettingsGroup title="跨设备端到端加密云同步 (ChaCha20-Poly1305)">
+                <SettingsRow
+                  label="云端同步后端"
+                  desc="将服务器配置、多线路、快捷键、跳片头规则与历史在本地口令加密后同步至 WebDAV / 私有 Gist / S3-R2"
+                  right={
+                    <select
+                      value={settings.cloudSync?.provider ?? "webdav"}
+                      onChange={(e) =>
+                        void updateSettings({
+                          cloudSync: {
+                            enabled: true,
+                            provider: e.target.value as
+                              | "webdav"
+                              | "gist"
+                              | "s3_url",
+                            endpoint: settings.cloudSync?.endpoint ?? "",
+                            username: settings.cloudSync?.username ?? null,
+                            gistId: settings.cloudSync?.gistId ?? null,
+                            autoSyncOnStartup:
+                              settings.cloudSync?.autoSyncOnStartup ?? false,
+                            lastSyncMs: settings.cloudSync?.lastSyncMs ?? null,
+                            lastSyncStatus:
+                              settings.cloudSync?.lastSyncStatus ?? null,
+                            secretToken:
+                              settings.cloudSync?.secretToken ?? null,
+                            passphrase: settings.cloudSync?.passphrase ?? null,
+                          },
+                        })
+                      }
+                      className="rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-white/25"
+                    >
+                      <option value="webdav">WebDAV (NAS / Alist / 坚果云)</option>
+                      <option value="gist">GitHub 私有 Gist</option>
+                      <option value="s3_url">S3 / Cloudflare R2 对象 URL</option>
+                    </select>
+                  }
+                />
+
+                {(settings.cloudSync?.provider ?? "webdav") !== "gist" ? (
+                  <SettingsRow
+                    label={
+                      (settings.cloudSync?.provider ?? "webdav") === "webdav"
+                        ? "WebDAV 同步目录或文件 URL"
+                        : "S3 / R2 预签名或对象 URL"
+                    }
+                    desc="WebDAV 填写目录地址时将自动读写 lumina_sync_v1.enc.json"
+                    right={
+                      <input
+                        type="text"
+                        placeholder="https://dav.example.com/lumina/"
+                        value={settings.cloudSync?.endpoint ?? ""}
+                        onChange={(e) =>
+                          void updateSettings({
+                            cloudSync: {
+                              ...(settings.cloudSync ?? {
+                                enabled: true,
+                                provider: "webdav",
+                                endpoint: "",
+                                autoSyncOnStartup: false,
+                              }),
+                              enabled: true,
+                              endpoint: e.target.value,
+                            },
+                          })
+                        }
+                        className="w-60 rounded-lg border border-white/10 bg-black/45 px-3 py-1.5 text-xs text-white placeholder-zinc-600 outline-none focus:border-white/30"
+                      />
+                    }
+                  />
+                ) : (
+                  <SettingsRow
+                    label="私有 Gist ID（首次上传可留空自动创建）"
+                    desc="在其他设备填入同一 Gist ID 即可解密拉取全部配置"
+                    right={
+                      <input
+                        type="text"
+                        placeholder="留空自动新建私有 Gist"
+                        value={settings.cloudSync?.gistId ?? ""}
+                        onChange={(e) =>
+                          void updateSettings({
+                            cloudSync: {
+                              ...(settings.cloudSync ?? {
+                                enabled: true,
+                                provider: "gist",
+                                endpoint: "",
+                                autoSyncOnStartup: false,
+                              }),
+                              enabled: true,
+                              gistId: e.target.value.trim() || null,
+                            },
+                          })
+                        }
+                        className="w-60 rounded-lg border border-white/10 bg-black/45 px-3 py-1.5 font-mono text-xs text-white placeholder-zinc-600 outline-none focus:border-white/30"
+                      />
+                    }
+                  />
+                )}
+
+                {(settings.cloudSync?.provider ?? "webdav") === "webdav" && (
+                  <SettingsRow
+                    label="WebDAV 用户名"
+                    desc="选填，配合下方密码使用 HTTP Basic 鉴权"
+                    right={
+                      <input
+                        type="text"
+                        placeholder="选填"
+                        value={settings.cloudSync?.username ?? ""}
+                        onChange={(e) =>
+                          void updateSettings({
+                            cloudSync: {
+                              ...(settings.cloudSync ?? {
+                                enabled: true,
+                                provider: "webdav",
+                                endpoint: "",
+                                autoSyncOnStartup: false,
+                              }),
+                              enabled: true,
+                              username: e.target.value.trim() || null,
+                            },
+                          })
+                        }
+                        className="w-60 rounded-lg border border-white/10 bg-black/45 px-3 py-1.5 text-xs text-white placeholder-zinc-600 outline-none focus:border-white/30"
+                      />
+                    }
+                  />
+                )}
+
+                <SettingsRow
+                  label={
+                    (settings.cloudSync?.provider ?? "webdav") === "gist"
+                      ? "GitHub PAT (需 gist 权限)"
+                      : (settings.cloudSync?.provider ?? "webdav") === "webdav"
+                      ? "WebDAV 密码"
+                      : "Authorization Token（可选）"
+                  }
+                  desc={
+                    IS_MACOS
+                      ? "通过 macOS 登录钥匙串加密保存在本机，永不随快照上传"
+                      : "通过 Windows DPAPI 加密保存在本机，永不随快照上传"
+                  }
+                  right={
+                    <SecretInput
+                      placeholder="输入访问凭证"
+                      value={settings.cloudSync?.secretToken ?? ""}
+                      revealed={Boolean(revealedSecrets.syncToken)}
+                      onToggleReveal={() => toggleRevealSecret("syncToken")}
+                      onChange={(val) =>
+                        void updateSettings({
+                          cloudSync: {
+                            ...(settings.cloudSync ?? {
+                              enabled: true,
+                              provider: "webdav",
+                              endpoint: "",
+                              autoSyncOnStartup: false,
+                            }),
+                            enabled: true,
+                            secretToken: val || null,
+                          },
+                        })
+                      }
+                    />
+                  }
+                />
+
+                <SettingsRow
+                  label="端到端加密口令 (Passphrase)"
+                  desc="经 PBKDF2-HMAC-SHA256 (12万次迭代) 派生主密钥；请妥善牢记，所有设备保持一致"
+                  right={
+                    <SecretInput
+                      placeholder="至少 4 位加密口令"
+                      value={settings.cloudSync?.passphrase ?? ""}
+                      revealed={Boolean(revealedSecrets.syncPass)}
+                      onToggleReveal={() => toggleRevealSecret("syncPass")}
+                      onChange={(val) =>
+                        void updateSettings({
+                          cloudSync: {
+                            ...(settings.cloudSync ?? {
+                              enabled: true,
+                              provider: "webdav",
+                              endpoint: "",
+                              autoSyncOnStartup: false,
+                            }),
+                            enabled: true,
+                            passphrase: val || null,
+                          },
+                        })
+                      }
+                    />
+                  }
+                />
+
+                <SettingsRow
+                  label="启动时静默拉取云端更新"
+                  desc="打开 Lumina 时自动解密拉取并按时间戳无冲突合并最新配置"
+                  right={
+                    <ToggleSwitch
+                      checked={settings.cloudSync?.autoSyncOnStartup ?? false}
+                      onChange={(v) =>
+                        void updateSettings({
+                          cloudSync: {
+                            ...(settings.cloudSync ?? {
+                              enabled: true,
+                              provider: "webdav",
+                              endpoint: "",
+                              autoSyncOnStartup: false,
+                            }),
+                            enabled: true,
+                            autoSyncOnStartup: v,
+                          },
+                        })
+                      }
+                    />
+                  }
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                  <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                    <Cloud className="h-3.5 w-3.5 text-zinc-500" />
+                    <span>
+                      {settings.cloudSync?.lastSyncStatus
+                        ? `上次同步：${settings.cloudSync.lastSyncStatus}`
+                        : "尚未执行过云端同步"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void useAppStore.getState().cloudSyncPull(false)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.12] hover:text-white"
+                    >
+                      <CloudDownload className="h-3.5 w-3.5" />
+                      <span>拉取并合并</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void useAppStore.getState().cloudSyncPush()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200"
+                    >
+                      <CloudUpload className="h-3.5 w-3.5" />
+                      <span>加密上传快照</span>
+                    </button>
+                  </div>
+                </div>
               </SettingsGroup>
             </>
           )}

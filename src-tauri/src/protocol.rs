@@ -91,6 +91,31 @@ pub async fn handle_emby_image_protocol(
         return empty_response(404);
     }
 
+    // Route 3b: Local poster/fanart image inside mounted local/SMB external source roots -> /__localimg/{url_safe_b64}
+    // Strictly validates canonical path containment within mounted external sources & magic-byte image header.
+    if segs[0] == "__localimg" && segs.len() >= 2 {
+        let Ok(raw_path_bytes) = URL_SAFE_NO_PAD.decode(segs[1]) else {
+            return empty_response(400);
+        };
+        let Ok(path_str) = String::from_utf8(raw_path_bytes) else {
+            return empty_response(400);
+        };
+        let path = std::path::Path::new(&path_str);
+        if !state.sources.is_path_within_mounted_local_sources(path) {
+            return empty_response(403);
+        }
+        if let Ok(meta) = tokio::fs::metadata(path).await {
+            if meta.is_file() && meta.len() <= 15 * 1024 * 1024 {
+                if let Ok(bytes) = tokio::fs::read(path).await {
+                    if let Some(mime) = sniff_valid_image_mime(&bytes) {
+                        return image_bytes_response(bytes, mime);
+                    }
+                }
+            }
+        }
+        return empty_response(404);
+    }
+
     // Route 3: External proxied & disk-cached image (TMDB posters / backdrops) -> /__extimg/{url_safe_b64}
     // Hardened against SSRF (blocks loopback / RFC1918 / link-local targets) and bounded to <= 10 MB image payloads.
     if segs[0] == "__extimg" && segs.len() >= 2 {

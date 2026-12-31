@@ -24,6 +24,7 @@ import {
 } from "../utils/platform";
 import {
   type ScrapedMediaGroup,
+  type TmdbMatchCandidate,
   formatBytes,
   formatClock,
 } from "../types/emby";
@@ -665,10 +666,17 @@ const ScrapedPosterCard: React.FC<{
 export const ExternalSourceDetailPage: React.FC<{ groupId: string }> = ({
   groupId,
 }) => {
-  const { scrapedGroups, playExternalMedia } = useAppStore(
+  const {
+    scrapedGroups,
+    playExternalMedia,
+    applyExternalTmdbMatch,
+    showToast,
+  } = useAppStore(
     useShallow((s) => ({
       scrapedGroups: s.scrapedGroups,
       playExternalMedia: s.playExternalMedia,
+      applyExternalTmdbMatch: s.applyExternalTmdbMatch,
+      showToast: s.showToast,
     }))
   );
   const group = scrapedGroups.find((g) => g.id === groupId);
@@ -683,6 +691,12 @@ export const ExternalSourceDetailPage: React.FC<{ groupId: string }> = ({
   const [selectedSeason, setSelectedSeason] = useState<number>(
     seasons[0] ?? 1
   );
+  const [selectedVersionId, setSelectedVersionId] = useState<string>("");
+  const [showFixMatch, setShowFixMatch] = useState(false);
+  const [fixQuery, setFixQuery] = useState("");
+  const [fixYear, setFixYear] = useState("");
+  const [fixLoading, setFixLoading] = useState(false);
+  const [fixCandidates, setFixCandidates] = useState<TmdbMatchCandidate[]>([]);
 
   if (!group) {
     return (
@@ -701,11 +715,49 @@ export const ExternalSourceDetailPage: React.FC<{ groupId: string }> = ({
   );
 
   const targetEp =
+    (group.mediaType === "movie" && selectedVersionId
+      ? group.episodes.find((e) => e.id === selectedVersionId)
+      : null) ??
     group.episodes.find(
       (e) =>
         e.positionSec > 5 &&
         (e.durationSec <= 0 || e.positionSec < e.durationSec * 0.94)
-    ) ?? group.episodes[0];
+    ) ??
+    group.episodes[0];
+
+  const openFixMatchModal = () => {
+    setFixQuery(group.cleanQueryTitle || group.title);
+    setFixYear(group.year ? String(group.year) : "");
+    setFixCandidates([]);
+    setShowFixMatch(true);
+  };
+
+  const handleSearchFixMatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fixQuery.trim()) return;
+    setFixLoading(true);
+    try {
+      const parsedY = /^\d{4}$/.test(fixYear.trim())
+        ? Number(fixYear.trim())
+        : null;
+      const list = await invoke<TmdbMatchCandidate[]>(
+        "search_external_tmdb_candidates",
+        {
+          mediaType: group.mediaType,
+          query: fixQuery.trim(),
+          year: parsedY,
+        }
+      );
+      setFixCandidates(list);
+      if (list.length === 0) {
+        showToast("未检索到匹配的 TMDB 条目，请尝试修改关键词或留空年份");
+      }
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setFixLoading(false);
+    }
+  };
 
   const metaParts: string[] = [group.sourceName];
   if (group.year) metaParts.push(String(group.year));
@@ -812,6 +864,38 @@ export const ExternalSourceDetailPage: React.FC<{ groupId: string }> = ({
                     <span>从头播放</span>
                   </button>
                 )}
+
+                {group.mediaType === "movie" && group.episodes.length > 1 && (
+                  <select
+                    value={targetEp.id}
+                    onChange={(e) => setSelectedVersionId(e.target.value)}
+                    className="h-9.5 max-w-60 rounded-full border border-white/12 bg-black/50 px-3.5 text-xs font-medium text-zinc-200 outline-none backdrop-blur-md hover:border-white/25"
+                  >
+                    {group.episodes.map((ver, i) => (
+                      <option
+                        key={ver.id}
+                        value={ver.id}
+                        className="bg-zinc-900 text-white"
+                      >
+                        {ver.badges.length > 0
+                          ? `${ver.badges.slice(0, 3).join(" · ")} (${formatBytes(
+                              ver.fileSize
+                            )})`
+                          : `版本 ${i + 1} · ${ver.fileName}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <button
+                  type="button"
+                  onClick={openFixMatchModal}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.06] px-4 py-2.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.12] hover:text-white"
+                  title="手动搜索 TMDB 修正海报与剧情简介"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  <span>修正匹配</span>
+                </button>
               </div>
             )}
           </div>
@@ -875,6 +959,101 @@ export const ExternalSourceDetailPage: React.FC<{ groupId: string }> = ({
                 </div>
               </button>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Fix Match Modal */}
+      {showFixMatch && (
+        <div
+          onClick={() => setShowFixMatch(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="surface-modal flex max-h-[80vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl p-5"
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  手动修正匹配 (Fix Match · TMDB)
+                </h3>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  输入正确片名搜索 TMDB，点击候选项立即覆盖海报与简介并持久化绑定
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFixMatch(false)}
+                className="rounded-lg p-1.5 text-zinc-500 hover:bg-white/[0.08] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSearchFixMatch} className="flex gap-2 text-xs">
+              <input
+                type="text"
+                value={fixQuery}
+                onChange={(e) => setFixQuery(e.target.value)}
+                placeholder="片名（中文或英文原名）"
+                className="flex-1 rounded-lg border border-white/10 bg-black/45 px-3 py-2 text-white outline-none focus:border-white/30"
+              />
+              <input
+                type="text"
+                value={fixYear}
+                onChange={(e) => setFixYear(e.target.value)}
+                placeholder="年份(选填)"
+                className="w-24 rounded-lg border border-white/10 bg-black/45 px-2.5 py-2 text-white outline-none focus:border-white/30"
+              />
+              <button
+                type="submit"
+                disabled={fixLoading}
+                className="rounded-lg bg-white px-4 py-2 font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-50"
+              >
+                {fixLoading ? "搜索中..." : "搜索"}
+              </button>
+            </form>
+
+            <div className="mt-3 flex-1 space-y-1.5 overflow-y-auto pr-1">
+              {fixCandidates.map((cand) => (
+                <button
+                  key={cand.tmdbId}
+                  type="button"
+                  onClick={async () => {
+                    await applyExternalTmdbMatch(group.id, cand);
+                    setShowFixMatch(false);
+                  }}
+                  className="flex w-full items-center gap-3 rounded-xl bg-white/[0.04] p-2.5 text-left transition-colors hover:bg-white/[0.1]"
+                >
+                  <div className="h-16 w-11 flex-shrink-0 overflow-hidden rounded-md bg-zinc-900">
+                    {cand.posterUrl && (
+                      <img
+                        src={cand.posterUrl}
+                        alt={cand.title}
+                        className="h-full w-full object-cover"
+                      />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-semibold text-white">
+                      {cand.title}
+                      {cand.year ? ` (${cand.year})` : ""}
+                    </div>
+                    {cand.originalTitle && cand.originalTitle !== cand.title && (
+                      <div className="truncate text-[11px] text-zinc-400">
+                        {cand.originalTitle}
+                      </div>
+                    )}
+                    {cand.overview && (
+                      <p className="mt-1 line-clamp-2 text-[11px] text-zinc-500">
+                        {cand.overview}
+                      </p>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       )}

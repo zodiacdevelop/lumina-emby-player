@@ -12,6 +12,7 @@ pub mod shaders;
 pub mod sources;
 pub mod storage;
 pub mod subtitle;
+pub mod sync;
 pub mod thumbnailer;
 pub mod trickplay;
 pub mod updater;
@@ -34,8 +35,9 @@ use proxy::{ProxyManager, ProxyStatusInfo};
 use serde::{Deserialize, Serialize};
 use sources::{
     find_local_sibling_subtitles, ExternalSourceManager, ExternalSourcesPayload,
-    ScrapedEpisodeItem, ScrapedMediaGroup,
+    ScrapedEpisodeItem, ScrapedMediaGroup, TmdbMatchCandidate,
 };
+use sync::{CloudSyncOutcome, CloudSyncService};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -99,6 +101,7 @@ pub struct AppState {
     pub downloads: Arc<DownloadManager>,
     pub iptv: Arc<IptvManager>,
     pub sources: Arc<ExternalSourceManager>,
+    pub sync: Arc<CloudSyncService>,
     pub compositor: Arc<WindowCompositor>,
     pub mpv: Arc<MpvEngine>,
     pub updater: Arc<UpdaterService>,
@@ -714,6 +717,174 @@ async fn fetch_library_items(
         .ok_or_else(|| "未找到当前服务器".to_string())?;
     let device_id = state.storage.device_id();
     state.emby.query_items(&server, &device_id, &params).await
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FederatedServerHit {
+    pub server_id: String,
+    pub server_name: String,
+    pub server_type: String,
+    pub item: EmbyMediaItem,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FederatedSearchResult {
+    pub server_hits: Vec<FederatedServerHit>,
+    pub external_hits: Vec<ScrapedMediaGroup>,
+}
+
+#[tauri::command]
+async fn federated_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<FederatedSearchResult, String> {
+    let trimmed = query.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(FederatedSearchResult {
+            server_hits: Vec::new(),
+            external_hits: Vec::new(),
+        });
+    }
+
+    let servers = state.storage.config.read().servers.clone();
+    let device_id = state.storage.device_id();
+    let mut tasks = Vec::with_capacity(servers.len());
+
+    for srv in servers {
+        let emby = state.emby.clone();
+        let dev = device_id.clone();
+        let q = trimmed.clone();
+        tasks.push(tokio::spawn(async move {
+            let params = LibraryQueryParams {
+                parent_id: None,
+                include_item_types: Some("Movie,Series,Episode,BoxSet".to_string()),
+                search_term: Some(q),
+                sort_by: None,
+                sort_order: None,
+                start_index: 0,
+                limit: 16,
+                is_favorite: None,
+                is_played: None,
+                genre: None,
+            };
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                emby.query_items(&srv, &dev, &params),
+            )
+            .await;
+            match res {
+                Ok(Ok(env)) => env
+                    .items
+                    .into_iter()
+                    .map(|item| FederatedServerHit {
+                        server_id: srv.id.clone(),
+                        server_name: srv.name.clone(),
+                        server_type: srv.server_type.clone(),
+                        item,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            }
+        }));
+    }
+
+    let external_hits = state.sources.search_groups(&trimmed, 16);
+    let mut server_hits = Vec::new();
+    for t in tasks {
+        if let Ok(hits) = t.await {
+            server_hits.extend(hits);
+        }
+    }
+
+    Ok(FederatedSearchResult {
+        server_hits,
+        external_hits,
+    })
+}
+
+#[tauri::command]
+async fn fetch_similar_items(
+    state: State<'_, AppState>,
+    server_id: String,
+    item_id: String,
+) -> Result<Vec<EmbyMediaItem>, String> {
+    let server = state
+        .storage
+        .get_server(&server_id)
+        .ok_or_else(|| "未找到当前服务器".to_string())?;
+    let device_id = state.storage.device_id();
+    state
+        .emby
+        .get_similar_items(&server, &device_id, &item_id, 14)
+        .await
+}
+
+#[tauri::command]
+async fn fetch_person_credits(
+    state: State<'_, AppState>,
+    server_id: String,
+    person_id: String,
+) -> Result<Vec<EmbyMediaItem>, String> {
+    let server = state
+        .storage
+        .get_server(&server_id)
+        .ok_or_else(|| "未找到当前服务器".to_string())?;
+    let device_id = state.storage.device_id();
+    state
+        .emby
+        .get_person_credits(&server, &device_id, &person_id)
+        .await
+}
+
+#[tauri::command]
+async fn fetch_collection_items(
+    state: State<'_, AppState>,
+    server_id: String,
+    collection_id: String,
+) -> Result<Vec<EmbyMediaItem>, String> {
+    let server = state
+        .storage
+        .get_server(&server_id)
+        .ok_or_else(|| "未找到当前服务器".to_string())?;
+    let device_id = state.storage.device_id();
+    state
+        .emby
+        .get_collection_items(&server, &device_id, &collection_id)
+        .await
+}
+
+#[tauri::command]
+async fn search_external_tmdb_candidates(
+    state: State<'_, AppState>,
+    media_type: String,
+    query: String,
+    year: Option<u32>,
+) -> Result<Vec<TmdbMatchCandidate>, String> {
+    state
+        .sources
+        .search_tmdb_candidates(&media_type, &query, year)
+        .await
+}
+
+#[tauri::command]
+fn apply_external_tmdb_match(
+    state: State<'_, AppState>,
+    group_id: String,
+    candidate: TmdbMatchCandidate,
+) -> Result<ExternalSourcesPayload, String> {
+    state.sources.apply_manual_tmdb_match(&group_id, candidate)
+}
+
+#[tauri::command]
+async fn cloud_sync_push(state: State<'_, AppState>) -> Result<CloudSyncOutcome, String> {
+    state.sync.push_snapshot().await
+}
+
+#[tauri::command]
+async fn cloud_sync_pull(state: State<'_, AppState>) -> Result<CloudSyncOutcome, String> {
+    state.sync.pull_and_merge().await
 }
 
 #[tauri::command]
@@ -2383,6 +2554,7 @@ pub fn run() {
             );
             let iptv = IptvManager::new(storage.clone(), proxy.clone(), emby.clone());
             let sources = ExternalSourceManager::new(storage.clone(), proxy.clone());
+            let sync = CloudSyncService::new(storage.clone(), proxy.clone());
             let updater = UpdaterService::new(proxy.clone());
 
             // Install rich native macOS Application / File / Edit / Playback / Window Menu Bar
@@ -2610,6 +2782,7 @@ pub fn run() {
                 downloads,
                 iptv,
                 sources,
+                sync,
                 compositor,
                 mpv,
                 updater,
@@ -2692,6 +2865,10 @@ pub fn run() {
             update_server_identity,
             fetch_home_dashboard,
             fetch_library_items,
+            federated_search,
+            fetch_similar_items,
+            fetch_person_credits,
+            fetch_collection_items,
             fetch_item_detail,
             fetch_series_seasons_episodes,
             toggle_item_played,
@@ -2723,6 +2900,10 @@ pub fn run() {
             remove_external_source,
             rescan_external_source,
             rescrape_external_sources_tmdb,
+            search_external_tmdb_candidates,
+            apply_external_tmdb_match,
+            cloud_sync_push,
+            cloud_sync_pull,
             start_external_source_playback,
             mpv_toggle_pause,
             mpv_set_pause,

@@ -9,6 +9,7 @@ import {
   Play,
   RotateCcw,
   User,
+  X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
@@ -69,6 +70,16 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
   const [introSecInput, setIntroSecInput] = useState(85);
   const [outroSecInput, setOutroSecInput] = useState(90);
 
+  const [similarItems, setSimilarItems] = useState<EmbyMediaItem[]>([]);
+  const [collectionItems, setCollectionItems] = useState<EmbyMediaItem[]>([]);
+  const [activePersonModal, setActivePersonModal] = useState<{
+    id: string;
+    name: string;
+    role?: string;
+    loading: boolean;
+    credits: EmbyMediaItem[];
+  } | null>(null);
+
   useEffect(() => {
     const mainEl = rootRef.current?.closest("main");
     if (mainEl) {
@@ -86,6 +97,9 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
       setSeasons([]);
       setSelectedSeasonId("");
       setEpisodes([]);
+      setSimilarItems([]);
+      setCollectionItems([]);
+      setActivePersonModal(null);
       setShowSkipEditor(false);
     }
     void invoke<EmbyMediaItem>("fetch_item_detail", {
@@ -105,6 +119,26 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
         const existingRule = seriesSkipRules[skipKey];
         setIntroSecInput(existingRule?.introSkipSec ?? 85);
         setOutroSecInput(existingRule?.outroSkipSec ?? 90);
+
+        if (detail.Type === "BoxSet") {
+          void invoke<EmbyMediaItem[]>("fetch_collection_items", {
+            serverId: activeServerId,
+            collectionId: detail.Id,
+          })
+            .then((list) => {
+              if (!cancelled) setCollectionItems(list);
+            })
+            .catch(() => {});
+        } else {
+          void invoke<EmbyMediaItem[]>("fetch_similar_items", {
+            serverId: activeServerId,
+            itemId: detail.Id,
+          })
+            .then((list) => {
+              if (!cancelled) setSimilarItems(list);
+            })
+            .catch(() => {});
+        }
 
         if (detail.Type === "Series") {
           if (isInitialLoad) setEpisodesLoading(true);
@@ -716,6 +750,47 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
         </section>
       )}
 
+      {/* BoxSet Collection Items */}
+      {item.Type === "BoxSet" && collectionItems.length > 0 && (
+        <section className="mt-8 px-8">
+          <h2 className="mb-4 text-[15px] font-semibold text-zinc-200">
+            合集影片 ({collectionItems.length})
+          </h2>
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+            {collectionItems.map((ci) => {
+              const cp = resolvePosterUrl(activeServerId, ci, 360);
+              return (
+                <button
+                  key={ci.Id}
+                  type="button"
+                  onClick={() => navigate({ kind: "detail", itemId: ci.Id })}
+                  className="group text-left"
+                >
+                  <div className="aspect-[2/3] overflow-hidden rounded-xl bg-[#16161d] ring-1 ring-white/[0.08] transition-transform duration-200 group-hover:scale-[1.02] group-hover:ring-white/25">
+                    {cp && (
+                      <img
+                        src={cp}
+                        alt={ci.Name}
+                        loading="lazy"
+                        className="h-full w-full object-cover"
+                      />
+                    )}
+                  </div>
+                  <div className="mt-2 truncate text-xs font-medium text-zinc-200 group-hover:text-white">
+                    {ci.Name}
+                  </div>
+                  {ci.ProductionYear && (
+                    <div className="text-[11px] text-zinc-500">
+                      {ci.ProductionYear}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Cast & Crew */}
       {item.People && item.People.length > 0 && (
         <section className="mt-10 px-8">
@@ -735,11 +810,42 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
                     )
                   : null;
               return (
-                <div
+                <button
                   key={`${person.Name}_${idx}`}
-                  className="w-20 flex-shrink-0 text-center"
+                  type="button"
+                  onClick={() => {
+                    if (!person.Id) return;
+                    setActivePersonModal({
+                      id: person.Id,
+                      name: person.Name,
+                      role: person.Role,
+                      loading: true,
+                      credits: [],
+                    });
+                    void invoke<EmbyMediaItem[]>("fetch_person_credits", {
+                      serverId: activeServerId,
+                      personId: person.Id,
+                    })
+                      .then((credits) => {
+                        setActivePersonModal((prev) =>
+                          prev && prev.id === person.Id
+                            ? { ...prev, loading: false, credits }
+                            : prev
+                        );
+                      })
+                      .catch((err) => {
+                        showToast(`加载演职员作品失败: ${String(err)}`);
+                        setActivePersonModal((prev) =>
+                          prev && prev.id === person.Id
+                            ? { ...prev, loading: false }
+                            : prev
+                        );
+                      });
+                  }}
+                  className="group w-20 flex-shrink-0 text-center"
+                  title={person.Id ? `查看 ${person.Name} 的相关作品` : undefined}
                 >
-                  <div className="mx-auto h-18 w-18 overflow-hidden rounded-full bg-white/[0.04] ring-1 ring-white/[0.08]">
+                  <div className="mx-auto h-18 w-18 overflow-hidden rounded-full bg-white/[0.04] ring-1 ring-white/[0.08] transition-all group-hover:scale-105 group-hover:ring-white/30">
                     {avatar ? (
                       <img
                         src={avatar}
@@ -753,7 +859,7 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
                       </div>
                     )}
                   </div>
-                  <div className="mt-2 truncate text-xs font-medium text-zinc-300">
+                  <div className="mt-2 truncate text-xs font-medium text-zinc-300 group-hover:text-white">
                     {person.Name}
                   </div>
                   {person.Role && (
@@ -761,11 +867,133 @@ export const DetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
                       {person.Role}
                     </div>
                   )}
-                </div>
+                </button>
               );
             })}
           </div>
         </section>
+      )}
+
+      {/* Similar Recommendations */}
+      {similarItems.length > 0 && (
+        <section className="mt-10 px-8">
+          <h2 className="mb-4 text-[15px] font-semibold text-zinc-200">
+            相似影片推荐
+          </h2>
+          <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar">
+            {similarItems.map((sim) => {
+              const sp = resolvePosterUrl(activeServerId, sim, 320);
+              return (
+                <button
+                  key={sim.Id}
+                  type="button"
+                  onClick={() => navigate({ kind: "detail", itemId: sim.Id })}
+                  className="group w-34 flex-shrink-0 text-left"
+                >
+                  <div className="aspect-[2/3] overflow-hidden rounded-xl bg-[#16161d] ring-1 ring-white/[0.08] transition-transform duration-200 group-hover:scale-[1.03] group-hover:ring-white/25">
+                    {sp && (
+                      <img
+                        src={sp}
+                        alt={sim.Name}
+                        loading="lazy"
+                        className="h-full w-full object-cover"
+                      />
+                    )}
+                  </div>
+                  <div className="mt-2 truncate text-xs font-medium text-zinc-200 group-hover:text-white">
+                    {sim.Name}
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    {sim.ProductionYear ?? ""}
+                    {sim.CommunityRating
+                      ? ` · ★ ${sim.CommunityRating.toFixed(1)}`
+                      : ""}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Person Credits Modal */}
+      {activePersonModal && (
+        <div
+          onClick={() => setActivePersonModal(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="surface-modal flex max-h-[78vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-4">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  {activePersonModal.name} 的库内作品
+                </h3>
+                {activePersonModal.role && (
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    饰演 / 职位：{activePersonModal.role}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setActivePersonModal(null)}
+                className="rounded-lg p-1.5 text-zinc-500 hover:bg-white/[0.08] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5">
+              {activePersonModal.loading ? (
+                <div className="flex h-40 items-center justify-center">
+                  <Loader2 className="h-5 w-5 animate-spin text-zinc-500" />
+                </div>
+              ) : activePersonModal.credits.length === 0 ? (
+                <div className="py-14 text-center text-xs text-zinc-500">
+                  当前媒体服暂未收录该演职员的其他影片
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-4 sm:grid-cols-4 md:grid-cols-5">
+                  {activePersonModal.credits.map((cr) => {
+                    const cp = resolvePosterUrl(activeServerId, cr, 300);
+                    return (
+                      <button
+                        key={cr.Id}
+                        type="button"
+                        onClick={() => {
+                          setActivePersonModal(null);
+                          navigate({ kind: "detail", itemId: cr.Id });
+                        }}
+                        className="group text-left"
+                      >
+                        <div className="aspect-[2/3] overflow-hidden rounded-xl bg-[#16161d] ring-1 ring-white/[0.08] transition-transform duration-200 group-hover:scale-[1.03] group-hover:ring-white/25">
+                          {cp && (
+                            <img
+                              src={cp}
+                              alt={cr.Name}
+                              loading="lazy"
+                              className="h-full w-full object-cover"
+                            />
+                          )}
+                        </div>
+                        <div className="mt-1.5 truncate text-xs font-medium text-zinc-200 group-hover:text-white">
+                          {cr.Name}
+                        </div>
+                        {cr.ProductionYear && (
+                          <div className="text-[11px] text-zinc-500">
+                            {cr.ProductionYear}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
