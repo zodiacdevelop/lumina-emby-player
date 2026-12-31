@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions（使用讨论与问答）
+    url: https://github.com/zodiacdevelop/lumina-emby-player/discussions
+    about: 配置分享、播放调优、使用咨询或一般性讨论，请优先前往 Discussions 交流。
