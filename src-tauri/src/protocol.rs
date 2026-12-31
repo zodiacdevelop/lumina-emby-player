@@ -2,8 +2,10 @@ use crate::AppState;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
+use reqwest::header::LOCATION;
 use reqwest::Url;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 use tauri::{http, AppHandle, Manager};
 
 const MAX_EXT_IMAGE_BYTES: usize = 10 * 1024 * 1024; // 10 MB strict cap for external images
@@ -122,7 +124,8 @@ pub async fn handle_emby_image_protocol(
         }
 
         let _permit = state.image_semaphore.acquire().await;
-        if let Some(vec) = fetch_bounded_external_image(state.proxy.api_client(), &remote_url).await
+        if let Some(vec) =
+            fetch_bounded_external_image(state.proxy.stream_client(), &parsed_url).await
         {
             if let Some(mime) = sniff_valid_image_mime(&vec) {
                 let _ = tokio::fs::write(&cache_file, &vec).await;
@@ -199,30 +202,71 @@ pub async fn handle_emby_image_protocol(
     }
 }
 
-async fn fetch_bounded_external_image(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if let Some(cl) = resp.content_length() {
-        if cl > MAX_EXT_IMAGE_BYTES as u64 {
-            return None;
-        }
-    }
-    let mut out = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.ok()?;
-        if out.len().saturating_add(chunk.len()) > MAX_EXT_IMAGE_BYTES {
-            return None;
-        }
-        out.extend_from_slice(&chunk);
-    }
-    if out.is_empty() {
-        None
+fn resolve_and_validate_redirect_url(current: &Url, location: &str) -> Option<Url> {
+    let next = current.join(location).or_else(|_| Url::parse(location)).ok()?;
+    if is_allowed_external_image_url(&next) {
+        Some(next)
     } else {
-        Some(out)
+        None
     }
+}
+
+/// Fetches an external image using a no-redirect client so EVERY 3xx redirect hop is
+/// independently validated against the SSRF allowlist before dialing, bounded to <= 10 MB and 20s.
+async fn fetch_bounded_external_image(
+    no_redirect_client: &reqwest::Client,
+    initial_url: &Url,
+) -> Option<Vec<u8>> {
+    const MAX_REDIRECT_HOPS: usize = 5;
+
+    let fut = async move {
+        let mut current_url = initial_url.clone();
+        let mut final_resp = None;
+
+        for _ in 0..=MAX_REDIRECT_HOPS {
+            if !is_allowed_external_image_url(&current_url) {
+                return None;
+            }
+            let resp = no_redirect_client.get(current_url.clone()).send().await.ok()?;
+            if resp.status().is_redirection() {
+                let loc = resp.headers().get(LOCATION)?.to_str().ok()?;
+                current_url = resolve_and_validate_redirect_url(&current_url, loc)?;
+                continue;
+            }
+            final_resp = Some(resp);
+            break;
+        }
+
+        let resp = final_resp?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        if resp
+            .content_length()
+            .is_some_and(|cl| cl > MAX_EXT_IMAGE_BYTES as u64)
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.ok()?;
+            if out.len().saturating_add(chunk.len()) > MAX_EXT_IMAGE_BYTES {
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(20), fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn is_allowed_external_image_url(url: &Url) -> bool {
@@ -351,5 +395,15 @@ mod tests {
             Some("image/png")
         );
         assert_eq!(sniff_valid_image_mime(b"<html>not an image</html>"), None);
+    }
+
+    #[test]
+    fn test_redirect_hop_ssrf_guard_blocks_private_redirect_targets() {
+        let origin = Url::parse("https://image.tmdb.org/t/p/w500/poster.jpg").unwrap();
+        assert!(resolve_and_validate_redirect_url(&origin, "https://cdn.example.com/a.webp").is_some());
+        assert!(resolve_and_validate_redirect_url(&origin, "/t/p/original/poster.jpg").is_some());
+        assert!(resolve_and_validate_redirect_url(&origin, "http://127.0.0.1:8096/secret").is_none());
+        assert!(resolve_and_validate_redirect_url(&origin, "http://192.168.1.10/img.png").is_none());
+        assert!(resolve_and_validate_redirect_url(&origin, "http://localhost/admin").is_none());
     }
 }

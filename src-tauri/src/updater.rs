@@ -1,5 +1,6 @@
 use crate::proxy::ProxyManager;
 use futures_util::StreamExt;
+use parking_lot::RwLock;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::header::{ACCEPT, CONTENT_RANGE, LOCATION, RANGE, USER_AGENT};
@@ -115,6 +116,7 @@ struct NormalizedReleaseCandidate {
 pub struct UpdaterService {
     proxy: Arc<ProxyManager>,
     downloading: AtomicBool,
+    last_check: RwLock<Option<UpdateCheckResult>>,
 }
 
 impl UpdaterService {
@@ -122,6 +124,7 @@ impl UpdaterService {
         Arc::new(Self {
             proxy,
             downloading: AtomicBool::new(false),
+            last_check: RwLock::new(None),
         })
     }
 
@@ -149,6 +152,12 @@ impl UpdaterService {
     }
 
     pub async fn check_latest_release(&self) -> Result<UpdateCheckResult, String> {
+        let res = self.check_latest_release_inner().await?;
+        *self.last_check.write() = Some(res.clone());
+        Ok(res)
+    }
+
+    async fn check_latest_release_inner(&self) -> Result<UpdateCheckResult, String> {
         // Primary Tier: use configured ProxyManager clients.
         // Always prefer github.com Web 302 + Atom feed + SHA256SUMS.txt first because
         // api.github.com enforces a 60 req/hr unauthenticated IP quota that returns HTTP 403
@@ -468,11 +477,29 @@ impl UpdaterService {
         app: &AppHandle,
         req: &UpdateApplyRequest,
     ) -> Result<PreparedUpdateAction, String> {
-        if !is_trusted_github_download_url(&req.download_url) {
+        // Authoritative backend verification: always bind downloaded URL, filename, install mode,
+        // and SHA-256 digest to the last server-verified `check_latest_release()` result so
+        // untrusted or stale frontend requests cannot redirect downloads or spoof checksums.
+        let cached = self
+            .last_check
+            .read()
+            .clone()
+            .ok_or_else(|| "请先执行「检查更新」获取最新发行版元数据后再安装".to_string())?;
+        if !cached.has_update {
+            return Err("当前已是最新版本，无需更新".to_string());
+        }
+        let verified_url = cached
+            .asset_download_url
+            .as_deref()
+            .ok_or_else(|| "最新发行版缺少可下载的资产链接".to_string())?;
+        if !verified_url.eq_ignore_ascii_case(req.download_url.trim()) {
+            return Err("安全拦截：请求的更新包地址与最近一次检查结果不一致，请重新检查更新".to_string());
+        }
+        if !is_trusted_github_download_url(verified_url) {
             return Err("安全拦截：更新包下载地址不属于受信任的 GitHub 官方域名".to_string());
         }
 
-        let expected_sha256 = req
+        let expected_sha256 = cached
             .expected_sha256
             .as_deref()
             .map(str::trim)
@@ -482,7 +509,19 @@ impl UpdaterService {
             })?
             .to_string();
 
-        let safe_name: String = Path::new(&req.asset_name)
+        let verified_asset_name = cached
+            .asset_name
+            .as_deref()
+            .unwrap_or(&req.asset_name);
+
+        let verified_req = UpdateApplyRequest {
+            asset_name: verified_asset_name.to_string(),
+            download_url: verified_url.to_string(),
+            expected_sha256: Some(expected_sha256.clone()),
+            install_mode: cached.install_mode.clone(),
+        };
+
+        let safe_name: String = Path::new(&verified_req.asset_name)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("lumina_update.bin")
@@ -505,7 +544,7 @@ impl UpdaterService {
         }
 
         let res = self
-            .download_and_prepare_inner(app, req, &safe_name, &expected_sha256)
+            .download_and_prepare_inner(app, &verified_req, &safe_name, &expected_sha256)
             .await;
         self.downloading.store(false, Ordering::SeqCst);
         res
@@ -965,12 +1004,13 @@ fn build_macos_updater_shell_script(
          xattr -cr {new_q} 2>/dev/null || true\n\
          rm -rf {backup_q} 2>/dev/null || true\n\
          if mv {target_q} {backup_q} 2>/dev/null; then\n\
-           if mv {new_q} {target_q} 2>/dev/null; then\n\
+           if mv {new_q} {target_q} 2>/dev/null || /usr/bin/ditto {new_q} {target_q} 2>/dev/null; then\n\
              rm -rf {backup_q} 2>/dev/null || true\n\
              open {target_q}\n\
              rm -rf {work_q} 2>/dev/null || true\n\
              exit 0\n\
            else\n\
+             rm -rf {target_q} 2>/dev/null || true\n\
              mv {backup_q} {target_q} 2>/dev/null || true\n\
            fi\n\
          fi\n\
@@ -1064,16 +1104,23 @@ fn build_portable_updater_batch(src_dir: &Path, dst_dir: &Path, target_exe: &Pat
            ping 127.0.0.1 -n 2 >nul\r\n\
          )\r\n\
          :copied_exe\r\n\
-         if \"%COPIED%\"==\"1\" (\r\n\
-           if exist \"{src}\\libmpv-2.dll\" (\r\n\
-             copy /Y \"{src}\\libmpv-2.dll\" \"{dst}\\libmpv-2.dll\" >nul 2>&1\r\n\
-           )\r\n\
-           for %%F in (\"{src}\\*\") do (\r\n\
-             if /I not \"%%~nxF\"==\"Lumina.exe\" (\r\n\
-               copy /Y \"%%~fF\" \"{dst}\\%%~nxF\" >nul 2>&1\r\n\
-             )\r\n\
+         if not \"%COPIED%\"==\"1\" goto :launch_app\r\n\
+         if exist \"{src}\\libmpv-2.dll\" (\r\n\
+           for /L %%j in (1,1,15) do (\r\n\
+             copy /Y \"{src}\\libmpv-2.dll\" \"{dst}\\libmpv-2.dll\" >nul 2>&1 && goto :copied_dll\r\n\
+             ping 127.0.0.1 -n 2 >nul\r\n\
            )\r\n\
          )\r\n\
+         :copied_dll\r\n\
+         for %%F in (\"{src}\\*\") do (\r\n\
+           if /I not \"%%~nxF\"==\"Lumina.exe\" if /I not \"%%~nxF\"==\"libmpv-2.dll\" (\r\n\
+             copy /Y \"%%~fF\" \"{dst}\\%%~nxF\" >nul 2>&1\r\n\
+           )\r\n\
+         )\r\n\
+         for /D %%D in (\"{src}\\*\") do (\r\n\
+           xcopy /E /I /Y \"%%~fD\" \"{dst}\\%%~nxD\" >nul 2>&1\r\n\
+         )\r\n\
+         :launch_app\r\n\
          start \"\" \"{dst}\\{exe_name}\"\r\n\
          endlocal\r\n"
     )
@@ -1990,5 +2037,27 @@ mod tests {
                 .name,
             "Lumina-macOS-x64.dmg"
         );
+    }
+
+    #[test]
+    fn test_updater_scripts_include_dll_retry_subdir_sync_and_macos_ditto_fallback() {
+        let win_bat = build_portable_updater_batch(
+            Path::new(r"C:\Temp\100%App\extracted"),
+            Path::new(r"D:\Lumina"),
+            Path::new(r"D:\Lumina\Lumina.exe"),
+        );
+        assert!(win_bat.contains("DisableDelayedExpansion"));
+        assert!(win_bat.contains("100%%App"));
+        assert!(win_bat.contains(":copied_dll"));
+        assert!(win_bat.contains("xcopy /E /I /Y"));
+
+        let mac_sh = build_macos_updater_shell_script(
+            4242,
+            Path::new("/tmp/lumina/Lumina.app"),
+            Path::new("/Applications/Lumina.app"),
+            Path::new("/tmp/lumina"),
+        );
+        assert!(mac_sh.contains("/usr/bin/ditto"));
+        assert!(mac_sh.contains("xattr -cr"));
     }
 }

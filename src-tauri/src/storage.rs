@@ -1013,6 +1013,9 @@ fn load_or_create_unix_master_key() -> Result<[u8; 32], String> {
                 // Migrate any pre-existing `.vault_key` into Keychain without clobbering saved credentials
                 let candidate = existing_file_key.unwrap_or_else(generate_vault_key_32);
                 if let Ok(saved) = insert_master_key_if_absent(&candidate) {
+                    if existing_file_key.is_some() {
+                        let _ = fs::remove_file(&key_file);
+                    }
                     return Ok(saved);
                 }
             }
