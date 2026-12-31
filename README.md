@@ -9,6 +9,9 @@
     </a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%2012%2B%20(arm64%20%26%20x64)-27272a" alt="Platform" />
     <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20libmpv-27272a" alt="Tech Stack" />
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-Apache--2.0-27272a" alt="License: Apache-2.0" />
+    </a>
   </p>
 
   <p>
@@ -16,7 +19,8 @@
     <a href="#下载与安装">下载与安装</a> ·
     <a href="#快捷键与手势">快捷键与手势</a> ·
     <a href="#架构设计">架构设计</a> ·
-    <a href="#从源码构建">从源码构建</a>
+    <a href="#从源码构建">从源码构建</a> ·
+    <a href="#开源协议">开源协议</a>
   </p>
 </div>
 
@@ -26,7 +30,7 @@
 
 在 macOS 与 Apple TV 上，Infuse 提供了流畅的 Emby 免转码直连与 HDR 观影体验；而在 Windows 桌面端，基于浏览器内核的播放器受限于解码与色彩管线，传统播放器外挂脚本又往往难以兼顾海报墙浏览、`302` 网盘直链代理分流、原生 HDR 输出与字幕弹幕交互。
 
-**Lumina** 基于 **Tauri v2 (Rust) + React 19 + `libmpv` (`vo=gpu-next`)** 构建，针对 **Windows** 与 **macOS** 分别定制底层原生图形与系统管线，在不同操作系统上发挥各自的硬件优势，同时统一覆盖 **Emby / Jellyfin 免转码直连**、**WebDAV（Alist / NAS）与本地 / SMB 刮削影库**、**M3U 电视直播**与**本地视频播放**。
+**Lumina** 基于 **Tauri v2 (Rust) + React 19 + `libmpv`** 构建（Windows 采用 `vo=gpu-next` + Direct3D 11，macOS 当前采用 `NSOpenGLView` + VideoToolbox 零拷贝并在 v0.3.0 规划升级 Metal / MoltenVK `vo=gpu-next`），针对 **Windows** 与 **macOS** 分别定制底层原生图形与系统管线，在不同操作系统上发挥各自的硬件优势，同时统一覆盖 **Emby / Jellyfin 免转码直连**、**WebDAV（Alist / NAS）与本地 / SMB 刮削影库**、**M3U 电视直播**与**本地视频播放**。
 
 ---
 
@@ -36,7 +40,7 @@
 
 | 能力维度 | Windows 10 / 11 原生管线 | macOS 12+ (Apple Silicon & Intel) 原生管线 |
 | :--- | :--- | :--- |
-| **底层图形与窗口合成** | 双层无边框 Win32 `HWND` + DWM 零边框合成，独占 **Direct3D 11 (`rgb10_a2` 10-bit)** 交换链 | 同窗 **CoreAnimation `NSView` / `CAMetalLayer` (Metal)** 视图树合成，控制栏具备实时视频高斯毛玻璃 (`-webkit-backdrop-filter`) |
+| **底层图形与窗口合成** | 双层无边框 Win32 `HWND` + DWM 零边框合成，独占 **Direct3D 11 (`rgb10_a2` 10-bit)** 交换链 | 同窗 **`NSOpenGLView` (`CGLContextObj` 64-bit Float RGBA Core Profile 3.2)** 视图树合成（v0.3.0 规划升级 `CAMetalLayer` + MoltenVK `vo=gpu-next`），控制栏具备实时视频高斯毛玻璃 (`-webkit-backdrop-filter`) |
 | **硬件解码器** | **D3D11VA** / **NVIDIA NVDEC** 零拷贝硬件解码 | **Apple VideoToolbox** 媒体引擎（原生硬解 4K/8K 10-bit HEVC / AV1 / ProRes，MacBook 超低功耗长续航） |
 | **HDR / 杜比视界直通** | 实时联动 `DXGI` (`IDXGIOutput6`) 与 `Win+Alt+B` 热切换，支持 HDR10 PQ 直通与 DoVi RPU 重塑 | 实时读取 `NSScreen` **Apple EDR (Liquid Retina XDR 1600 nits)** 头空余量，支持 XDR 原生直通与 SDR `libplacebo` 动态映射 |
 | **音频输出引擎** | **WASAPI** 低延迟音频管线 + HDMI 独占源码透传（TrueHD Atmos / DTS-HD MA / E-AC3） | **CoreAudio** AudioUnit 低延迟输出 + **Hog Mode** 独占采样率直通（适配外置 USB DAC / 功放） |
@@ -209,6 +213,14 @@ lumina-emby-player/
    npm run tauri dev
    npm run tauri build
    ```
+
+---
+
+## 开源协议
+
+Lumina 源代码采用 [Apache License 2.0](LICENSE) 协议开源。
+
+预编译发行包中动态链接或随附的第三方运行库（如 `libmpv`、`FFmpeg`、`MoltenVK` 等）继续遵循其各自上游开源协议。
 
 ---
 

@@ -1,0 +1,41 @@
+name: 功能建议 (Feature Request)
+description: 提出新功能构想、平台原生体验优化或交互改进建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块
+      options:
+        - 音画管线 / 着色器 / 字幕
+        - macOS 原生体验与图形交互
+        - Windows 原生体验与图形交互
+        - Emby / Jellyfin / WebDAV / SMB 媒体源
+        - 弹幕 / 追剧与播放交互
+        - 多端配置同步 / 移动端与 TV 生态
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      placeholder: 描述你希望解决的问题或具体观影场景...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案或参考体验
+      placeholder: 描述你期望的交互方式、配置项或可参考的播放器体验...
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息（选填）
+      placeholder: 相关截图、协议文档链接或其他参考信息
