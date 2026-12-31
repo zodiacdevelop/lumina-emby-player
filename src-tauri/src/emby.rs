@@ -4,7 +4,7 @@ use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -875,7 +875,19 @@ impl EmbyClient {
             0.0
         };
 
-        let segments = extract_intro_credits_segments(&item.chapters, item.run_time_ticks);
+        let mut segments = extract_intro_credits_segments(&item.chapters, item.run_time_ticks);
+
+        // Jellyfin 10.10+ Media Segments API (`GET /MediaSegments/{itemId}`) for accurate Intro / Outro markers
+        if server.server_type.eq_ignore_ascii_case("jellyfin")
+            && (segments.intro_end_sec.is_none() || segments.credits_start_sec.is_none())
+        {
+            if let Some(jf_seg) = self
+                .fetch_jellyfin_media_segments(server, device_id, item_id, &token)
+                .await
+            {
+                merge_intro_credits_segments(&mut segments, &jf_seg);
+            }
+        }
 
         let playback_info_url = format!(
             "{base}{prefix}/Items/{item_id}/PlaybackInfo?UserId={}",
@@ -999,6 +1011,31 @@ impl EmbyClient {
             chapters: item.chapters,
             segments,
         })
+    }
+
+    async fn fetch_jellyfin_media_segments(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Option<IntroCreditsSegment> {
+        let headers = Self::build_headers(device_id, &server.identity, Some(token));
+        let base = server.active_url();
+        let prefix = server.api_prefix();
+        let url = format!("{base}{prefix}/MediaSegments/{item_id}");
+        let resp = tokio::time::timeout(
+            Duration::from_millis(2200),
+            self.http().get(&url).headers(headers).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.json::<serde_json::Value>().await.ok()?;
+        parse_jellyfin_media_segments_json(&body)
     }
 
     pub async fn report_playing(
@@ -1592,6 +1629,63 @@ fn extract_intro_credits_segments(
     }
 }
 
+fn parse_jellyfin_media_segments_json(val: &serde_json::Value) -> Option<IntroCreditsSegment> {
+    let items = val.get("Items").and_then(|v| v.as_array())?;
+    let mut intro_start_sec = None;
+    let mut intro_end_sec = None;
+    let mut credits_start_sec = None;
+
+    for seg in items {
+        let seg_type = seg
+            .get("Type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let start_ticks = seg.get("StartTicks").and_then(|v| v.as_i64());
+        let end_ticks = seg.get("EndTicks").and_then(|v| v.as_i64());
+        match seg_type {
+            "Intro" | "Recap" => {
+                if let (Some(s), Some(e)) = (start_ticks, end_ticks) {
+                    if e > s && intro_end_sec.is_none() {
+                        intro_start_sec = Some(s as f64 / 10_000_000.0);
+                        intro_end_sec = Some(e as f64 / 10_000_000.0);
+                    }
+                }
+            }
+            "Outro" | "Preview" => {
+                if let Some(s) = start_ticks {
+                    if s > 0 && credits_start_sec.is_none() {
+                        credits_start_sec = Some(s as f64 / 10_000_000.0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if intro_end_sec.is_some() || credits_start_sec.is_some() {
+        Some(IntroCreditsSegment {
+            intro_start_sec,
+            intro_end_sec,
+            credits_start_sec,
+        })
+    } else {
+        None
+    }
+}
+
+fn merge_intro_credits_segments(
+    target: &mut IntroCreditsSegment,
+    fallback: &IntroCreditsSegment,
+) {
+    if target.intro_end_sec.is_none() && fallback.intro_end_sec.is_some() {
+        target.intro_start_sec = fallback.intro_start_sec;
+        target.intro_end_sec = fallback.intro_end_sec;
+    }
+    if target.credits_start_sec.is_none() && fallback.credits_start_sec.is_some() {
+        target.credits_start_sec = fallback.credits_start_sec;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1675,5 +1769,28 @@ mod tests {
         );
         assert!(lan_ext);
         assert_eq!(lan_url, "http://192.168.1.50:5244/d/Movies/Dune.mkv");
+    }
+
+    #[test]
+    fn test_jellyfin_media_segments_parsing_and_merge() {
+        let payload = serde_json::json!({
+            "Items": [
+                { "Id": "1", "Type": "Intro", "StartTicks": 120_000_000i64, "EndTicks": 1_020_000_000i64 },
+                { "Id": "2", "Type": "Outro", "StartTicks": 13_200_000_000i64, "EndTicks": 14_100_000_000i64 }
+            ]
+        });
+        let parsed = parse_jellyfin_media_segments_json(&payload).expect("should parse segments");
+        assert_eq!(parsed.intro_start_sec, Some(12.0));
+        assert_eq!(parsed.intro_end_sec, Some(102.0));
+        assert_eq!(parsed.credits_start_sec, Some(1320.0));
+
+        let mut target = IntroCreditsSegment {
+            intro_start_sec: Some(5.0),
+            intro_end_sec: Some(90.0),
+            credits_start_sec: None,
+        };
+        merge_intro_credits_segments(&mut target, &parsed);
+        assert_eq!(target.intro_end_sec, Some(90.0));
+        assert_eq!(target.credits_start_sec, Some(1320.0));
     }
 }

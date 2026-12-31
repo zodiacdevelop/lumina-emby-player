@@ -8,6 +8,7 @@ pub mod iptv;
 pub mod mpv;
 pub mod protocol;
 pub mod proxy;
+pub mod shaders;
 pub mod sources;
 pub mod storage;
 pub mod subtitle;
@@ -70,6 +71,15 @@ enum ActiveSessionTracker {
     LiveTv,
 }
 
+#[derive(Debug, Clone)]
+struct PrefetchedEpisodeEntry {
+    server_id: String,
+    item_id: String,
+    resolved: ResolvedPlaybackSession,
+    local_relay_stream_url: String,
+    created_at: std::time::Instant,
+}
+
 pub struct AppState {
     pub storage: Arc<StorageManager>,
     pub proxy: Arc<ProxyManager>,
@@ -88,6 +98,7 @@ pub struct AppState {
     pub playback_gen: Arc<AtomicU64>,
     pub allow_process_exit: Arc<AtomicBool>,
     active_session: Arc<Mutex<Option<ActiveSessionTracker>>>,
+    prefetched_session: Arc<Mutex<Option<PrefetchedEpisodeEntry>>>,
     startup_video_consumed: Arc<Mutex<bool>>,
 }
 
@@ -811,43 +822,68 @@ async fn start_playback(
         .get_server(&server_id)
         .ok_or_else(|| "未找到当前服务器".to_string())?;
 
-    let mut resolved = state
-        .emby
-        .resolve_direct_playback(
-            &server,
-            &device_id,
-            &item_id,
-            media_source_id.as_deref(),
-            !start_from_beginning,
-        )
-        .await?;
+    // Check if the next episode was already pre-resolved & 302-warmed in the background
+    let prefetched_hit = if media_source_id.is_none()
+        && !start_from_beginning
+        && override_start_sec.is_none()
+    {
+        let mut slot = state.prefetched_session.lock();
+        let matches = slot.as_ref().is_some_and(|e| {
+            e.server_id == server_id
+                && e.item_id == item_id
+                && e.created_at.elapsed() < std::time::Duration::from_secs(600)
+        });
+        if matches {
+            slot.take()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
-    if let Some(custom_start) = override_start_sec {
-        resolved.start_position_sec = custom_start.max(0.0);
-    }
+    let (resolved, local_relay_stream_url) = if let Some(hit) = prefetched_hit {
+        (hit.resolved, hit.local_relay_stream_url)
+    } else {
+        let mut fresh = state
+            .emby
+            .resolve_direct_playback(
+                &server,
+                &device_id,
+                &item_id,
+                media_source_id.as_deref(),
+                !start_from_beginning,
+            )
+            .await?;
 
-    apply_custom_series_skip_rule(
-        &state,
-        &server_id,
-        series_id.as_deref(),
-        &mut resolved.segments,
-    );
+        if let Some(custom_start) = override_start_sec {
+            fresh.start_position_sec = custom_start.max(0.0);
+        }
 
-    let selected_src = resolved
-        .media_sources
-        .iter()
-        .find(|m| m.id == resolved.media_source_id)
-        .or_else(|| resolved.media_sources.first());
-    let container_ext = normalize_stream_container_ext(
-        selected_src.and_then(|m| m.container.as_deref()),
-        selected_src.and_then(|m| m.path.as_deref()),
-    );
-    let local_relay_stream_url = state.proxy.register_authenticated_stream(
-        resolved.direct_stream_url.clone(),
-        resolved.user_agent.clone(),
-        resolved.stream_auth_header.clone(),
-        Some(&container_ext),
-    );
+        apply_custom_series_skip_rule(
+            &state,
+            &server_id,
+            series_id.as_deref(),
+            &mut fresh.segments,
+        );
+
+        let selected_src = fresh
+            .media_sources
+            .iter()
+            .find(|m| m.id == fresh.media_source_id)
+            .or_else(|| fresh.media_sources.first());
+        let container_ext = normalize_stream_container_ext(
+            selected_src.and_then(|m| m.container.as_deref()),
+            selected_src.and_then(|m| m.path.as_deref()),
+        );
+        let relay_url = state.proxy.register_authenticated_stream(
+            fresh.direct_stream_url.clone(),
+            fresh.user_agent.clone(),
+            fresh.stream_auth_header.clone(),
+            Some(&container_ext),
+        );
+        (fresh, relay_url)
+    };
 
     state.mpv.load_stream(
         &local_relay_stream_url,
@@ -908,6 +944,91 @@ async fn start_playback(
     });
 
     Ok(resolved)
+}
+
+#[tauri::command]
+async fn prefetch_next_episode(
+    state: State<'_, AppState>,
+    server_id: String,
+    item_id: String,
+    series_id: Option<String>,
+) -> Result<bool, String> {
+    {
+        let slot = state.prefetched_session.lock();
+        if slot.as_ref().is_some_and(|e| {
+            e.server_id == server_id
+                && e.item_id == item_id
+                && e.created_at.elapsed() < std::time::Duration::from_secs(300)
+        }) {
+            return Ok(true);
+        }
+    }
+
+    // Skip network prefetch if already cached offline on disk
+    if state
+        .downloads
+        .find_completed_download(&server_id, &item_id, None)
+        .is_some()
+    {
+        return Ok(true);
+    }
+
+    let Some(server) = state.storage.get_server(&server_id) else {
+        return Ok(false);
+    };
+    let device_id = state.storage.device_id();
+
+    let mut resolved = state
+        .emby
+        .resolve_direct_playback(&server, &device_id, &item_id, None, true)
+        .await?;
+    apply_custom_series_skip_rule(
+        &state,
+        &server_id,
+        series_id.as_deref(),
+        &mut resolved.segments,
+    );
+
+    let selected_src = resolved
+        .media_sources
+        .iter()
+        .find(|m| m.id == resolved.media_source_id)
+        .or_else(|| resolved.media_sources.first());
+    let container_ext = normalize_stream_container_ext(
+        selected_src.and_then(|m| m.container.as_deref()),
+        selected_src.and_then(|m| m.path.as_deref()),
+    );
+    let local_relay_stream_url = state.proxy.register_authenticated_stream(
+        resolved.direct_stream_url.clone(),
+        resolved.user_agent.clone(),
+        resolved.stream_auth_header.clone(),
+        Some(&container_ext),
+    );
+
+    // Pre-warm the local 302 relay & upstream CDN TLS connection with a tiny 64 KB probe
+    let warm_url = local_relay_stream_url.clone();
+    tokio::spawn(async move {
+        if let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(4))
+            .build()
+        {
+            let _ = client
+                .get(&warm_url)
+                .header(reqwest::header::RANGE, "bytes=0-65535")
+                .send()
+                .await;
+        }
+    });
+
+    *state.prefetched_session.lock() = Some(PrefetchedEpisodeEntry {
+        server_id,
+        item_id,
+        resolved,
+        local_relay_stream_url,
+        created_at: std::time::Instant::now(),
+    });
+    Ok(true)
 }
 
 fn apply_custom_series_skip_rule(
@@ -1446,18 +1567,152 @@ fn mpv_select_track(
     let prop = match track_type.as_str() {
         "audio" => "aid",
         "sub" | "subtitle" => "sid",
+        "secondary_sub" => "secondary-sid",
         _ => return Err("不支持的轨道类型".to_string()),
     };
+
+    if prop == "sid" {
+        if let Some(id) = track_id {
+            if state.mpv.state.lock().secondary_sid == Some(id) {
+                let _ = state.mpv.set_prop_str("secondary-sid", "no");
+                state.mpv.state.lock().secondary_sid = None;
+            }
+        }
+    } else if prop == "secondary-sid" {
+        if let Some(id) = track_id {
+            let is_primary = state
+                .mpv
+                .state
+                .lock()
+                .tracks
+                .iter()
+                .any(|t| t.track_type == "sub" && t.selected && t.id == id);
+            if is_primary {
+                return Err("该轨道已作为主字幕，请选择另一条字幕作为副字幕".to_string());
+            }
+        }
+    }
+
     let val = match track_id {
         Some(id) if id > 0 => id.to_string(),
         _ => "no".to_string(),
     };
-    state.mpv.set_prop_str(prop, &val)
+    state.mpv.set_prop_str(prop, &val)?;
+    if prop == "secondary-sid" {
+        state.mpv.state.lock().secondary_sid = track_id.filter(|&id| id > 0);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 fn mpv_set_sub_delay(state: State<'_, AppState>, delay_sec: f64) -> Result<(), String> {
     state.mpv.set_prop_double("sub-delay", delay_sec)
+}
+
+#[tauri::command]
+fn mpv_set_secondary_sub_delay(state: State<'_, AppState>, delay_sec: f64) -> Result<(), String> {
+    state.mpv.set_secondary_sub_delay(delay_sec)
+}
+
+#[tauri::command]
+fn mpv_set_audio_delay(state: State<'_, AppState>, delay_sec: f64) -> Result<(), String> {
+    state.mpv.set_audio_delay(delay_sec)
+}
+
+#[tauri::command]
+fn mpv_set_video_eq(
+    state: State<'_, AppState>,
+    brightness: i64,
+    contrast: i64,
+    saturation: i64,
+    gamma: i64,
+    sharpen: f64,
+) -> Result<(), String> {
+    state
+        .mpv
+        .set_video_eq(brightness, contrast, saturation, gamma, sharpen)
+}
+
+#[tauri::command]
+fn mpv_take_screenshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    include_subtitles: bool,
+    media_title: String,
+) -> Result<String, String> {
+    let base_dir = app
+        .path()
+        .picture_dir()
+        .or_else(|_| app.path().download_dir())
+        .unwrap_or_else(|_| state.storage.app_data_dir.clone())
+        .join("Lumina Screenshots");
+    std::fs::create_dir_all(&base_dir).map_err(|e| format!("无法创建截图目录: {e}"))?;
+
+    let safe_title: String = media_title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(48)
+        .collect();
+    let title_part = if safe_title.is_empty() {
+        "Capture".to_string()
+    } else {
+        safe_title
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_path = base_dir.join(format!("Lumina_{title_part}_{ts}.png"));
+    state.mpv.take_screenshot(&file_path, include_subtitles)?;
+    Ok(file_path.display().to_string())
+}
+
+#[tauri::command]
+async fn pick_shader_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &state;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let picked = pick_open_file_dialog(
+                0,
+                "选择自定义 mpv GLSL 着色器文件",
+                &[("GLSL 着色器", "*.glsl;*.hook")],
+            );
+            let _ = tx.send(picked);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app;
+        let hwnd = state.main_hwnd;
+        tokio::task::spawn_blocking(move || {
+            pick_open_file_dialog(
+                hwnd,
+                "选择自定义 mpv GLSL 着色器文件",
+                &[
+                    ("mpv GLSL 着色器 (*.glsl;*.hook)", "*.glsl;*.hook"),
+                    ("所有文件 (*.*)", "*.*"),
+                ],
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -2037,16 +2292,22 @@ pub fn run() {
                 .expect("Failed to initialize native video host compositor");
             let main_hwnd_isize = compositor.main_window_handle_isize();
 
-            let mpv = MpvEngine::new(app.handle().clone(), compositor.clone(), &initial_settings)
-                .unwrap_or_else(|err| {
-                    eprintln!("MpvEngine warning: {err}");
-                    MpvEngine::new(
-                        app.handle().clone(),
-                        compositor.clone(),
-                        &PlayerSettings::default(),
-                    )
-                    .expect("Fallback MpvEngine struct creation")
-                });
+            let mpv = MpvEngine::new(
+                app.handle().clone(),
+                compositor.clone(),
+                &initial_settings,
+                storage.app_data_dir.clone(),
+            )
+            .unwrap_or_else(|err| {
+                eprintln!("MpvEngine warning: {err}");
+                MpvEngine::new(
+                    app.handle().clone(),
+                    compositor.clone(),
+                    &PlayerSettings::default(),
+                    storage.app_data_dir.clone(),
+                )
+                .expect("Fallback MpvEngine struct creation")
+            });
 
             // Initialize Windows System Tray Icon & Context Menu
             if let Ok(show_item) =
@@ -2117,6 +2378,7 @@ pub fn run() {
                 playback_gen: Arc::new(AtomicU64::new(0)),
                 allow_process_exit: Arc::new(AtomicBool::new(false)),
                 active_session: Arc::new(Mutex::new(None)),
+                prefetched_session: Arc::new(Mutex::new(None)),
                 startup_video_consumed: Arc::new(Mutex::new(false)),
             });
 
@@ -2192,9 +2454,11 @@ pub fn run() {
             fetch_trickplay_info,
             generate_timeline_thumbnail,
             start_playback,
+            prefetch_next_episode,
             pick_local_video_file,
             pick_local_playlist_file,
             pick_local_media_folder,
+            pick_shader_file,
             start_local_file_playback,
             remove_local_history_item,
             list_downloads,
@@ -2222,6 +2486,10 @@ pub fn run() {
             mpv_set_speed,
             mpv_select_track,
             mpv_set_sub_delay,
+            mpv_set_secondary_sub_delay,
+            mpv_set_audio_delay,
+            mpv_set_video_eq,
+            mpv_take_screenshot,
             mpv_add_local_subtitle,
             mpv_frame_step,
             mpv_set_aspect_and_panscan,

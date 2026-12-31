@@ -521,6 +521,60 @@ export const SettingsPage: React.FC = () => {
                   }
                 />
               </SettingsGroup>
+
+              <SettingsGroup title="超分着色器与专家模式 (mpv.conf)">
+                <SettingsRow
+                  label="默认 GLSL 超分与画质增强"
+                  desc="播放期间亦可在右下角「音画与超分」抽屉一键热切换"
+                  right={
+                    <select
+                      value={settings.shaderPreset}
+                      onChange={(e) =>
+                        void updateSettings({
+                          shaderPreset: e.target.value as
+                            | "off"
+                            | "anime4k_fast"
+                            | "anime4k_hq"
+                            | "fsrcnnx_like"
+                            | "deband_cinema"
+                            | "custom",
+                        })
+                      }
+                      className="rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-white/25"
+                    >
+                      <option value="off">关闭（原画直出）</option>
+                      <option value="anime4k_fast">Anime4K 轻量清晰</option>
+                      <option value="anime4k_hq">Anime4K 高质还原 + 去色带</option>
+                      <option value="fsrcnnx_like">电影超分 (AMD CAS 自适应锐化)</option>
+                      <option value="deband_cinema">影院去色带增强</option>
+                      <option value="custom">自定义 .glsl 着色器列表</option>
+                    </select>
+                  }
+                />
+
+                <div className="px-4 py-3.5">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <div>
+                      <div className="font-medium text-zinc-100">
+                        自定义 mpv.conf 覆盖参数
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-zinc-500">
+                        每行一条 key=value（如 scale=ewa_lanczossharp、dither-depth=auto）；自动拦截 vo / wid / script 等影响合成与安全的键。运行时可热更新项立即生效，初始化项重启生效。
+                      </div>
+                    </div>
+                  </div>
+                  <textarea
+                    rows={4}
+                    spellCheck={false}
+                    placeholder={`# 示例（每行一条 mpv 选项）：\n# scale=ewa_lanczossharp\n# dither-depth=auto\n# deband-iterations=2`}
+                    value={settings.customMpvConf ?? ""}
+                    onChange={(e) =>
+                      void updateSettings({ customMpvConf: e.target.value })
+                    }
+                    className="mt-2 w-full rounded-xl border border-white/10 bg-black/45 p-3 font-mono text-[11.5px] leading-relaxed text-zinc-100 placeholder-zinc-600 outline-none focus:border-white/30"
+                  />
+                </div>
+              </SettingsGroup>
             </>
           )}
 

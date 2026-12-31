@@ -57,6 +57,17 @@ export interface PlayerSettings {
   hdrSubtitlePeakNits: number;
   pgsHdrGrayDimming: boolean;
   subtitleScale: number;
+  secondarySubPos: number;
+  secondarySubAssOverride: boolean;
+  shaderPreset:
+    | "off"
+    | "anime4k_fast"
+    | "anime4k_hq"
+    | "fsrcnnx_like"
+    | "deband_cinema"
+    | "custom";
+  customShaderPaths: string[];
+  customMpvConf: string;
   danmakuEnabled: boolean;
   danmakuOpacity: number;
   danmakuArea: number;
@@ -450,6 +461,15 @@ export interface MpvTelemetryState {
   muted: boolean;
   speed: number;
   subDelay: number;
+  secondarySid?: number | null;
+  secondarySubDelay?: number;
+  audioDelay?: number;
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  gamma?: number;
+  sharpen?: number;
+  activeShaderPreset?: string;
   cacheDurationSec: number;
   cacheSpeedBps: number;
   videoCodec: string;

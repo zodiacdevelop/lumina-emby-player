@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
   ArrowLeft,
+  Camera,
   Captions,
   ChevronDown,
   ChevronUp,
@@ -28,6 +29,7 @@ import {
   RefreshCw,
   Rewind,
   SkipForward,
+  SlidersHorizontal,
   Volume2,
   VolumeX,
   X,
@@ -188,7 +190,10 @@ const ConnectedHeaderStreamStatus: React.FC<{ visible: boolean }> = ({
 };
 
 const ConnectedSkipCapsule: React.FC<{
+  mode: ActivePlaybackContext["mode"];
+  serverId: string;
   mediaId: string;
+  seriesId?: string | null;
   skipIntroMode: PlayerSettings["skipIntroMode"];
   introRange: { start: number; end: number } | null;
   rawCreditsStartSec: number | null | undefined;
@@ -197,7 +202,10 @@ const ConnectedSkipCapsule: React.FC<{
   onPlayNextEpisode: (ep: EmbyMediaItem) => void;
   showToast: (msg: string, actionLabel?: string, onAction?: () => void) => void;
 }> = ({
+  mode,
+  serverId,
   mediaId,
+  seriesId,
   skipIntroMode,
   introRange,
   rawCreditsStartSec,
@@ -207,6 +215,7 @@ const ConnectedSkipCapsule: React.FC<{
   showToast,
 }) => {
   const [introAutoSkipped, setIntroAutoSkipped] = useState(false);
+  const prefetchedNextIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     setIntroAutoSkipped(false);
@@ -239,6 +248,24 @@ const ConnectedSkipCapsule: React.FC<{
     duration > 60 &&
     secBucket >= creditsStartSec &&
     nextEpisode != null;
+
+  // Pre-resolve next episode PlaybackInfo & 302 CDN redirect in the last 2 minutes (or credits window)
+  const nearEpisodeEnd =
+    mode === "server" &&
+    nextEpisode != null &&
+    duration > 90 &&
+    (inCreditsWindow || duration - secBucket <= 120);
+
+  useEffect(() => {
+    if (!nearEpisodeEnd || !nextEpisode) return;
+    if (prefetchedNextIdRef.current === nextEpisode.Id) return;
+    prefetchedNextIdRef.current = nextEpisode.Id;
+    void invoke("prefetch_next_episode", {
+      serverId,
+      itemId: nextEpisode.Id,
+      seriesId: nextEpisode.SeriesId ?? seriesId ?? null,
+    }).catch(() => {});
+  }, [nearEpisodeEnd, nextEpisode, serverId, seriesId]);
 
   useEffect(() => {
     if (
@@ -1068,6 +1095,23 @@ export const PlayerOverlay: React.FC = () => {
       if (matchesShortcut(e, bindings.toggleStats) || e.key === "Tab") {
         e.preventDefault();
         setShowStatsHud((v) => !v);
+        return;
+      }
+
+      if (matchesShortcut(e, bindings.takeScreenshot)) {
+        e.preventDefault();
+        const titleForShot =
+          activePlayback.item.SeriesName || activePlayback.item.Name;
+        void invoke<string>("mpv_take_screenshot", {
+          includeSubtitles: true,
+          mediaTitle: titleForShot,
+        })
+          .then((saved) =>
+            showToast("已保存无损截图", "打开目录", () => {
+              void invoke("reveal_in_explorer", { path: saved });
+            })
+          )
+          .catch((err) => showToast(`截图失败: ${String(err)}`));
       }
     };
 
@@ -1300,12 +1344,42 @@ export const PlayerOverlay: React.FC = () => {
 
     entries.push({
       id: "open_audio",
-      label: "音轨与输出模式",
+      label: "音轨、延迟与输出模式",
       sublabel: currAudio
         ? `当前：${currAudio.title || currAudio.lang || `音轨 ${currAudio.id}`}`
         : undefined,
       icon: <Headphones className="h-3.5 w-3.5" />,
       onSelect: () => setDrawer("audio"),
+    });
+
+    entries.push({
+      id: "open_video_eq",
+      label: "超分滤镜、色彩与截图",
+      sublabel:
+        settings.shaderPreset !== "off"
+          ? `着色器：${settings.shaderPreset}`
+          : undefined,
+      icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
+      onSelect: () => setDrawer("video"),
+    });
+
+    entries.push({
+      id: "quick_screenshot",
+      label: "无损画面截图 (PNG)",
+      icon: <Camera className="h-3.5 w-3.5" />,
+      shortcut: formatShortcutDisplay(bindings.takeScreenshot),
+      onSelect: () => {
+        void invoke<string>("mpv_take_screenshot", {
+          includeSubtitles: true,
+          mediaTitle: item.SeriesName || item.Name,
+        })
+          .then((saved) =>
+            showToast("已保存无损截图", "打开目录", () => {
+              void invoke("reveal_in_explorer", { path: saved });
+            })
+          )
+          .catch((err) => showToast(`截图失败: ${String(err)}`));
+      },
     });
 
     if (!isLiveMode) {
@@ -1456,7 +1530,10 @@ export const PlayerOverlay: React.FC = () => {
           onMouseLeave={() => handleControlsHoverChange(false)}
         >
           <ConnectedSkipCapsule
+            mode={activePlayback.mode}
+            serverId={activePlayback.serverId}
             mediaId={item.Id}
+            seriesId={item.SeriesId}
             skipIntroMode={settings.skipIntroMode}
             introRange={introRange}
             rawCreditsStartSec={session.segments.creditsStartSec}
@@ -1896,9 +1973,24 @@ export const PlayerOverlay: React.FC = () => {
                     ? "bg-white text-zinc-950"
                     : "text-zinc-300 hover:bg-white/10 hover:text-white"
                 }`}
-                title="音频"
+                title="音频与同步偏移"
               >
                 <Headphones className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDrawer(drawer === "video" ? null : "video")}
+                className={`flex items-center gap-1 rounded-full px-2 py-1.5 text-xs font-medium transition-colors ${
+                  drawer === "video"
+                    ? "bg-white text-zinc-950"
+                    : settings.shaderPreset !== "off"
+                    ? "bg-white/14 text-white hover:bg-white/20"
+                    : "text-zinc-300 hover:bg-white/10 hover:text-white"
+                }`}
+                title="超分着色器、色彩与无损截图"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
               </button>
 
               {!isLiveMode && (

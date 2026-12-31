@@ -231,6 +231,20 @@ pub struct PlayerSettings {
     pub pgs_hdr_gray_dimming: bool,
     #[serde(default = "default_subtitle_scale")]
     pub subtitle_scale: f64,
+    /// Secondary subtitle vertical position (0 = top, 100 = bottom; default 8 = top)
+    #[serde(default = "default_secondary_sub_pos")]
+    pub secondary_sub_pos: u32,
+    /// Override ASS/SSA styling for secondary subtitles so top/bottom placement applies cleanly
+    #[serde(default = "default_true_flag")]
+    pub secondary_sub_ass_override: bool,
+    /// "off" | "anime4k_fast" | "anime4k_hq" | "fsrcnnx_like" | "deband_cinema" | "custom"
+    #[serde(default = "default_shader_preset")]
+    pub shader_preset: String,
+    #[serde(default)]
+    pub custom_shader_paths: Vec<String>,
+    /// Expert mode raw mpv.conf lines (filtered through safety/compositor blocklist)
+    #[serde(default)]
+    pub custom_mpv_conf: String,
     pub danmaku_enabled: bool,
     pub danmaku_opacity: f64,
     pub danmaku_area: f64,
@@ -278,6 +292,14 @@ fn default_subtitle_scale() -> f64 {
     1.0
 }
 
+fn default_secondary_sub_pos() -> u32 {
+    8
+}
+
+fn default_shader_preset() -> String {
+    "off".to_string()
+}
+
 fn default_close_behavior() -> String {
     "ask".to_string()
 }
@@ -305,6 +327,11 @@ impl Default for PlayerSettings {
             hdr_subtitle_peak_nits: default_hdr_sub_peak_nits(),
             pgs_hdr_gray_dimming: true,
             subtitle_scale: 1.0,
+            secondary_sub_pos: default_secondary_sub_pos(),
+            secondary_sub_ass_override: true,
+            shader_preset: default_shader_preset(),
+            custom_shader_paths: Vec::new(),
+            custom_mpv_conf: String::new(),
             danmaku_enabled: true,
             danmaku_opacity: 0.82,
             danmaku_area: 0.5,
