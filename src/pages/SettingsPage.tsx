@@ -435,6 +435,35 @@ export const SettingsPage: React.FC = () => {
                     </select>
                   }
                 />
+
+                {IS_MACOS && (
+                  <SettingsRow
+                    label="macOS 视频渲染后端"
+                    desc="默认采用同窗 64-bit Float Apple EDR 管线；Metal / MoltenVK gpu-next 模式将在内置库支持时启用并自动回退保障零异常（重启生效）"
+                    right={
+                      <select
+                        value={settings.macosRenderBackend ?? "auto"}
+                        onChange={(e) =>
+                          void updateSettings({
+                            macosRenderBackend: e.target.value as
+                              | "auto"
+                              | "metal_gpu_next"
+                              | "opengl_edr",
+                          })
+                        }
+                        className="rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-white/25"
+                      >
+                        <option value="auto">自动（推荐 · Apple EDR 零拷贝）</option>
+                        <option value="metal_gpu_next">
+                          Metal / MoltenVK gpu-next（实验性，自动回退）
+                        </option>
+                        <option value="opengl_edr">
+                          OpenGL 64-bit Float EDR（兼容模式）
+                        </option>
+                      </select>
+                    }
+                  />
+                )}
               </SettingsGroup>
 
               <SettingsGroup title="音频输出">

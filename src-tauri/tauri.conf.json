@@ -39,6 +39,14 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "mts", "webm", "flv", "wmv", "mpg", "mpeg", "rmvb", "iso"],
+        "name": "Lumina Video File",
+        "description": "Video media file playable by Lumina",
+        "role": "Viewer"
+      }
     ]
   }
 }

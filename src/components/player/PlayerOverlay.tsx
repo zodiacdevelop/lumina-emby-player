@@ -24,6 +24,7 @@ import {
   Minimize,
   Minus,
   Pause,
+  PictureInPicture2,
   Play,
   Radio,
   RefreshCw,
@@ -380,6 +381,7 @@ export const PlayerOverlay: React.FC = () => {
 
   const [hudVisible, setHudVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isMiniPlayer, setIsMiniPlayer] = useState(false);
   const [drawer, setDrawer] = useState<DrawerTab>(null);
   const [showStatsHud, setShowStatsHud] = useState(false);
   const [holdingFastSpeed, setHoldingFastSpeed] = useState(false);
@@ -530,6 +532,15 @@ export const PlayerOverlay: React.FC = () => {
     const unlistenFsProm = listen<boolean>("fullscreen-changed", (ev) => {
       if (!disposed) setIsFullscreen(ev.payload);
     });
+    const unlistenMiniProm = listen<boolean>("mini-player-changed", (ev) => {
+      if (!disposed) {
+        setIsMiniPlayer(ev.payload);
+        if (ev.payload) {
+          setDrawer(null);
+          setShowStatsHud(false);
+        }
+      }
+    });
     let unlistenResize: (() => void) | undefined;
     let settleTimerA: number | undefined;
     let settleTimerB: number | undefined;
@@ -568,7 +579,12 @@ export const PlayerOverlay: React.FC = () => {
         dragCleanupRef.current();
         dragCleanupRef.current = null;
       }
+      if (trackpadSeekTimerRef.current != null) {
+        window.clearTimeout(trackpadSeekTimerRef.current);
+        trackpadSeekTimerRef.current = null;
+      }
       void unlistenFsProm.then((fn) => fn());
+      void unlistenMiniProm.then((fn) => fn());
       if (unlistenResize) unlistenResize();
       if (settleTimerA != null) window.clearTimeout(settleTimerA);
       if (settleTimerB != null) window.clearTimeout(settleTimerB);
@@ -590,6 +606,7 @@ export const PlayerOverlay: React.FC = () => {
 
     if (!activePlayback) {
       setIsFullscreen(false);
+      setIsMiniPlayer(false);
       setStageMenu(null);
       setDrawer(null);
       pointerInControlsRef.current = false;
@@ -791,6 +808,15 @@ export const PlayerOverlay: React.FC = () => {
   const toggleFullscreen = useCallback(async () => {
     const nextFs = await invoke<boolean>("toggle_player_fullscreen");
     setIsFullscreen(nextFs);
+  }, []);
+
+  const toggleMiniPlayer = useCallback(async () => {
+    const nextMini = await invoke<boolean>("toggle_mini_player");
+    setIsMiniPlayer(nextMini);
+    if (nextMini) {
+      setDrawer(null);
+      setShowStatsHud(false);
+    }
   }, []);
 
   const exitFullscreenExplicit = useCallback(async () => {
@@ -1021,6 +1047,12 @@ export const PlayerOverlay: React.FC = () => {
         return;
       }
 
+      if (matchesShortcut(e, bindings.toggleMiniPlayer)) {
+        e.preventDefault();
+        void toggleMiniPlayer();
+        return;
+      }
+
       if (matchesShortcut(e, bindings.toggleEpisodes)) {
         if (hasEpisodeList || isLiveMode) {
           e.preventDefault();
@@ -1186,6 +1218,7 @@ export const PlayerOverlay: React.FC = () => {
     settings,
     triggerTogglePause,
     toggleFullscreen,
+    toggleMiniPlayer,
     exitFullscreenExplicit,
     handleExitPlayer,
     handlePlayQueuedEpisode,
@@ -1196,6 +1229,9 @@ export const PlayerOverlay: React.FC = () => {
   ]);
 
   const wheelVolumeAccumRef = useRef(0);
+  const trackpadSeekAccumRef = useRef(0);
+  const trackpadSeekTimerRef = useRef<number | null>(null);
+  const pinchCooldownUntilRef = useRef(0);
   const chromeVisible =
     Boolean(activePlayback) &&
     (hudVisible || !!drawer || !!stageMenu) &&
@@ -1254,6 +1290,13 @@ export const PlayerOverlay: React.FC = () => {
         ),
         shortcut: formatShortcutDisplay(bindings.togglePlay),
         onSelect: () => triggerTogglePause(),
+      },
+      {
+        id: "toggle_mini",
+        label: isMiniPlayer ? "还原标准窗口" : "迷你置顶画中画 (PiP)",
+        icon: <PictureInPicture2 className="h-3.5 w-3.5" />,
+        shortcut: formatShortcutDisplay(bindings.toggleMiniPlayer),
+        onSelect: () => void toggleMiniPlayer(),
       },
       {
         id: "toggle_fs",
@@ -1455,6 +1498,66 @@ export const PlayerOverlay: React.FC = () => {
       }}
       onWheel={(e) => {
         if (drawer || stageMenu) return;
+
+        // 1. Trackpad pinch-to-zoom (WKWebView/Chromium delivers pinch as wheel + ctrlKey) -> toggle aspect fill/auto
+        if (e.ctrlKey && Math.abs(e.deltaY) > 1.5) {
+          e.preventDefault();
+          const now = performance.now();
+          if (now > pinchCooldownUntilRef.current) {
+            pinchCooldownUntilRef.current = now + 550;
+            const nextAspect: AspectPresetId =
+              e.deltaY < 0 ? "fill" : "auto";
+            applyAspectPreset(nextAspect);
+            flashHudPill({
+              icon: "speed",
+              label: nextAspect === "fill" ? "画幅：铺满裁切" : "画幅：原始适应",
+            });
+          }
+          return;
+        }
+
+        // 2. macOS / Precision Touchpad two-finger horizontal swipe -> smooth debounced timeline scrub
+        if (
+          !isLiveMode &&
+          e.deltaMode === 0 &&
+          Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.4 &&
+          Math.abs(e.deltaX) >= 2
+        ) {
+          trackpadSeekAccumRef.current += e.deltaX * 0.12;
+          const liveNow = useMpvStore.getState().telemetry?.timePos ?? 0;
+          const liveDur =
+            useMpvStore.getState().telemetry?.duration || fallbackDurationSec;
+          const deltaRounded = Math.round(trackpadSeekAccumRef.current);
+          const previewTarget = Math.max(
+            0,
+            liveDur > 0 ? Math.min(liveDur, liveNow + deltaRounded) : liveNow + deltaRounded
+          );
+          if (deltaRounded !== 0) {
+            flashHudPill({
+              icon: deltaRounded > 0 ? "ff" : "rw",
+              label: `${deltaRounded > 0 ? "+" : ""}${deltaRounded}s · ${formatClock(
+                previewTarget
+              )}`,
+            });
+          }
+          if (trackpadSeekTimerRef.current != null) {
+            window.clearTimeout(trackpadSeekTimerRef.current);
+          }
+          trackpadSeekTimerRef.current = window.setTimeout(() => {
+            trackpadSeekTimerRef.current = null;
+            const commitDelta = Math.round(trackpadSeekAccumRef.current);
+            trackpadSeekAccumRef.current = 0;
+            if (Math.abs(commitDelta) >= 1) {
+              void invoke("mpv_seek", {
+                positionSec: commitDelta,
+                relative: true,
+              });
+            }
+          }, 130);
+          return;
+        }
+
+        // 3. Vertical scroll -> volume control
         let stepDelta = 0;
         if (e.deltaMode === 0 && Math.abs(e.deltaY) < 48) {
           // Continuous high-frequency MacBook Magic Trackpad / Precision Touchpad scroll
@@ -1603,16 +1706,34 @@ export const PlayerOverlay: React.FC = () => {
         <div className="flex flex-shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowStatsHud(!showStatsHud)}
+            onClick={() => void toggleMiniPlayer()}
             className={`flex h-7.5 items-center gap-1.5 rounded-full px-3 text-xs font-medium backdrop-blur-md transition-colors ${
-              showStatsHud
+              isMiniPlayer
                 ? "bg-white text-zinc-950"
                 : "bg-white/10 text-zinc-300 hover:bg-white/20 hover:text-white"
             }`}
+            title={`迷你置顶画中画 (${formatShortcutDisplay(
+              bindings.toggleMiniPlayer
+            )})`}
           >
-            <Activity className="h-3.5 w-3.5" />
-            <span>信息</span>
+            <PictureInPicture2 className="h-3.5 w-3.5" />
+            {!isMiniPlayer && <span>画中画</span>}
           </button>
+
+          {!isMiniPlayer && (
+            <button
+              type="button"
+              onClick={() => setShowStatsHud(!showStatsHud)}
+              className={`flex h-7.5 items-center gap-1.5 rounded-full px-3 text-xs font-medium backdrop-blur-md transition-colors ${
+                showStatsHud
+                  ? "bg-white text-zinc-950"
+                  : "bg-white/10 text-zinc-300 hover:bg-white/20 hover:text-white"
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              <span>信息</span>
+            </button>
+          )}
 
           {isFullscreen ? (
             <button

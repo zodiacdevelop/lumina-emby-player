@@ -3,6 +3,7 @@ import { IS_MACOS } from "./platform";
 export type ShortcutActionId =
   | "togglePlay"
   | "toggleFullscreen"
+  | "toggleMiniPlayer"
   | "seekBackward"
   | "seekForwardHold"
   | "volumeUp"
@@ -94,6 +95,13 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
       : "无边框独占全屏切换（F11 与双击画面亦始终可用）",
     category: "音量与画面",
     defaultKey: "F",
+  },
+  {
+    id: "toggleMiniPlayer",
+    label: "迷你置顶画中画 (PiP)",
+    desc: "一键切入无边框置顶小窗（macOS 自动跨桌面空间悬浮）",
+    category: "音量与画面",
+    defaultKey: "P",
   },
   {
     id: "volumeUp",

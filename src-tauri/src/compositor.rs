@@ -402,6 +402,14 @@ mod imp {
             std::ptr::null_mut()
         }
 
+        pub fn macos_metal_layer_ptr(&self) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+
+        pub fn activate_macos_metal_surface(&self, _active: bool) {}
+
+        pub fn set_macos_pip_space_behavior(&self, _enabled: bool) {}
+
         pub fn backing_pixel_size(&self) -> (i32, i32) {
             (0, 0)
         }
@@ -1239,6 +1247,9 @@ mod imp {
     const NS_VIEW_WIDTH_HEIGHT_SIZABLE: usize = 2 | 16; // NSViewWidthSizable | NSViewHeightSizable
     const NS_WINDOW_BELOW: isize = -1; // NSWindowOrderingMode::NSWindowBelow
     const NS_OPENGL_CTX_SWAP_INTERVAL: isize = 222; // NSOpenGLContextParameterSwapInterval
+    const NS_WINDOW_COLLECTION_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+    const NS_WINDOW_COLLECTION_FULLSCREEN_AUXILIARY: usize = 1 << 8;
+    const MTL_PIXEL_FORMAT_RGBA16_FLOAT: usize = 115;
 
     #[cfg(target_arch = "aarch64")]
     const BOOL_METHOD_ENCODING: &CStr = c"B@:";
@@ -1378,6 +1389,18 @@ mod imp {
         f(obj, sel(c"setFrame:"), rect);
     }
 
+    unsafe fn msg_init_with_frame(obj: *mut c_void, rect: NSRect) -> *mut c_void {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void, NSRect) -> *mut c_void;
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, sel(c"initWithFrame:"), rect)
+    }
+
+    unsafe fn msg_void_size(obj: *mut c_void, s: *mut c_void, size: NSSize) {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void, NSSize);
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s, size);
+    }
+
     #[cfg(target_arch = "aarch64")]
     unsafe fn msg_get_bounds(view: *mut c_void) -> NSRect {
         type F = unsafe extern "C" fn(*mut c_void, *mut c_void) -> NSRect;
@@ -1444,7 +1467,168 @@ mod imp {
             if msg_bool_ptr(layer, sel(c"respondsToSelector:"), sel(c"setMasksToBounds:")) {
                 msg_void_i8(layer, sel(c"setMasksToBounds:"), mask);
             }
+            let edr_layer_sel = sel(c"setWantsExtendedDynamicRangeContent:");
+            if msg_bool_ptr(layer, sel(c"respondsToSelector:"), edr_layer_sel) {
+                msg_void_i8(layer, edr_layer_sel, 1);
+            }
         }
+    }
+
+    unsafe extern "C" fn metal_view_make_backing_layer(
+        _this: *mut c_void,
+        _cmd: *mut c_void,
+    ) -> *mut c_void {
+        let metal_cls = cls(c"CAMetalLayer");
+        if metal_cls.is_null() {
+            let ca_cls = cls(c"CALayer");
+            return if ca_cls.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_ptr0(ca_cls, sel(c"layer"))
+            };
+        }
+        msg_ptr0(metal_cls, sel(c"layer"))
+    }
+
+    fn ensure_metal_video_view_class() -> *mut c_void {
+        static METAL_CLS: OnceLock<usize> = OnceLock::new();
+        *METAL_CLS.get_or_init(|| unsafe {
+            let existing = cls(c"LuminaMpvMetalVideoView");
+            if !existing.is_null() {
+                return existing as usize;
+            }
+            let super_cls = cls(c"NSView");
+            if super_cls.is_null() {
+                return 0;
+            }
+            let pair = objc_allocateClassPair(super_cls, c"LuminaMpvMetalVideoView".as_ptr(), 0);
+            if pair.is_null() {
+                return super_cls as usize;
+            }
+            let _ = class_addMethod(
+                pair,
+                sel(c"makeBackingLayer"),
+                metal_view_make_backing_layer as *const c_void,
+                c"@@:".as_ptr(),
+            );
+            let _ = class_addMethod(
+                pair,
+                sel(c"hitTest:"),
+                video_view_hit_test as *const c_void,
+                c"@@:{CGPoint=dd}".as_ptr(),
+            );
+            let _ = class_addMethod(
+                pair,
+                sel(c"acceptsFirstResponder"),
+                video_view_no as *const c_void,
+                BOOL_METHOD_ENCODING.as_ptr(),
+            );
+            let _ = class_addMethod(
+                pair,
+                sel(c"mouseDownCanMoveWindow"),
+                video_view_no as *const c_void,
+                BOOL_METHOD_ENCODING.as_ptr(),
+            );
+            objc_registerClassPair(pair);
+            pair as usize
+        }) as *mut c_void
+    }
+
+    unsafe fn sync_metal_layer_metrics(
+        ns_window: *mut c_void,
+        metal_view: *mut c_void,
+        metal_layer: *mut c_void,
+        is_fullscreen: bool,
+    ) {
+        if metal_view.is_null() || metal_layer.is_null() {
+            return;
+        }
+        let scale_sel = sel(c"backingScaleFactor");
+        let scale = if !ns_window.is_null()
+            && msg_bool_ptr(ns_window, sel(c"respondsToSelector:"), scale_sel)
+        {
+            msg_f64_0(ns_window, scale_sel).max(1.0)
+        } else {
+            2.0
+        };
+        if msg_bool_ptr(metal_layer, sel(c"respondsToSelector:"), sel(c"setContentsScale:")) {
+            msg_void_f64(metal_layer, sel(c"setContentsScale:"), scale);
+        }
+        let (pw, ph) = compute_backing_pixel_dims(ns_window, metal_view);
+        if msg_bool_ptr(metal_layer, sel(c"respondsToSelector:"), sel(c"setDrawableSize:")) {
+            msg_void_size(
+                metal_layer,
+                sel(c"setDrawableSize:"),
+                NSSize {
+                    width: pw as f64,
+                    height: ph as f64,
+                },
+            );
+        }
+        sync_gl_view_corner_mask(metal_view, is_fullscreen);
+    }
+
+    unsafe fn create_macos_metal_video_subview(
+        ns_window: *mut c_void,
+    ) -> Option<(*mut c_void, *mut c_void)> {
+        let _pool = AutoreleasePool::new();
+        if ns_window.is_null() {
+            return None;
+        }
+        let content_view = msg_ptr0(ns_window, sel(c"contentView"));
+        if content_view.is_null() {
+            return None;
+        }
+        let view_cls = ensure_metal_video_view_class();
+        if view_cls.is_null() {
+            return None;
+        }
+        let bounds = msg_get_bounds(content_view);
+        let allocated = msg_ptr0(view_cls, sel(c"alloc"));
+        if allocated.is_null() {
+            return None;
+        }
+        let metal_view = msg_init_with_frame(allocated, bounds);
+        if metal_view.is_null() {
+            return None;
+        }
+        msg_void_i8(metal_view, sel(c"setWantsLayer:"), 1);
+        msg_void_usize(
+            metal_view,
+            sel(c"setAutoresizingMask:"),
+            NS_VIEW_WIDTH_HEIGHT_SIZABLE,
+        );
+
+        let layer = msg_ptr0(metal_view, sel(c"layer"));
+        if layer.is_null() {
+            msg_void0(metal_view, sel(c"release"));
+            return None;
+        }
+        if msg_bool_ptr(layer, sel(c"respondsToSelector:"), sel(c"setPixelFormat:")) {
+            msg_void_usize(layer, sel(c"setPixelFormat:"), MTL_PIXEL_FORMAT_RGBA16_FLOAT);
+        }
+        if msg_bool_ptr(
+            layer,
+            sel(c"respondsToSelector:"),
+            sel(c"setWantsExtendedDynamicRangeContent:"),
+        ) {
+            msg_void_i8(layer, sel(c"setWantsExtendedDynamicRangeContent:"), 1);
+        }
+        if msg_bool_ptr(layer, sel(c"respondsToSelector:"), sel(c"setOpaque:")) {
+            msg_void_i8(layer, sel(c"setOpaque:"), 1);
+        }
+
+        msg_add_subview_ordered(
+            content_view,
+            metal_view,
+            NS_WINDOW_BELOW,
+            std::ptr::null_mut(),
+        );
+        msg_void0(metal_view, sel(c"release"));
+
+        sync_metal_layer_metrics(ns_window, metal_view, layer, false);
+        msg_void_i8(metal_view, sel(c"setHidden:"), 1);
+        Some((metal_view, layer))
     }
 
     unsafe extern "C" fn video_view_locked_update(this: *mut c_void, _cmd: *mut c_void) {
@@ -1773,6 +1957,9 @@ mod imp {
     struct MacGlSharedState {
         ns_window_raw: AtomicIsize,
         video_nsview_raw: AtomicIsize,
+        metal_nsview_raw: AtomicIsize,
+        metal_layer_raw: AtomicIsize,
+        use_metal_surface: AtomicBool,
         gl_ctx_raw: AtomicIsize,
         cgl_ctx_raw: AtomicIsize,
         backing_w: AtomicI32,
@@ -1781,6 +1968,7 @@ mod imp {
         video_visible: AtomicBool,
         controls_visible: AtomicBool,
         is_fullscreen: AtomicBool,
+        saved_collection_behavior: Mutex<Option<usize>>,
     }
 
     pub struct WindowCompositor {
@@ -1800,12 +1988,19 @@ mod imp {
                 .map_err(|e| format!("Failed to acquire NSWindow handle: {e}"))?;
             let (gl_view_ptr, gl_ctx_ptr, cgl_ctx_ptr, pw, ph) =
                 unsafe { create_macos_gl_video_subview(ns_win_ptr)? };
+            let (metal_view_ptr, metal_layer_ptr) = unsafe {
+                create_macos_metal_video_subview(ns_win_ptr)
+                    .unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()))
+            };
             let initial_hdr = unsafe { query_nsscreen_edr_on_main_thread(ns_win_ptr) };
             let initial_fs = main_win.is_fullscreen().unwrap_or(false);
 
             let shared = Arc::new(MacGlSharedState {
                 ns_window_raw: AtomicIsize::new(ns_win_ptr as isize),
                 video_nsview_raw: AtomicIsize::new(gl_view_ptr as isize),
+                metal_nsview_raw: AtomicIsize::new(metal_view_ptr as isize),
+                metal_layer_raw: AtomicIsize::new(metal_layer_ptr as isize),
+                use_metal_surface: AtomicBool::new(false),
                 gl_ctx_raw: AtomicIsize::new(gl_ctx_ptr as isize),
                 cgl_ctx_raw: AtomicIsize::new(cgl_ctx_ptr as isize),
                 backing_w: AtomicI32::new(pw),
@@ -1814,6 +2009,7 @@ mod imp {
                 video_visible: AtomicBool::new(false),
                 controls_visible: AtomicBool::new(true),
                 is_fullscreen: AtomicBool::new(initial_fs),
+                saved_collection_behavior: Mutex::new(None),
             });
 
             Ok(Arc::new(Self {
@@ -1837,6 +2033,70 @@ mod imp {
 
         pub fn macos_cgl_context_ptr(&self) -> *mut c_void {
             self.shared.cgl_ctx_raw.load(Ordering::SeqCst) as *mut c_void
+        }
+
+        pub fn macos_metal_layer_ptr(&self) -> *mut c_void {
+            self.shared.metal_layer_raw.load(Ordering::SeqCst) as *mut c_void
+        }
+
+        pub fn activate_macos_metal_surface(&self, active: bool) {
+            self.shared.use_metal_surface.store(active, Ordering::SeqCst);
+            let shared = self.shared.clone();
+            let apply = move || unsafe {
+                let _pool = AutoreleasePool::new();
+                let ns_win = shared.ns_window_raw.load(Ordering::SeqCst) as *mut c_void;
+                let gl_view = shared.video_nsview_raw.load(Ordering::SeqCst) as *mut c_void;
+                let metal_view = shared.metal_nsview_raw.load(Ordering::SeqCst) as *mut c_void;
+                let metal_layer = shared.metal_layer_raw.load(Ordering::SeqCst) as *mut c_void;
+                let vis = shared.video_visible.load(Ordering::SeqCst);
+                let live_fs = shared.is_fullscreen.load(Ordering::SeqCst);
+                if !metal_view.is_null() && !metal_layer.is_null() {
+                    sync_metal_layer_metrics(ns_win, metal_view, metal_layer, live_fs);
+                    msg_void_i8(metal_view, sel(c"setHidden:"), if active && vis { 0 } else { 1 });
+                }
+                if !gl_view.is_null() {
+                    msg_void_i8(gl_view, sel(c"setHidden:"), if !active && vis { 0 } else { 1 });
+                }
+            };
+            if unsafe { pthread_main_np() != 0 } {
+                apply();
+            } else {
+                let _ = self.app.run_on_main_thread(apply);
+            }
+        }
+
+        pub fn set_macos_pip_space_behavior(&self, enabled: bool) {
+            let shared = self.shared.clone();
+            let apply = move || unsafe {
+                let _pool = AutoreleasePool::new();
+                let ns_win = shared.ns_window_raw.load(Ordering::SeqCst) as *mut c_void;
+                if ns_win.is_null() {
+                    return;
+                }
+                let get_sel = sel(c"collectionBehavior");
+                let set_sel = sel(c"setCollectionBehavior:");
+                if !msg_bool_ptr(ns_win, sel(c"respondsToSelector:"), set_sel) {
+                    return;
+                }
+                let mut saved = shared.saved_collection_behavior.lock();
+                if enabled {
+                    let curr = msg_usize_0(ns_win, get_sel);
+                    if saved.is_none() {
+                        *saved = Some(curr);
+                    }
+                    let pip_flags = curr
+                        | NS_WINDOW_COLLECTION_CAN_JOIN_ALL_SPACES
+                        | NS_WINDOW_COLLECTION_FULLSCREEN_AUXILIARY;
+                    msg_void_usize(ns_win, set_sel, pip_flags);
+                } else if let Some(prev) = saved.take() {
+                    msg_void_usize(ns_win, set_sel, prev);
+                }
+            };
+            if unsafe { pthread_main_np() != 0 } {
+                apply();
+            } else {
+                let _ = self.app.run_on_main_thread(apply);
+            }
         }
 
         pub fn is_video_visible(&self) -> bool {
@@ -1930,21 +2190,38 @@ mod imp {
 
                 let ns_win = ns_win_raw as *mut c_void;
                 let gl_view = ns_view_raw as *mut c_void;
+                let metal_view = shared.metal_nsview_raw.load(Ordering::SeqCst) as *mut c_void;
+                let metal_layer = shared.metal_layer_raw.load(Ordering::SeqCst) as *mut c_void;
+                let use_metal = shared.use_metal_surface.load(Ordering::SeqCst)
+                    && !metal_view.is_null()
+                    && !metal_layer.is_null();
                 let gl_ctx = shared.gl_ctx_raw.load(Ordering::SeqCst) as *mut c_void;
                 let content_view = msg_ptr0(ns_win, sel(c"contentView"));
                 if !content_view.is_null() {
                     let bounds = msg_get_bounds(content_view);
                     msg_set_frame(gl_view, bounds);
-                    ensure_wkwebview_transparent(content_view, gl_view);
+                    if !metal_view.is_null() {
+                        msg_set_frame(metal_view, bounds);
+                    }
+                    ensure_wkwebview_transparent(content_view, if use_metal { metal_view } else { gl_view });
                 }
-                sync_gl_view_corner_mask(gl_view, live_fs);
-                msg_void_i8(gl_view, sel(c"setHidden:"), if live_visible { 0 } else { 1 });
-                if live_visible && !gl_ctx.is_null() {
-                    locked_gl_ctx_update(gl_ctx, Some(gl_view));
-                    let (pw, ph) = compute_backing_pixel_dims(ns_win, gl_view);
-                    shared.backing_w.store(pw, Ordering::SeqCst);
-                    shared.backing_h.store(ph, Ordering::SeqCst);
-                    shared.backing_resized_flag.store(true, Ordering::SeqCst);
+                if use_metal {
+                    sync_metal_layer_metrics(ns_win, metal_view, metal_layer, live_fs);
+                    msg_void_i8(gl_view, sel(c"setHidden:"), 1);
+                    msg_void_i8(metal_view, sel(c"setHidden:"), if live_visible { 0 } else { 1 });
+                } else {
+                    if !metal_view.is_null() {
+                        msg_void_i8(metal_view, sel(c"setHidden:"), 1);
+                    }
+                    sync_gl_view_corner_mask(gl_view, live_fs);
+                    msg_void_i8(gl_view, sel(c"setHidden:"), if live_visible { 0 } else { 1 });
+                    if live_visible && !gl_ctx.is_null() {
+                        locked_gl_ctx_update(gl_ctx, Some(gl_view));
+                        let (pw, ph) = compute_backing_pixel_dims(ns_win, gl_view);
+                        shared.backing_w.store(pw, Ordering::SeqCst);
+                        shared.backing_h.store(ph, Ordering::SeqCst);
+                        shared.backing_resized_flag.store(true, Ordering::SeqCst);
+                    }
                 }
                 let hide_btns = live_visible && !live_fs && !live_ctrl;
                 set_nswindow_traffic_lights_hidden(ns_win, hide_btns);
@@ -2026,11 +2303,17 @@ mod imp {
                     let _pool = AutoreleasePool::new();
                     let ns_win = ns_win_raw as *mut c_void;
                     let gl_view = ns_view_raw as *mut c_void;
-                    sync_gl_view_corner_mask(
-                        gl_view,
-                        self.shared.is_fullscreen.load(Ordering::SeqCst),
-                    );
-                    if gl_ctx_raw != 0 && self.shared.video_visible.load(Ordering::SeqCst) {
+                    let live_fs = self.shared.is_fullscreen.load(Ordering::SeqCst);
+                    sync_gl_view_corner_mask(gl_view, live_fs);
+                    let metal_view = self.shared.metal_nsview_raw.load(Ordering::SeqCst) as *mut c_void;
+                    let metal_layer = self.shared.metal_layer_raw.load(Ordering::SeqCst) as *mut c_void;
+                    if !metal_view.is_null() && !metal_layer.is_null() {
+                        sync_metal_layer_metrics(ns_win, metal_view, metal_layer, live_fs);
+                    }
+                    if gl_ctx_raw != 0
+                        && self.shared.video_visible.load(Ordering::SeqCst)
+                        && !self.shared.use_metal_surface.load(Ordering::SeqCst)
+                    {
                         locked_gl_ctx_update(gl_ctx_raw as *mut c_void, None);
                     }
                     let (pw, ph) = compute_backing_pixel_dims(ns_win, gl_view);
@@ -2161,6 +2444,14 @@ mod imp {
         pub fn macos_cgl_context_ptr(&self) -> *mut c_void {
             std::ptr::null_mut()
         }
+
+        pub fn macos_metal_layer_ptr(&self) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+
+        pub fn activate_macos_metal_surface(&self, _active: bool) {}
+
+        pub fn set_macos_pip_space_behavior(&self, _enabled: bool) {}
 
         pub fn backing_pixel_size(&self) -> (i32, i32) {
             (0, 0)

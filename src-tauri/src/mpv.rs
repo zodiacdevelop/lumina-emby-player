@@ -265,6 +265,7 @@ pub struct MpvTelemetryState {
     pub gamma: i64,
     pub sharpen: f64,
     pub active_shader_preset: String,
+    pub active_render_backend: String,
     pub cache_duration_sec: f64,
     pub cache_speed_bps: i64,
     pub video_codec: String,
@@ -304,6 +305,7 @@ impl Default for MpvTelemetryState {
             gamma: 0,
             sharpen: 0.0,
             active_shader_preset: "off".to_string(),
+            active_render_backend: "待命".to_string(),
             cache_duration_sec: 0.0,
             cache_speed_bps: 0,
             video_codec: String::new(),
@@ -429,118 +431,228 @@ impl MpvEngine {
         }
 
         let api = Arc::new(LibMpvApi::load(&dll)?);
-        let raw_ctx = unsafe { (api.create)() };
-        if raw_ctx.is_null() {
-            return Err("mpv_create 返回空句柄".to_string());
-        }
 
-        // Bind native D3D11 swapchain directly to bottom VideoHost HWND on Windows
-        let mut wid: i64 = compositor.video_hwnd_i64();
-        if wid != 0 {
-            unsafe {
-                let c_wid = CString::new("wid").unwrap();
-                let _ = (api.set_option)(
-                    raw_ctx,
-                    c_wid.as_ptr(),
-                    MPV_FORMAT_INT64,
-                    &mut wid as *mut i64 as *mut c_void,
-                );
-            }
-        }
-
-        let set_opt = |k: &str, v: &str| {
-            if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
-                unsafe {
-                    let _ = (api.set_option_string)(raw_ctx, ck.as_ptr(), cv.as_ptr());
+        let configure_common_mpv_opts = |target_ctx: *mut c_void| {
+            let set_opt = |k: &str, v: &str| {
+                if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
+                    unsafe {
+                        let _ = (api.set_option_string)(target_ctx, ck.as_ptr(), cv.as_ptr());
+                    }
                 }
+            };
+
+            set_opt("hwdec", normalize_platform_hwdec(&initial_settings.hwdec_mode));
+            set_opt("border", "no");
+            set_opt("title-bar", "no");
+            set_opt("window-dragging", "no");
+            set_opt("osc", "no");
+            set_opt("osd-level", "0");
+            set_opt("input-default-bindings", "no");
+            set_opt("input-vo-keyboard", "no");
+            set_opt("cursor-autohide", "no");
+            set_opt("keep-open", "yes");
+
+            // High-precision libass subtitle rendering
+            set_opt("sub-ass", "yes");
+            set_opt("sub-auto", "fuzzy");
+            set_opt("blend-subtitles", "no");
+
+            // 302 Cloud Drive / Blu-ray Remux generous ring buffer
+            set_opt("cache", "yes");
+            set_opt(
+                "demuxer-max-bytes",
+                &format!("{}MiB", initial_settings.buffer_size_mb.max(64)),
+            );
+            set_opt("demuxer-max-back-bytes", "64MiB");
+            set_opt("network-timeout", "25");
+
+            // Low-latency audio buffer for glitch-free 1.0x <-> 2.5x speed transitions
+            set_opt("audio-buffer", "0.08");
+            set_opt("audio-pitch-correction", "yes");
+
+            // Lossless PNG screenshots compatible across OS viewers
+            set_opt("screenshot-format", "png");
+            set_opt("screenshot-high-bit-depth", "no");
+
+            // Expert mode custom mpv.conf overrides (strictly filtered against compositor/security blocklist)
+            for (k, v) in parse_custom_mpv_conf(&initial_settings.custom_mpv_conf) {
+                set_opt(&k, &v);
             }
         };
 
-        #[cfg(windows)]
-        {
-            // Windows 10/11 Direct3D 11 10-bit RGB10_A2 HDR10 / DoVi pipeline + WASAPI low-latency audio
-            set_opt("vo", "gpu-next");
-            set_opt("gpu-api", "d3d11");
-            set_opt("gpu-context", "d3d11");
-            set_opt("d3d11-output-format", "rgb10_a2");
-            set_opt("ao", "wasapi");
-        }
-
+        // Optional macOS Metal / MoltenVK (`CAMetalLayer` + `vo=gpu-next`) probe with zero-regression
+        // automatic fallback to in-window 64-bit Float Apple EDR (`vo=libmpv`) when bundled libmpv
+        // does not expose embedded MoltenVK `wid` support.
         #[cfg(target_os = "macos")]
+        let (metal_probe_ctx, using_macos_metal_gpu_next, active_render_backend): (
+            Option<*mut c_void>,
+            bool,
+            String,
+        ) = if initial_settings
+            .macos_render_backend
+            .eq_ignore_ascii_case("metal_gpu_next")
+            && !compositor.macos_metal_layer_ptr().is_null()
         {
-            // macOS: Use libmpv Render API (`vo=libmpv`) driving our in-window Retina 2x + 64-bit Float
-            // Apple EDR `LuminaMpvGlVideoView` (`CGLContextObj` + zero-copy `CGLTexImageIOSurface2D`
-            // VideoToolbox interop), preventing stock Homebrew mpv 0.37+ from spawning a detached window!
-            set_opt("vo", "libmpv");
-            set_opt("gpu-hwdec-interop", "videotoolbox");
-            set_opt("ao", "coreaudio");
-        }
+            let probe = unsafe { (api.create)() };
+            if !probe.is_null() {
+                let mut layer_wid: i64 = compositor.macos_metal_layer_ptr() as i64;
+                unsafe {
+                    let c_wid = CString::new("wid").unwrap();
+                    let _ = (api.set_option)(
+                        probe,
+                        c_wid.as_ptr(),
+                        MPV_FORMAT_INT64,
+                        &mut layer_wid as *mut i64 as *mut c_void,
+                    );
+                }
+                let set_probe_opt = |k: &str, v: &str| {
+                    if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
+                        unsafe {
+                            let _ = (api.set_option_string)(probe, ck.as_ptr(), cv.as_ptr());
+                        }
+                    }
+                };
+                set_probe_opt("vo", "gpu-next");
+                set_probe_opt("gpu-api", "vulkan");
+                set_probe_opt("gpu-context", "moltenvk");
+                set_probe_opt("ao", "coreaudio");
+                configure_common_mpv_opts(probe);
+                let rc = unsafe { (api.initialize)(probe) };
+                if rc >= 0 {
+                    compositor.activate_macos_metal_surface(true);
+                    (
+                        Some(probe),
+                        true,
+                        "Metal / MoltenVK gpu-next (CAMetalLayer EDR)".to_string(),
+                    )
+                } else {
+                    eprintln!(
+                        "macOS Metal/MoltenVK wid probe unavailable ({}), falling back to OpenGL EDR",
+                        api.err_msg(rc)
+                    );
+                    unsafe { (api.terminate_destroy)(probe) };
+                    (
+                        None,
+                        false,
+                        "OpenGL 64-bit Float EDR + VideoToolbox".to_string(),
+                    )
+                }
+            } else {
+                (
+                    None,
+                    false,
+                    "OpenGL 64-bit Float EDR + VideoToolbox".to_string(),
+                )
+            }
+        } else {
+            (
+                None,
+                false,
+                "OpenGL 64-bit Float EDR + VideoToolbox".to_string(),
+            )
+        };
 
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            set_opt("vo", "gpu-next,gpu");
-        }
-
-        set_opt("hwdec", normalize_platform_hwdec(&initial_settings.hwdec_mode));
-        set_opt("border", "no");
-        set_opt("title-bar", "no");
-        set_opt("window-dragging", "no");
-        set_opt("osc", "no");
-        set_opt("osd-level", "0");
-        set_opt("input-default-bindings", "no");
-        set_opt("input-vo-keyboard", "no");
-        set_opt("cursor-autohide", "no");
-        set_opt("keep-open", "yes");
-
-        // High-precision libass subtitle rendering
-        set_opt("sub-ass", "yes");
-        set_opt("sub-auto", "fuzzy");
-        set_opt("blend-subtitles", "no");
-
-        // 302 Cloud Drive / Blu-ray Remux generous ring buffer
-        set_opt("cache", "yes");
-        set_opt(
-            "demuxer-max-bytes",
-            &format!("{}MiB", initial_settings.buffer_size_mb.max(64)),
+        #[cfg(not(target_os = "macos"))]
+        let (metal_probe_ctx, using_macos_metal_gpu_next, active_render_backend): (
+            Option<*mut c_void>,
+            bool,
+            String,
+        ) = (
+            None,
+            false,
+            if cfg!(windows) {
+                "Direct3D 11 gpu-next (10-bit RGB10_A2)".to_string()
+            } else {
+                "gpu-next".to_string()
+            },
         );
-        set_opt("demuxer-max-back-bytes", "64MiB");
-        set_opt("network-timeout", "25");
 
-        // Low-latency audio buffer for glitch-free 1.0x <-> 2.5x speed transitions
-        set_opt("audio-buffer", "0.08");
-        set_opt("audio-pitch-correction", "yes");
+        let raw_ctx = if let Some(mctx) = metal_probe_ctx {
+            mctx
+        } else {
+            let ctx_ptr = unsafe { (api.create)() };
+            if ctx_ptr.is_null() {
+                return Err("mpv_create 返回空句柄".to_string());
+            }
 
-        // Lossless PNG screenshots compatible across OS viewers
-        set_opt("screenshot-format", "png");
-        set_opt("screenshot-high-bit-depth", "no");
+            // Bind native D3D11 swapchain directly to bottom VideoHost HWND on Windows
+            let mut wid: i64 = compositor.video_hwnd_i64();
+            if wid != 0 {
+                unsafe {
+                    let c_wid = CString::new("wid").unwrap();
+                    let _ = (api.set_option)(
+                        ctx_ptr,
+                        c_wid.as_ptr(),
+                        MPV_FORMAT_INT64,
+                        &mut wid as *mut i64 as *mut c_void,
+                    );
+                }
+            }
 
-        // Expert mode custom mpv.conf overrides (strictly filtered against compositor/security blocklist)
-        for (k, v) in parse_custom_mpv_conf(&initial_settings.custom_mpv_conf) {
-            set_opt(&k, &v);
-        }
+            let set_opt = |k: &str, v: &str| {
+                if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
+                    unsafe {
+                        let _ = (api.set_option_string)(ctx_ptr, ck.as_ptr(), cv.as_ptr());
+                    }
+                }
+            };
 
-        let init_rc = unsafe { (api.initialize)(raw_ctx) };
-        if init_rc < 0 {
-            unsafe { (api.terminate_destroy)(raw_ctx) };
-            return Err(format!("mpv_initialize 失败: {}", api.err_msg(init_rc)));
-        }
+            #[cfg(windows)]
+            {
+                // Windows 10/11 Direct3D 11 10-bit RGB10_A2 HDR10 / DoVi pipeline + WASAPI low-latency audio
+                set_opt("vo", "gpu-next");
+                set_opt("gpu-api", "d3d11");
+                set_opt("gpu-context", "d3d11");
+                set_opt("d3d11-output-format", "rgb10_a2");
+                set_opt("ao", "wasapi");
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                // macOS default: libmpv Render API (`vo=libmpv`) driving our in-window Retina 2x + 64-bit Float
+                // Apple EDR `LuminaMpvGlVideoView` (`CGLContextObj` + zero-copy VideoToolbox IOSurface interop).
+                compositor.activate_macos_metal_surface(false);
+                set_opt("vo", "libmpv");
+                set_opt("gpu-hwdec-interop", "videotoolbox");
+                set_opt("ao", "coreaudio");
+            }
+
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                set_opt("vo", "gpu-next,gpu");
+            }
+
+            configure_common_mpv_opts(ctx_ptr);
+
+            let init_rc = unsafe { (api.initialize)(ctx_ptr) };
+            if init_rc < 0 {
+                unsafe { (api.terminate_destroy)(ctx_ptr) };
+                return Err(format!("mpv_initialize 失败: {}", api.err_msg(init_rc)));
+            }
+            ctx_ptr
+        };
 
         {
             let mut st = state.lock();
             st.available = true;
             st.dll_path = Some(dll.display().to_string());
+            st.active_render_backend = active_render_backend;
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let gl_render_done = Arc::new(AtomicBool::new(!cfg!(target_os = "macos")));
+        let gl_render_done = Arc::new(AtomicBool::new(
+            !cfg!(target_os = "macos") || using_macos_metal_gpu_next,
+        ));
         #[cfg(target_os = "macos")]
-        spawn_macos_cgl_render_loop(
-            api.clone(),
-            MpvHandlePtr(raw_ctx),
-            compositor.clone(),
-            shutdown.clone(),
-            gl_render_done.clone(),
-        );
+        if !using_macos_metal_gpu_next {
+            spawn_macos_cgl_render_loop(
+                api.clone(),
+                MpvHandlePtr(raw_ctx),
+                compositor.clone(),
+                shutdown.clone(),
+                gl_render_done.clone(),
+            );
+        }
 
         let thumbnailer = Some(MpvThumbnailer::new(api.clone()));
         let hdr_prefs = Arc::new(HdrRuntimePrefs::from_settings(initial_settings));

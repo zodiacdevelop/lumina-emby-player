@@ -382,6 +382,7 @@ const DEFAULT_SETTINGS: PlayerSettings = {
   audioExclusivePassthrough: false,
   audioNightMode: false,
   hwdecMode: IS_MACOS ? "videotoolbox" : "d3d11va",
+  macosRenderBackend: "auto",
   bufferSizeMb: 256,
   skipIntroMode: "button",
   holdSpeedMultiplier: 2.5,
