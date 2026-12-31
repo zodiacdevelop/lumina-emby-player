@@ -18,6 +18,7 @@ export type ShortcutActionId =
   | "toggleEpisodes"
   | "toggleDanmaku"
   | "toggleStats"
+  | "takeScreenshot"
   | "globalSearch";
 
 export interface ShortcutDefinition {
@@ -121,6 +122,13 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     desc: "查看 HDR 色彩管线、硬解器、缓冲码率与丢帧",
     category: "音量与画面",
     defaultKey: "I",
+  },
+  {
+    id: "takeScreenshot",
+    label: "无损画面截图",
+    desc: "将当前画面（含字幕）无损保存为 PNG 截图",
+    category: "音量与画面",
+    defaultKey: "S",
   },
   {
     id: "subDelayMinus",

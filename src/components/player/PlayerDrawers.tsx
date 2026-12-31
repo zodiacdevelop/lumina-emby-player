@@ -1,6 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Download, Layers, Loader2, Search, X } from "lucide-react";
+import {
+  Camera,
+  Check,
+  Download,
+  Layers,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
   type ActivePlaybackContext,
@@ -22,6 +34,7 @@ export type DrawerTab =
   | "episodes"
   | "subtitles"
   | "audio"
+  | "video"
   | "danmaku"
   | "source"
   | null;
@@ -67,14 +80,37 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = ({
     }))
   );
 
-  const { tracks, subDelay, speed } = useMpvStore(
+  const {
+    tracks,
+    subDelay,
+    secondarySid,
+    secondarySubDelay,
+    audioDelay,
+    brightness,
+    contrast,
+    saturation,
+    gamma,
+    sharpen,
+    speed,
+  } = useMpvStore(
     useShallow((s) => ({
       tracks: s.telemetry?.tracks ?? [],
       subDelay: s.telemetry?.subDelay ?? 0,
+      secondarySid: s.telemetry?.secondarySid ?? null,
+      secondarySubDelay: s.telemetry?.secondarySubDelay ?? 0,
+      audioDelay: s.telemetry?.audioDelay ?? 0,
+      brightness: s.telemetry?.brightness ?? 0,
+      contrast: s.telemetry?.contrast ?? 0,
+      saturation: s.telemetry?.saturation ?? 0,
+      gamma: s.telemetry?.gamma ?? 0,
+      sharpen: s.telemetry?.sharpen ?? 0,
       speed: s.telemetry?.speed ?? 1.0,
     }))
   );
 
+  const [subModeTab, setSubModeTab] = useState<"primary" | "secondary">(
+    "primary"
+  );
   const [liveGroupFilter, setLiveGroupFilter] = useState<string>("__all");
   const [dmSearchInput, setDmSearchInput] = useState(
     () => activePlayback.item.SeriesName || activePlayback.item.Name
@@ -153,8 +189,9 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = ({
             (isLiveMode && liveCtx
               ? `频道列表 (${liveCtx.channelList.length})`
               : `选集 (${visibleEpisodeQueue.length})`)}
-          {drawer === "subtitles" && "字幕"}
+          {drawer === "subtitles" && "双语字幕"}
           {drawer === "audio" && "音频"}
+          {drawer === "video" && "音画与超分"}
           {drawer === "danmaku" && "弹幕"}
           {drawer === "source" && "倍速与版本"}
         </h3>
@@ -378,101 +415,300 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = ({
           </>
         )}
 
-        {/* SUBTITLES */}
+        {/* SUBTITLES (Dual Primary + Secondary) */}
         {drawer === "subtitles" && (
           <>
-            <div className="space-y-1">
+            <div className="grid grid-cols-2 gap-1 rounded-xl bg-white/[0.05] p-1">
               <button
                 type="button"
-                onClick={() =>
-                  void invoke("mpv_select_track", {
-                    trackType: "sub",
-                    trackId: null,
-                  })
-                }
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 ${
-                  subTracks.every((t) => !t.selected)
-                    ? "bg-white/14 text-white"
-                    : "bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07]"
+                onClick={() => setSubModeTab("primary")}
+                className={`rounded-lg py-1.5 text-[11px] font-medium transition-colors ${
+                  subModeTab === "primary"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400 hover:text-white"
                 }`}
               >
-                <span>关闭</span>
-                {subTracks.every((t) => !t.selected) && (
-                  <Check className="h-3.5 w-3.5" />
+                主字幕
+              </button>
+              <button
+                type="button"
+                onClick={() => setSubModeTab("secondary")}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[11px] font-medium transition-colors ${
+                  subModeTab === "secondary"
+                    ? "bg-white text-zinc-950"
+                    : "text-zinc-400 hover:text-white"
+                }`}
+              >
+                <span>副字幕 (双语)</span>
+                {secondarySid != null && (
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      subModeTab === "secondary"
+                        ? "bg-emerald-600"
+                        : "bg-emerald-400"
+                    }`}
+                  />
                 )}
               </button>
+            </div>
 
-              {subTracks.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() =>
-                    void invoke("mpv_select_track", {
-                      trackType: "sub",
-                      trackId: t.id,
-                    })
-                  }
-                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left ${
-                    t.selected
-                      ? "bg-white/14 text-white"
-                      : "bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
-                  }`}
-                >
-                  <div className="min-w-0 pr-2">
-                    <div className="truncate font-medium">
-                      {t.title || t.lang || `轨道 ${t.id}`}
+            {subModeTab === "primary" ? (
+              <>
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("mpv_select_track", {
+                        trackType: "sub",
+                        trackId: null,
+                      })
+                    }
+                    className={`flex w-full items-center justify-between rounded-lg px-3 py-2 ${
+                      subTracks.every((t) => !t.selected)
+                        ? "bg-white/14 text-white"
+                        : "bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07]"
+                    }`}
+                  >
+                    <span>关闭主字幕</span>
+                    {subTracks.every((t) => !t.selected) && (
+                      <Check className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+
+                  {subTracks.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() =>
+                        void invoke("mpv_select_track", {
+                          trackType: "sub",
+                          trackId: t.id,
+                        })
+                      }
+                      className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left ${
+                        t.selected
+                          ? "bg-white/14 text-white"
+                          : "bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
+                      }`}
+                    >
+                      <div className="min-w-0 pr-2">
+                        <div className="flex items-center gap-1.5 truncate font-medium">
+                          <span className="truncate">
+                            {t.title || t.lang || `轨道 ${t.id}`}
+                          </span>
+                          {secondarySid === t.id && (
+                            <span className="rounded bg-white/12 px-1 py-0.5 text-[9.5px] text-zinc-300">
+                              副
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-zinc-500">
+                          {(t.codec || "SUB").toUpperCase()}{" "}
+                          {t.external ? "· 外挂" : ""}
+                        </div>
+                      </div>
+                      {t.selected && (
+                        <Check className="h-3.5 w-3.5 flex-shrink-0" />
+                      )}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="rounded-xl bg-white/[0.04] p-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-zinc-400">主字幕时间偏移</span>
+                    <span className="font-mono text-zinc-200">
+                      {subDelay.toFixed(1)} s
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void invoke("mpv_set_sub_delay", {
+                          delaySec: Math.round((subDelay - 0.2) * 10) / 10,
+                        })
+                      }
+                      className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                    >
+                      -0.2s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void invoke("mpv_set_sub_delay", { delaySec: 0 })
+                      }
+                      className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                    >
+                      重置
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void invoke("mpv_set_sub_delay", {
+                          delaySec: Math.round((subDelay + 0.2) * 10) / 10,
+                        })
+                      }
+                      className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                    >
+                      +0.2s
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("mpv_select_track", {
+                        trackType: "secondary_sub",
+                        trackId: null,
+                      })
+                    }
+                    className={`flex w-full items-center justify-between rounded-lg px-3 py-2 ${
+                      secondarySid == null
+                        ? "bg-white/14 text-white"
+                        : "bg-white/[0.03] text-zinc-400 hover:bg-white/[0.07]"
+                    }`}
+                  >
+                    <span>关闭副字幕</span>
+                    {secondarySid == null && <Check className="h-3.5 w-3.5" />}
+                  </button>
+
+                  {subTracks.map((t) => {
+                    const isSec = secondarySid === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        disabled={t.selected}
+                        onClick={() =>
+                          void invoke("mpv_select_track", {
+                            trackType: "secondary_sub",
+                            trackId: t.id,
+                          }).catch((err) => showToast(String(err)))
+                        }
+                        className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left disabled:opacity-45 ${
+                          isSec
+                            ? "bg-white/14 text-white"
+                            : "bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07]"
+                        }`}
+                      >
+                        <div className="min-w-0 pr-2">
+                          <div className="flex items-center gap-1.5 truncate font-medium">
+                            <span className="truncate">
+                              {t.title || t.lang || `轨道 ${t.id}`}
+                            </span>
+                            {t.selected && (
+                              <span className="rounded bg-white/12 px-1 py-0.5 text-[9.5px] text-zinc-300">
+                                主字幕
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            {(t.codec || "SUB").toUpperCase()}{" "}
+                            {t.external ? "· 外挂" : ""}
+                          </div>
+                        </div>
+                        {isSec && <Check className="h-3.5 w-3.5 flex-shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-2.5 rounded-xl bg-white/[0.04] p-3">
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-zinc-400">
+                      <span>副字幕显示位置</span>
+                      <span className="font-mono text-zinc-200">
+                        {settings.secondarySubPos <= 25 ? "顶部" : "底部"} (
+                        {settings.secondarySubPos}%)
+                      </span>
                     </div>
-                    <div className="text-[10px] text-zinc-500">
-                      {(t.codec || "SUB").toUpperCase()}{" "}
-                      {t.external ? "· 外挂" : ""}
+                    <div className="grid grid-cols-3 gap-1">
+                      {[
+                        { pos: 6, label: "顶部贴边" },
+                        { pos: 14, label: "顶部舒适" },
+                        { pos: 90, label: "底部双行" },
+                      ].map((opt) => (
+                        <button
+                          key={opt.pos}
+                          type="button"
+                          onClick={() =>
+                            void updateSettings({ secondarySubPos: opt.pos })
+                          }
+                          className={`rounded-md py-1 text-[11px] font-medium ${
+                            settings.secondarySubPos === opt.pos
+                              ? "bg-white text-zinc-950"
+                              : "bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
-                  {t.selected && <Check className="h-3.5 w-3.5 flex-shrink-0" />}
-                </button>
-              ))}
-            </div>
 
-            <div className="rounded-xl bg-white/[0.04] p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-zinc-400">时间偏移</span>
-                <span className="font-mono text-zinc-200">
-                  {subDelay.toFixed(1)} s
-                </span>
-              </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void invoke("mpv_set_sub_delay", {
-                      delaySec: Math.round((subDelay - 0.2) * 10) / 10,
-                    })
-                  }
-                  className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
-                >
-                  -0.2s
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void invoke("mpv_set_sub_delay", { delaySec: 0 })
-                  }
-                  className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
-                >
-                  重置
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void invoke("mpv_set_sub_delay", {
-                      delaySec: Math.round((subDelay + 0.2) * 10) / 10,
-                    })
-                  }
-                  className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
-                >
-                  +0.2s
-                </button>
-              </div>
-            </div>
+                  <div className="flex items-center justify-between border-t border-white/[0.06] pt-2">
+                    <span className="text-zinc-400">ASS 副字幕强制跟随位置</span>
+                    <DrawerSwitch
+                      checked={settings.secondarySubAssOverride}
+                      onChange={(v) =>
+                        void updateSettings({ secondarySubAssOverride: v })
+                      }
+                    />
+                  </div>
+
+                  <div className="border-t border-white/[0.06] pt-2">
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="text-zinc-400">副字幕独立偏移</span>
+                      <span className="font-mono text-zinc-200">
+                        {secondarySubDelay.toFixed(1)} s
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void invoke("mpv_set_secondary_sub_delay", {
+                            delaySec:
+                              Math.round((secondarySubDelay - 0.2) * 10) / 10,
+                          })
+                        }
+                        className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                      >
+                        -0.2s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void invoke("mpv_set_secondary_sub_delay", {
+                            delaySec: 0,
+                          })
+                        }
+                        className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                      >
+                        重置
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void invoke("mpv_set_secondary_sub_delay", {
+                            delaySec:
+                              Math.round((secondarySubDelay + 0.2) * 10) / 10,
+                          })
+                        }
+                        className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                      >
+                        +0.2s
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="space-y-2.5 rounded-xl bg-white/[0.04] p-3">
               <div>
@@ -654,6 +890,294 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = ({
                   checked={settings.audioNightMode}
                   onChange={(v) => void updateSettings({ audioNightMode: v })}
                 />
+              </div>
+
+              <div className="border-t border-white/[0.06] pt-2.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-zinc-400">音频同步偏移</span>
+                  <span className="font-mono text-zinc-200">
+                    {audioDelay >= 0 ? "+" : ""}
+                    {audioDelay.toFixed(2)} s
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("mpv_set_audio_delay", {
+                        delaySec: Math.round((audioDelay - 0.05) * 100) / 100,
+                      })
+                    }
+                    className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                  >
+                    -0.05s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("mpv_set_audio_delay", { delaySec: 0 })
+                    }
+                    className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                  >
+                    重置
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("mpv_set_audio_delay", {
+                        delaySec: Math.round((audioDelay + 0.05) * 100) / 100,
+                      })
+                    }
+                    className="rounded-md bg-white/[0.08] py-1.5 hover:bg-white/[0.15]"
+                  >
+                    +0.05s
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* VIDEO EQ, SHADERS & SCREENSHOT */}
+        {drawer === "video" && (
+          <>
+            <div className="space-y-2 rounded-xl bg-white/[0.04] p-3">
+              <div className="flex items-center gap-1.5 font-medium text-zinc-200">
+                <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                <span>超分滤镜 & GLSL 着色器</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { id: "off", label: "原画关闭" },
+                    { id: "anime4k_fast", label: "Anime4K 轻量" },
+                    { id: "anime4k_hq", label: "Anime4K 高质" },
+                    { id: "fsrcnnx_like", label: "电影超分 CAS" },
+                    { id: "deband_cinema", label: "影院去色带" },
+                    { id: "custom", label: "自定义 .glsl" },
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      void updateSettings({ shaderPreset: preset.id })
+                    }
+                    className={`rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium transition-colors ${
+                      settings.shaderPreset === preset.id
+                        ? "bg-white text-zinc-950"
+                        : "bg-white/[0.06] text-zinc-300 hover:bg-white/[0.14]"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              {settings.shaderPreset === "custom" && (
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const picked = await invoke<string | null>(
+                          "pick_shader_file"
+                        );
+                        if (picked) {
+                          const next = Array.from(
+                            new Set([...settings.customShaderPaths, picked])
+                          );
+                          await updateSettings({ customShaderPaths: next });
+                        }
+                      } catch (err) {
+                        showToast(`选择着色器失败: ${String(err)}`);
+                      }
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-white/10 py-1.5 text-[11px] font-medium text-white hover:bg-white/18"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>添加 .glsl 着色器文件</span>
+                  </button>
+                  {settings.customShaderPaths.map((sp) => (
+                    <div
+                      key={sp}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-black/35 px-2.5 py-1.5 text-[10.5px] text-zinc-300"
+                    >
+                      <span className="truncate">
+                        {sp.split(/[\\/]/).pop()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void updateSettings({
+                            customShaderPaths:
+                              settings.customShaderPaths.filter(
+                                (p) => p !== sp
+                              ),
+                          })
+                        }
+                        className="text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2.5 rounded-xl bg-white/[0.04] p-3">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-zinc-200">画面色彩微调</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void invoke("mpv_set_video_eq", {
+                      brightness: 0,
+                      contrast: 0,
+                      saturation: 0,
+                      gamma: 0,
+                      sharpen: 0,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-md bg-white/[0.08] px-2 py-0.5 text-[10.5px] text-zinc-300 hover:bg-white/[0.16] hover:text-white"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>重置</span>
+                </button>
+              </div>
+
+              {(
+                [
+                  {
+                    key: "brightness",
+                    label: "亮度",
+                    val: brightness,
+                    min: -50,
+                    max: 50,
+                    step: 1,
+                    fmt: (v: number) => `${v > 0 ? "+" : ""}${v}`,
+                  },
+                  {
+                    key: "contrast",
+                    label: "对比度",
+                    val: contrast,
+                    min: -50,
+                    max: 50,
+                    step: 1,
+                    fmt: (v: number) => `${v > 0 ? "+" : ""}${v}`,
+                  },
+                  {
+                    key: "saturation",
+                    label: "饱和度",
+                    val: saturation,
+                    min: -50,
+                    max: 50,
+                    step: 1,
+                    fmt: (v: number) => `${v > 0 ? "+" : ""}${v}`,
+                  },
+                  {
+                    key: "gamma",
+                    label: "Gamma",
+                    val: gamma,
+                    min: -50,
+                    max: 50,
+                    step: 1,
+                    fmt: (v: number) => `${v > 0 ? "+" : ""}${v}`,
+                  },
+                  {
+                    key: "sharpen",
+                    label: "锐度",
+                    val: sharpen,
+                    min: -0.5,
+                    max: 1.5,
+                    step: 0.05,
+                    fmt: (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(2)}`,
+                  },
+                ] as const
+              ).map((slider) => (
+                <div key={slider.key}>
+                  <div className="mb-1 flex justify-between text-zinc-400">
+                    <span>{slider.label}</span>
+                    <span className="font-mono text-zinc-200">
+                      {slider.fmt(slider.val)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={slider.min}
+                    max={slider.max}
+                    step={slider.step}
+                    value={slider.val}
+                    onChange={(e) => {
+                      const nextVal = Number(e.target.value);
+                      void invoke("mpv_set_video_eq", {
+                        brightness:
+                          slider.key === "brightness" ? nextVal : brightness,
+                        contrast:
+                          slider.key === "contrast" ? nextVal : contrast,
+                        saturation:
+                          slider.key === "saturation" ? nextVal : saturation,
+                        gamma: slider.key === "gamma" ? nextVal : gamma,
+                        sharpen: slider.key === "sharpen" ? nextVal : sharpen,
+                      });
+                    }}
+                    className="h-1 w-full cursor-pointer accent-white"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="space-y-2 rounded-xl bg-white/[0.04] p-3">
+              <div className="flex items-center gap-1.5 font-medium text-zinc-200">
+                <Camera className="h-3.5 w-3.5" />
+                <span>无损 PNG 截图</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const saved = await invoke<string>(
+                        "mpv_take_screenshot",
+                        {
+                          includeSubtitles: true,
+                          mediaTitle: item.SeriesName || item.Name,
+                        }
+                      );
+                      showToast("已保存无损截图（含字幕）", "打开目录", () => {
+                        void invoke("reveal_in_explorer", { path: saved });
+                      });
+                    } catch (err) {
+                      showToast(`截图失败: ${String(err)}`);
+                    }
+                  }}
+                  className="rounded-lg bg-white/12 py-1.5 text-[11px] font-medium text-white hover:bg-white/20"
+                >
+                  带字幕截图
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const saved = await invoke<string>(
+                        "mpv_take_screenshot",
+                        {
+                          includeSubtitles: false,
+                          mediaTitle: item.SeriesName || item.Name,
+                        }
+                      );
+                      showToast("已保存纯净画面截图", "打开目录", () => {
+                        void invoke("reveal_in_explorer", { path: saved });
+                      });
+                    } catch (err) {
+                      showToast(`截图失败: ${String(err)}`);
+                    }
+                  }}
+                  className="rounded-lg bg-white/[0.07] py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.15]"
+                >
+                  纯净画面
+                </button>
               </div>
             </div>
           </>

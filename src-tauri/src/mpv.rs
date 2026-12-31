@@ -256,6 +256,15 @@ pub struct MpvTelemetryState {
     pub muted: bool,
     pub speed: f64,
     pub sub_delay: f64,
+    pub secondary_sid: Option<i64>,
+    pub secondary_sub_delay: f64,
+    pub audio_delay: f64,
+    pub brightness: i64,
+    pub contrast: i64,
+    pub saturation: i64,
+    pub gamma: i64,
+    pub sharpen: f64,
+    pub active_shader_preset: String,
     pub cache_duration_sec: f64,
     pub cache_speed_bps: i64,
     pub video_codec: String,
@@ -286,6 +295,15 @@ impl Default for MpvTelemetryState {
             muted: false,
             speed: 1.0,
             sub_delay: 0.0,
+            secondary_sid: None,
+            secondary_sub_delay: 0.0,
+            audio_delay: 0.0,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            gamma: 0,
+            sharpen: 0.0,
+            active_shader_preset: "off".to_string(),
             cache_duration_sec: 0.0,
             cache_speed_bps: 0,
             video_codec: String::new(),
@@ -360,6 +378,7 @@ pub struct MpvEngine {
     pub state: Arc<Mutex<MpvTelemetryState>>,
     pub thumbnailer: Option<Arc<MpvThumbnailer>>,
     hdr_prefs: Arc<HdrRuntimePrefs>,
+    app_data_dir: PathBuf,
     compositor: Arc<WindowCompositor>,
     shutdown: Arc<AtomicBool>,
 }
@@ -369,6 +388,7 @@ impl MpvEngine {
         app: AppHandle,
         compositor: Arc<WindowCompositor>,
         initial_settings: &PlayerSettings,
+        app_data_dir: PathBuf,
     ) -> Result<Arc<Self>, String> {
         let state = Arc::new(Mutex::new(MpvTelemetryState::default()));
         let monitor_hdr = compositor.probe_hdr_status();
@@ -382,6 +402,7 @@ impl MpvEngine {
                 state,
                 thumbnailer: None,
                 hdr_prefs: Arc::new(HdrRuntimePrefs::from_settings(initial_settings)),
+                app_data_dir,
                 compositor,
                 shutdown: Arc::new(AtomicBool::new(false)),
             }));
@@ -428,10 +449,10 @@ impl MpvEngine {
         }
 
         let set_opt = |k: &str, v: &str| {
-            let ck = CString::new(k).unwrap();
-            let cv = CString::new(v).unwrap();
-            unsafe {
-                let _ = (api.set_option_string)(raw_ctx, ck.as_ptr(), cv.as_ptr());
+            if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
+                unsafe {
+                    let _ = (api.set_option_string)(raw_ctx, ck.as_ptr(), cv.as_ptr());
+                }
             }
         };
 
@@ -489,6 +510,15 @@ impl MpvEngine {
         set_opt("audio-buffer", "0.08");
         set_opt("audio-pitch-correction", "yes");
 
+        // Lossless PNG screenshots compatible across OS viewers
+        set_opt("screenshot-format", "png");
+        set_opt("screenshot-high-bit-depth", "no");
+
+        // Expert mode custom mpv.conf overrides (strictly filtered against compositor/security blocklist)
+        for (k, v) in parse_custom_mpv_conf(&initial_settings.custom_mpv_conf) {
+            set_opt(&k, &v);
+        }
+
         let init_rc = unsafe { (api.initialize)(raw_ctx) };
         if init_rc < 0 {
             unsafe { (api.terminate_destroy)(raw_ctx) };
@@ -520,6 +550,7 @@ impl MpvEngine {
             state: state.clone(),
             thumbnailer,
             hdr_prefs: hdr_prefs.clone(),
+            app_data_dir,
             compositor: compositor.clone(),
             shutdown: shutdown.clone(),
         });
@@ -649,6 +680,34 @@ impl MpvEngine {
         let sub_scale = settings.subtitle_scale.clamp(0.65, 1.50);
         let _ = self.set_prop_double("sub-scale", sub_scale);
         let _ = self.set_prop_str("image-subs-video-resolution", "no");
+        let _ = self.set_prop_str(
+            "secondary-sub-pos",
+            &settings.secondary_sub_pos.clamp(0, 100).to_string(),
+        );
+        let _ = self.set_prop_str(
+            "secondary-sub-ass-override",
+            if settings.secondary_sub_ass_override {
+                "force"
+            } else {
+                "no"
+            },
+        );
+
+        // Apply built-in or user-imported GLSL upscaling/sharpening shaders + native deband
+        let shader_plan = crate::shaders::resolve_shader_plan(
+            &self.app_data_dir,
+            &settings.shader_preset,
+            &settings.custom_shader_paths,
+        );
+        let _ = self.command(&["change-list", "glsl-shaders", "clr", ""]);
+        for sp in &shader_plan.glsl_paths {
+            let sp_str = sp.display().to_string();
+            let _ = self.command(&["change-list", "glsl-shaders", "append", &sp_str]);
+        }
+        let _ = self.set_prop_str(
+            "deband",
+            if shader_plan.enable_deband { "yes" } else { "no" },
+        );
 
         let _ = self.set_prop_str("hwdec", normalize_platform_hwdec(&settings.hwdec_mode));
         let _ = self.set_prop_str(
@@ -679,7 +738,13 @@ impl MpvEngine {
             }
         }
 
+        // Hot-apply any runtime-mutable options from expert custom mpv.conf
+        for (k, v) in parse_custom_mpv_conf(&settings.custom_mpv_conf) {
+            let _ = self.set_prop_str(&k, &v);
+        }
+
         let mut st = self.state.lock();
+        st.active_shader_preset = settings.shader_preset.clone();
         st.monitor_hdr = monitor_hdr;
         st.hdr_pipeline_label = compute_hdr_pipeline_label(
             &st.color_gamma,
@@ -708,6 +773,9 @@ impl MpvEngine {
         let _ = self.set_prop_str("user-agent", user_agent);
         let _ = self.set_prop_double("speed", 1.0);
         let _ = self.set_prop_double("sub-delay", 0.0);
+        let _ = self.set_prop_str("secondary-sid", "no");
+        let _ = self.set_prop_double("secondary-sub-delay", 0.0);
+        let _ = self.set_prop_double("audio-delay", 0.0);
         if start_sec > 1.0 {
             let _ = self.set_prop_str("start", &format!("{start_sec:.2}"));
         } else {
@@ -724,6 +792,9 @@ impl MpvEngine {
             st.time_pos = start_sec.max(0.0);
             st.duration = known_duration_sec.max(0.0);
             st.sub_delay = 0.0;
+            st.secondary_sid = None;
+            st.secondary_sub_delay = 0.0;
+            st.audio_delay = 0.0;
             st.cache_duration_sec = 0.0;
             st.cache_speed_bps = 0;
             st.dropped_frames = 0;
@@ -768,6 +839,9 @@ impl MpvEngine {
         let _ = self.set_prop_str("start", "none");
         let _ = self.set_prop_double("speed", 1.0);
         let _ = self.set_prop_double("sub-delay", 0.0);
+        let _ = self.set_prop_str("secondary-sid", "no");
+        let _ = self.set_prop_double("secondary-sub-delay", 0.0);
+        let _ = self.set_prop_double("audio-delay", 0.0);
         let _ = self.set_prop_flag("pause", false);
 
         {
@@ -779,6 +853,9 @@ impl MpvEngine {
             st.duration = 0.0;
             st.speed = 1.0;
             st.sub_delay = 0.0;
+            st.secondary_sid = None;
+            st.secondary_sub_delay = 0.0;
+            st.audio_delay = 0.0;
             st.cache_duration_sec = 0.0;
             st.cache_speed_bps = 0;
             st.dropped_frames = 0;
@@ -799,6 +876,12 @@ impl MpvEngine {
         }
         if self.is_available() {
             let _ = self.command(&["stop"]);
+            let _ = self.set_prop_str("brightness", "0");
+            let _ = self.set_prop_str("contrast", "0");
+            let _ = self.set_prop_str("saturation", "0");
+            let _ = self.set_prop_str("gamma", "0");
+            let _ = self.set_prop_double("sharpen", 0.0);
+            let _ = self.set_prop_str("secondary-sid", "no");
         }
         self.compositor.set_video_layer_visible(false);
         let mut st = self.state.lock();
@@ -807,6 +890,14 @@ impl MpvEngine {
         st.buffering = false;
         st.time_pos = 0.0;
         st.duration = 0.0;
+        st.secondary_sid = None;
+        st.secondary_sub_delay = 0.0;
+        st.audio_delay = 0.0;
+        st.brightness = 0;
+        st.contrast = 0;
+        st.saturation = 0;
+        st.gamma = 0;
+        st.sharpen = 0.0;
         st.cache_duration_sec = 0.0;
         st.cache_speed_bps = 0;
         st.tracks.clear();
@@ -824,6 +915,57 @@ impl MpvEngine {
         };
         self.set_prop_str("video-aspect-override", clean_aspect)?;
         self.set_prop_double("panscan", panscan.clamp(0.0, 1.0))
+    }
+
+    pub fn set_video_eq(
+        &self,
+        brightness: i64,
+        contrast: i64,
+        saturation: i64,
+        gamma: i64,
+        sharpen: f64,
+    ) -> Result<(), String> {
+        let b = brightness.clamp(-100, 100);
+        let c = contrast.clamp(-100, 100);
+        let s = saturation.clamp(-100, 100);
+        let g = gamma.clamp(-100, 100);
+        let sh = sharpen.clamp(-1.0, 2.0);
+        self.set_prop_str("brightness", &b.to_string())?;
+        self.set_prop_str("contrast", &c.to_string())?;
+        self.set_prop_str("saturation", &s.to_string())?;
+        self.set_prop_str("gamma", &g.to_string())?;
+        self.set_prop_double("sharpen", sh)?;
+        let mut st = self.state.lock();
+        st.brightness = b;
+        st.contrast = c;
+        st.saturation = s;
+        st.gamma = g;
+        st.sharpen = sh;
+        Ok(())
+    }
+
+    pub fn set_audio_delay(&self, delay_sec: f64) -> Result<(), String> {
+        let clamped = delay_sec.clamp(-10.0, 10.0);
+        self.set_prop_double("audio-delay", clamped)?;
+        self.state.lock().audio_delay = clamped;
+        Ok(())
+    }
+
+    pub fn set_secondary_sub_delay(&self, delay_sec: f64) -> Result<(), String> {
+        let clamped = delay_sec.clamp(-30.0, 30.0);
+        self.set_prop_double("secondary-sub-delay", clamped)?;
+        self.state.lock().secondary_sub_delay = clamped;
+        Ok(())
+    }
+
+    pub fn take_screenshot(&self, dest_path: &Path, include_subtitles: bool) -> Result<(), String> {
+        let flags = if include_subtitles {
+            "subtitles"
+        } else {
+            "video"
+        };
+        let dest = dest_path.display().to_string();
+        self.command(&["screenshot-to-file", &dest, flags])
     }
 }
 
@@ -914,6 +1056,14 @@ fn spawn_mpv_event_loop(
         observe("volume", MPV_FORMAT_DOUBLE);
         observe("speed", MPV_FORMAT_DOUBLE);
         observe("sub-delay", MPV_FORMAT_DOUBLE);
+        observe("secondary-sid", MPV_FORMAT_STRING);
+        observe("secondary-sub-delay", MPV_FORMAT_DOUBLE);
+        observe("audio-delay", MPV_FORMAT_DOUBLE);
+        observe("brightness", MPV_FORMAT_INT64);
+        observe("contrast", MPV_FORMAT_INT64);
+        observe("saturation", MPV_FORMAT_INT64);
+        observe("gamma", MPV_FORMAT_INT64);
+        observe("sharpen", MPV_FORMAT_DOUBLE);
         observe("core-idle", MPV_FORMAT_FLAG);
         observe("demuxer-cache-duration", MPV_FORMAT_DOUBLE);
         observe("cache-speed", MPV_FORMAT_INT64);
@@ -1028,7 +1178,14 @@ fn spawn_mpv_event_loop(
                             }
                             if matches!(
                                 name.as_ref(),
-                                "pause" | "speed" | "volume" | "mute" | "video-params/gamma"
+                                "pause"
+                                    | "speed"
+                                    | "volume"
+                                    | "mute"
+                                    | "secondary-sid"
+                                    | "secondary-sub-delay"
+                                    | "audio-delay"
+                                    | "video-params/gamma"
                             ) {
                                 force_emit = true;
                             }
@@ -1351,6 +1508,11 @@ fn update_property_state(
             ("volume", MPV_FORMAT_DOUBLE) => st.volume = *(prop.data as *const f64),
             ("speed", MPV_FORMAT_DOUBLE) => st.speed = *(prop.data as *const f64),
             ("sub-delay", MPV_FORMAT_DOUBLE) => st.sub_delay = *(prop.data as *const f64),
+            ("secondary-sub-delay", MPV_FORMAT_DOUBLE) => {
+                st.secondary_sub_delay = *(prop.data as *const f64)
+            }
+            ("audio-delay", MPV_FORMAT_DOUBLE) => st.audio_delay = *(prop.data as *const f64),
+            ("sharpen", MPV_FORMAT_DOUBLE) => st.sharpen = *(prop.data as *const f64),
             ("demuxer-cache-duration", MPV_FORMAT_DOUBLE) => {
                 st.cache_duration_sec = *(prop.data as *const f64)
             }
@@ -1364,6 +1526,10 @@ fn update_property_state(
             ("cache-speed", MPV_FORMAT_INT64) => st.cache_speed_bps = *(prop.data as *const i64),
             ("width", MPV_FORMAT_INT64) => st.video_width = *(prop.data as *const i64),
             ("height", MPV_FORMAT_INT64) => st.video_height = *(prop.data as *const i64),
+            ("brightness", MPV_FORMAT_INT64) => st.brightness = *(prop.data as *const i64),
+            ("contrast", MPV_FORMAT_INT64) => st.contrast = *(prop.data as *const i64),
+            ("saturation", MPV_FORMAT_INT64) => st.saturation = *(prop.data as *const i64),
+            ("gamma", MPV_FORMAT_INT64) => st.gamma = *(prop.data as *const i64),
             ("frame-drop-count", MPV_FORMAT_INT64) => {
                 st.dropped_frames = *(prop.data as *const i64)
             }
@@ -1372,6 +1538,10 @@ fn update_property_state(
                 if !cstr_ptr.is_null() {
                     let s = CStr::from_ptr(cstr_ptr).to_string_lossy().into_owned();
                     match k {
+                        "secondary-sid" => {
+                            st.secondary_sid =
+                                s.trim().parse::<i64>().ok().filter(|&id| id > 0);
+                        }
                         "video-codec" => st.video_codec = s,
                         "audio-codec-name" => st.audio_codec = s,
                         "hwdec-current" => st.hwdec_current = s,
@@ -1465,4 +1635,126 @@ pub(crate) fn locate_libmpv_library(app: Option<&AppHandle>) -> Option<PathBuf> 
                 .find(|candidate| candidate.exists())
         })
     })
+}
+
+/// Keys disallowed from user-supplied expert `mpv.conf` because they either
+/// break Lumina's native HWND / NSView compositor or execute external scripts/IPC.
+const BLOCKED_MPV_CONF_KEYS: &[&str] = &[
+    "vo",
+    "wid",
+    "gpu-context",
+    "border",
+    "title-bar",
+    "window-dragging",
+    "osc",
+    "input-default-bindings",
+    "input-vo-keyboard",
+    "load-scripts",
+    "script",
+    "scripts",
+    "script-opts",
+    "input-ipc-server",
+    "include",
+    "config",
+    "config-dir",
+    "log-file",
+    "dump-stats",
+    "ytdl",
+    "ytdl-raw-options",
+    "terminal",
+];
+
+/// Parses expert-mode `mpv.conf` text into validated `(key, value)` option pairs.
+pub fn parse_custom_mpv_conf(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        // Strip inline `# comment` outside quotes
+        let mut in_quotes = false;
+        let mut quote_char = '"';
+        let mut cleaned = String::with_capacity(trimmed.len());
+        for ch in trimmed.chars() {
+            if !in_quotes && (ch == '"' || ch == '\'') {
+                in_quotes = true;
+                quote_char = ch;
+                cleaned.push(ch);
+            } else if in_quotes && ch == quote_char {
+                in_quotes = false;
+                cleaned.push(ch);
+            } else if !in_quotes && ch == '#' {
+                break;
+            } else {
+                cleaned.push(ch);
+            }
+        }
+        let body = cleaned.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match body.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => (body, "yes"),
+        };
+        let key = raw_key
+            .trim_start_matches("--")
+            .to_ascii_lowercase();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        if BLOCKED_MPV_CONF_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let val = raw_val
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if val.contains('\0') {
+            continue;
+        }
+        out.push((key, val));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_custom_mpv_conf_filters_dangerous_keys_and_comments() {
+        let raw = r#"
+            # High quality scaling
+            scale=ewa_lanczossharp # comment
+            dither-depth = "auto"
+            deband
+            --cscale=mitchell
+            # Compositor / security blocked keys
+            vo=gpu
+            wid=12345
+            script=/tmp/evil.lua
+            input-ipc-server=/tmp/sock
+            include=/etc/passwd
+            [profile]
+            video-sync=display-resample
+        "#;
+        let parsed = parse_custom_mpv_conf(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("scale".to_string(), "ewa_lanczossharp".to_string()),
+                ("dither-depth".to_string(), "auto".to_string()),
+                ("deband".to_string(), "yes".to_string()),
+                ("cscale".to_string(), "mitchell".to_string()),
+                ("video-sync".to_string(), "display-resample".to_string()),
+            ]
+        );
+    }
 }

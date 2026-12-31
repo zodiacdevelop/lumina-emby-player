@@ -341,6 +341,7 @@ const DEBOUNCED_SETTING_KEYS = new Set<keyof PlayerSettings>([
   "danmakuOpacity",
   "danmakuFontSize",
   "danmakuSpeed",
+  "customMpvConf",
 ]);
 
 async function flushPendingSettings(): Promise<void> {
@@ -387,6 +388,11 @@ const DEFAULT_SETTINGS: PlayerSettings = {
   hdrSubtitlePeakNits: 150,
   pgsHdrGrayDimming: true,
   subtitleScale: 1.0,
+  secondarySubPos: 8,
+  secondarySubAssOverride: true,
+  shaderPreset: "off",
+  customShaderPaths: [],
+  customMpvConf: "",
   danmakuEnabled: true,
   danmakuOpacity: 0.82,
   danmakuArea: 0.5,
