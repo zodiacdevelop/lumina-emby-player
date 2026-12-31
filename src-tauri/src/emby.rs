@@ -848,6 +848,107 @@ impl EmbyClient {
         Ok(env.items)
     }
 
+    pub async fn get_similar_items(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+        item_id: &str,
+        limit: u32,
+    ) -> Result<Vec<EmbyMediaItem>, String> {
+        let token = server.access_token()?;
+        let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
+        let url = format!(
+            "{}{prefix}/Items/{item_id}/Similar?UserId={}&Limit={}&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop",
+            server.active_url(),
+            server.user_id,
+            limit.clamp(1, 30)
+        );
+        let resp = self
+            .http()
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("获取相似影片失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let env = resp
+            .json::<EmbyItemsEnvelope>()
+            .await
+            .unwrap_or(EmbyItemsEnvelope {
+                items: Vec::new(),
+                total_record_count: 0,
+            });
+        Ok(env.items)
+    }
+
+    pub async fn get_person_credits(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+        person_id: &str,
+    ) -> Result<Vec<EmbyMediaItem>, String> {
+        let token = server.access_token()?;
+        let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
+        let url = format!(
+            "{}{prefix}/Users/{}/Items?PersonIds={person_id}&Recursive=true&IncludeItemTypes=Movie,Series&SortBy=PremiereDate,SortName&SortOrder=Descending&Limit=40&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop",
+            server.active_url(),
+            server.user_id
+        );
+        let resp = self
+            .http()
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("获取演职员作品失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("获取演职员作品返回 HTTP {}", resp.status()));
+        }
+        let env = resp
+            .json::<EmbyItemsEnvelope>()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(env.items)
+    }
+
+    pub async fn get_collection_items(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+        collection_id: &str,
+    ) -> Result<Vec<EmbyMediaItem>, String> {
+        let token = server.access_token()?;
+        let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
+        let url = format!(
+            "{}{prefix}/Users/{}/Items?ParentId={collection_id}&SortBy=PremiereDate,SortName&SortOrder=Ascending&Limit=100&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop",
+            server.active_url(),
+            server.user_id
+        );
+        let resp = self
+            .http()
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("获取合集内容失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let env = resp
+            .json::<EmbyItemsEnvelope>()
+            .await
+            .unwrap_or(EmbyItemsEnvelope {
+                items: Vec::new(),
+                total_record_count: 0,
+            });
+        Ok(env.items)
+    }
+
     /// Negotiates 100% Direct-Play PlaybackInfo so Emby Server NEVER transcodes and always yields
     /// the static stream endpoint compatible with 302 Alist / Cloud Drive redirects.
     pub async fn resolve_direct_playback(

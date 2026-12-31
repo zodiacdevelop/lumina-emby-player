@@ -44,6 +44,52 @@ export interface ProxyStatusInfo {
   summaryLabel: string;
 }
 
+export interface CloudSyncConfig {
+  enabled: boolean;
+  provider: "webdav" | "gist" | "s3_url";
+  endpoint: string;
+  username?: string | null;
+  gistId?: string | null;
+  autoSyncOnStartup: boolean;
+  lastSyncMs?: number | null;
+  lastSyncStatus?: string | null;
+  secretToken?: string | null;
+  passphrase?: string | null;
+}
+
+export interface CloudSyncOutcome {
+  action: "push" | "pull" | string;
+  updatedAtMs: number;
+  serversMerged: number;
+  historyMerged: number;
+  gistId?: string | null;
+  message: string;
+}
+
+export interface FederatedServerHit {
+  serverId: string;
+  serverName: string;
+  serverType: string;
+  item: EmbyMediaItem;
+}
+
+export interface FederatedSearchResult {
+  serverHits: FederatedServerHit[];
+  externalHits: ScrapedMediaGroup[];
+}
+
+export interface TmdbMatchCandidate {
+  tmdbId: number;
+  mediaType: "movie" | "tv" | string;
+  title: string;
+  originalTitle?: string | null;
+  year?: number | null;
+  overview?: string | null;
+  rating?: number | null;
+  posterUrl?: string | null;
+  backdropUrl?: string | null;
+}
+
 export interface PlayerSettings {
   proxyMode: "system" | "custom" | "direct";
   customProxyUrl: string;
@@ -84,6 +130,7 @@ export interface PlayerSettings {
   opensubtitlesApiKey?: string | null;
   assrtApiToken?: string | null;
   tmdbApiKey?: string | null;
+  cloudSync?: CloudSyncConfig;
 }
 
 export interface UpdateCheckResult {
