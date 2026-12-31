@@ -707,7 +707,7 @@ export const PlayerOverlay: React.FC = () => {
     if (!activePlayback) return;
     const timer = window.setInterval(() => {
       const st = useMpvStore.getState().telemetry;
-      if (st && st.playing) {
+      if (st && st.playing && !(document.hidden && st.paused)) {
         void invoke("report_playback_heartbeat", {
           positionSec: st.timePos,
           isPaused: st.paused,

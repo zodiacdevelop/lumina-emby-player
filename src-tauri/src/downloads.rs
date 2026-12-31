@@ -457,13 +457,22 @@ impl DownloadManager {
                 continue;
             };
 
-            self.persist();
-            self.emit_snapshot();
-
+            // Register cancel_flag BEFORE disk persist so a concurrent `delete_task` during
+            // `persist()` always observes the active worker and cannot leave an orphan download.
             let cancel_flag = Arc::new(AtomicU8::new(CANCEL_NONE));
             self.cancel_flags
                 .write()
                 .insert(task.id.clone(), cancel_flag.clone());
+
+            // Verify task wasn't removed in the tiny window before `cancel_flags` registration
+            if !self.state.read().tasks.iter().any(|t| t.id == task.id) {
+                self.cancel_flags.write().remove(&task.id);
+                cleanup_task_artifacts(&task.local_file_path, &task.external_subtitle_paths);
+                continue;
+            }
+
+            self.persist();
+            self.emit_snapshot();
 
             let mut sub_paths_tracker: Vec<String> = task.external_subtitle_paths.clone();
             let result = self

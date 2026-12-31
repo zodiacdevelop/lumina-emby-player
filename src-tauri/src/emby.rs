@@ -1329,10 +1329,12 @@ fn is_private_or_local_host(host: &str) -> bool {
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return match ip {
             std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
                 v4.is_loopback()
                     || v4.is_private()
                     || v4.is_link_local()
                     || v4.is_unspecified()
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
             }
             std::net::IpAddr::V6(v6) => {
                 v6.is_loopback()
