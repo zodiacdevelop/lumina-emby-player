@@ -72,6 +72,15 @@ enum ActiveSessionTracker {
 }
 
 #[derive(Debug, Clone)]
+struct SavedMiniPlayerBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    was_maximized: bool,
+}
+
+#[derive(Debug, Clone)]
 struct PrefetchedEpisodeEntry {
     server_id: String,
     item_id: String,
@@ -99,6 +108,9 @@ pub struct AppState {
     pub allow_process_exit: Arc<AtomicBool>,
     active_session: Arc<Mutex<Option<ActiveSessionTracker>>>,
     prefetched_session: Arc<Mutex<Option<PrefetchedEpisodeEntry>>>,
+    mini_player_active: Arc<AtomicBool>,
+    mini_player_saved_bounds: Arc<Mutex<Option<SavedMiniPlayerBounds>>>,
+    pending_opened_video: Arc<Mutex<Option<String>>>,
     startup_video_consumed: Arc<Mutex<bool>>,
 }
 
@@ -242,7 +254,8 @@ fn get_bootstrap_state(state: State<'_, AppState>) -> BootstrapPayload {
             *consumed = true;
             startup_video_path = std::env::args()
                 .skip(1)
-                .find(|arg| !arg.starts_with('-') && is_supported_video_path(arg) && Path::new(arg).exists());
+                .find(|arg| !arg.starts_with('-') && is_supported_video_path(arg) && Path::new(arg).exists())
+                .or_else(|| state.pending_opened_video.lock().take());
         }
     }
 
@@ -288,6 +301,9 @@ fn get_player_fullscreen(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 fn set_player_fullscreen(app: AppHandle, state: State<'_, AppState>, fullscreen: bool) -> bool {
+    if fullscreen && state.mini_player_active.load(Ordering::SeqCst) {
+        let _ = apply_mini_player_mode(&app, &state, false);
+    }
     let next = state.compositor.set_borderless_fullscreen(fullscreen);
     let _ = app.emit("fullscreen-changed", next);
     next
@@ -295,10 +311,96 @@ fn set_player_fullscreen(app: AppHandle, state: State<'_, AppState>, fullscreen:
 
 #[tauri::command]
 fn toggle_player_fullscreen(app: AppHandle, state: State<'_, AppState>) -> bool {
+    if state.mini_player_active.load(Ordering::SeqCst) {
+        let _ = apply_mini_player_mode(&app, &state, false);
+    }
     let curr = state.compositor.is_borderless_fullscreen();
     let next = state.compositor.set_borderless_fullscreen(!curr);
     let _ = app.emit("fullscreen-changed", next);
     next
+}
+
+fn apply_mini_player_mode(app: &AppHandle, state: &AppState, enabled: bool) -> bool {
+    let curr = state.mini_player_active.load(Ordering::SeqCst);
+    if curr == enabled {
+        return curr;
+    }
+    let Some(win) = app.get_webview_window("main") else {
+        return curr;
+    };
+
+    if enabled {
+        if state.compositor.is_borderless_fullscreen() {
+            state.compositor.set_borderless_fullscreen(false);
+            let _ = app.emit("fullscreen-changed", false);
+        }
+        let was_maximized = win.is_maximized().unwrap_or(false);
+        if was_maximized {
+            let _ = win.unmaximize();
+        }
+        if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+            *state.mini_player_saved_bounds.lock() = Some(SavedMiniPlayerBounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                was_maximized,
+            });
+        }
+
+        // Compute sleek 16:9 (or active video aspect ratio) PiP dimensions
+        let (vw, vh) = {
+            let st = state.mpv.state.lock();
+            (st.video_width, st.video_height)
+        };
+        let aspect = if vw > 0 && vh > 0 {
+            (vw as f64 / vh as f64).clamp(1.25, 2.40)
+        } else {
+            16.0 / 9.0
+        };
+        let pip_w = 480.0;
+        let pip_h = (pip_w / aspect).round().clamp(200.0, 380.0);
+
+        let _ = win.set_min_size(Some(tauri::LogicalSize::new(320.0, 180.0)));
+        let _ = win.set_size(tauri::LogicalSize::new(pip_w, pip_h));
+        let _ = win.set_always_on_top(true);
+        state.compositor.set_macos_pip_space_behavior(true);
+        state.mini_player_active.store(true, Ordering::SeqCst);
+        state.compositor.notify_window_geometry_or_screen_changed();
+        let _ = app.emit("mini-player-changed", true);
+        true
+    } else {
+        state.compositor.set_macos_pip_space_behavior(false);
+        let _ = win.set_always_on_top(false);
+        let _ = win.set_min_size(Some(tauri::LogicalSize::new(1024.0, 640.0)));
+        if let Some(saved) = state.mini_player_saved_bounds.lock().take() {
+            let _ = win.set_size(tauri::PhysicalSize::new(
+                saved.width.max(1024),
+                saved.height.max(640),
+            ));
+            let _ = win.set_position(tauri::PhysicalPosition::new(saved.x, saved.y));
+            if saved.was_maximized {
+                let _ = win.maximize();
+            }
+        } else {
+            let _ = win.set_size(tauri::LogicalSize::new(1380.0, 860.0));
+        }
+        state.mini_player_active.store(false, Ordering::SeqCst);
+        state.compositor.notify_window_geometry_or_screen_changed();
+        let _ = app.emit("mini-player-changed", false);
+        false
+    }
+}
+
+#[tauri::command]
+fn set_mini_player(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> bool {
+    apply_mini_player_mode(&app, &state, enabled)
+}
+
+#[tauri::command]
+fn toggle_mini_player(app: AppHandle, state: State<'_, AppState>) -> bool {
+    let next = !state.mini_player_active.load(Ordering::SeqCst);
+    apply_mini_player_mode(&app, &state, next)
 }
 
 #[tauri::command]
@@ -1743,6 +1845,9 @@ fn mpv_set_aspect_and_panscan(
 // ============================================================================
 
 fn hide_window_to_tray_inner(app: &AppHandle, state: &AppState) {
+    if state.mini_player_active.load(Ordering::SeqCst) {
+        let _ = apply_mini_player_mode(app, state, false);
+    }
     if state.compositor.is_borderless_fullscreen() {
         state.compositor.set_borderless_fullscreen(false);
         let _ = app.emit("fullscreen-changed", false);
@@ -2073,6 +2178,9 @@ async fn stop_and_close_playback(
     };
     let last_pos = final_position_sec.unwrap_or(mpv_pos);
 
+    if state.mini_player_active.load(Ordering::SeqCst) {
+        let _ = apply_mini_player_mode(&app, &state, false);
+    }
     if state.compositor.is_borderless_fullscreen() {
         state.compositor.set_borderless_fullscreen(false);
         let _ = app.emit("fullscreen-changed", false);
@@ -2277,11 +2385,143 @@ pub fn run() {
             let sources = ExternalSourceManager::new(storage.clone(), proxy.clone());
             let updater = UpdaterService::new(proxy.clone());
 
-            // Install standard macOS Application & Edit Menu so Cmd+C / Cmd+V / Cmd+A / Cmd+H / Cmd+Q
-            // work natively inside WKWebView inputs and Menu Bar!
+            // Install rich native macOS Application / File / Edit / Playback / Window Menu Bar
             #[cfg(target_os = "macos")]
-            if let Ok(macos_app_menu) = Menu::default(app.handle()) {
-                let _ = app.set_menu(macos_app_menu);
+            {
+                use tauri::menu::Submenu;
+                let build_macos_menu = || -> tauri::Result<Menu<tauri::Wry>> {
+                    let app_sub = Submenu::with_items(
+                        app,
+                        "Lumina",
+                        true,
+                        &[
+                            &PredefinedMenuItem::about(app, Some("关于 Lumina"), None)?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &MenuItem::with_id(
+                                app,
+                                "menu_open_settings",
+                                "设置…",
+                                true,
+                                Some("CmdOrCtrl+,"),
+                            )?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &PredefinedMenuItem::hide(app, Some("隐藏 Lumina"))?,
+                            &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
+                            &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &PredefinedMenuItem::quit(app, Some("退出 Lumina"))?,
+                        ],
+                    )?;
+                    let file_sub = Submenu::with_items(
+                        app,
+                        "文件",
+                        true,
+                        &[
+                            &MenuItem::with_id(
+                                app,
+                                "menu_open_local_video",
+                                "打开本地视频…",
+                                true,
+                                Some("CmdOrCtrl+O"),
+                            )?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &PredefinedMenuItem::close_window(app, Some("关闭窗口"))?,
+                        ],
+                    )?;
+                    let edit_sub = Submenu::with_items(
+                        app,
+                        "编辑",
+                        true,
+                        &[
+                            &PredefinedMenuItem::undo(app, None)?,
+                            &PredefinedMenuItem::redo(app, None)?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &PredefinedMenuItem::cut(app, None)?,
+                            &PredefinedMenuItem::copy(app, None)?,
+                            &PredefinedMenuItem::paste(app, None)?,
+                            &PredefinedMenuItem::select_all(app, None)?,
+                        ],
+                    )?;
+                    let play_sub = Submenu::with_items(
+                        app,
+                        "播放",
+                        true,
+                        &[
+                            &MenuItem::with_id(
+                                app,
+                                "menu_toggle_play",
+                                "播放 / 暂停",
+                                true,
+                                None::<&str>,
+                            )?,
+                            &MenuItem::with_id(
+                                app,
+                                "menu_toggle_mini_player",
+                                "迷你置顶画中画",
+                                true,
+                                Some("CmdOrCtrl+P"),
+                            )?,
+                            &MenuItem::with_id(
+                                app,
+                                "menu_take_screenshot",
+                                "无损画面截图 (PNG)",
+                                true,
+                                Some("CmdOrCtrl+S"),
+                            )?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &MenuItem::with_id(
+                                app,
+                                "menu_toggle_fullscreen",
+                                "进入 / 退出全屏",
+                                true,
+                                Some("Ctrl+Cmd+F"),
+                            )?,
+                        ],
+                    )?;
+                    let win_sub = Submenu::with_items(
+                        app,
+                        "窗口",
+                        true,
+                        &[
+                            &PredefinedMenuItem::minimize(app, Some("最小化"))?,
+                            &PredefinedMenuItem::maximize(app, Some("缩放"))?,
+                        ],
+                    )?;
+                    Menu::with_items(app, &[&app_sub, &file_sub, &edit_sub, &play_sub, &win_sub])
+                };
+
+                if let Ok(macos_menu) = build_macos_menu().or_else(|_| Menu::default(app.handle())) {
+                    let _ = app.set_menu(macos_menu);
+                }
+
+                app.on_menu_event(|app_handle, ev| match ev.id.as_ref() {
+                    "menu_open_local_video" => {
+                        let _ = app_handle.emit("menu-open-local-video", ());
+                    }
+                    "menu_open_settings" => {
+                        let _ = app_handle.emit("menu-open-settings", ());
+                    }
+                    "menu_toggle_play" => {
+                        let _ = app_handle.emit("menu-toggle-play", ());
+                    }
+                    "menu_toggle_mini_player" => {
+                        if let Some(st) = app_handle.try_state::<AppState>() {
+                            let next = !st.mini_player_active.load(Ordering::SeqCst);
+                            let _ = apply_mini_player_mode(app_handle, &st, next);
+                        }
+                    }
+                    "menu_take_screenshot" => {
+                        let _ = app_handle.emit("menu-take-screenshot", ());
+                    }
+                    "menu_toggle_fullscreen" => {
+                        if let Some(st) = app_handle.try_state::<AppState>() {
+                            let curr = st.compositor.is_borderless_fullscreen();
+                            let next = st.compositor.set_borderless_fullscreen(!curr);
+                            let _ = app_handle.emit("fullscreen-changed", next);
+                        }
+                    }
+                    _ => {}
+                });
             }
 
             let main_win = app
@@ -2379,6 +2619,9 @@ pub fn run() {
                 allow_process_exit: Arc::new(AtomicBool::new(false)),
                 active_session: Arc::new(Mutex::new(None)),
                 prefetched_session: Arc::new(Mutex::new(None)),
+                mini_player_active: Arc::new(AtomicBool::new(false)),
+                mini_player_saved_bounds: Arc::new(Mutex::new(None)),
+                pending_opened_video: Arc::new(Mutex::new(None)),
                 startup_video_consumed: Arc::new(Mutex::new(false)),
             });
 
@@ -2434,6 +2677,8 @@ pub fn run() {
             get_player_fullscreen,
             set_player_fullscreen,
             toggle_player_fullscreen,
+            set_mini_player,
+            toggle_mini_player,
             get_mpv_telemetry,
             update_player_settings,
             save_series_skip_rule,
@@ -2511,11 +2756,33 @@ pub fn run() {
         .expect("error while building Lumina Emby Player")
         .run(|app_handle, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                if let Some(st) = app_handle.try_state::<AppState>() {
-                    restore_window_from_tray_inner(app_handle, &st);
+            match &event {
+                tauri::RunEvent::Reopen { .. } => {
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        restore_window_from_tray_inner(app_handle, &st);
+                    }
+                    return;
                 }
-                return;
+                tauri::RunEvent::Opened { urls } => {
+                    if let Some(path_str) = urls.iter().find_map(|u| {
+                        u.to_file_path().ok().and_then(|p| {
+                            let s = p.display().to_string();
+                            if is_supported_video_path(&s) && p.exists() {
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        })
+                    }) {
+                        if let Some(st) = app_handle.try_state::<AppState>() {
+                            restore_window_from_tray_inner(app_handle, &st);
+                            *st.pending_opened_video.lock() = Some(path_str.clone());
+                        }
+                        let _ = app_handle.emit("open-local-video-request", path_str);
+                    }
+                    return;
+                }
+                _ => {}
             }
             if let tauri::RunEvent::Exit = event {
                 if let Some(st) = app_handle.try_state::<AppState>() {

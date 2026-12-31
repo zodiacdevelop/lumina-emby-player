@@ -51,6 +51,7 @@ export interface PlayerSettings {
   audioExclusivePassthrough: boolean;
   audioNightMode: boolean;
   hwdecMode: "d3d11va" | "nvdec" | "videotoolbox" | "auto-safe" | "no";
+  macosRenderBackend: "auto" | "metal_gpu_next" | "opengl_edr";
   bufferSizeMb: number;
   skipIntroMode: "auto" | "button" | "off";
   holdSpeedMultiplier: number;
@@ -470,6 +471,7 @@ export interface MpvTelemetryState {
   gamma?: number;
   sharpen?: number;
   activeShaderPreset?: string;
+  activeRenderBackend?: string;
   cacheDurationSec: number;
   cacheSpeedBps: number;
   videoCodec: string;

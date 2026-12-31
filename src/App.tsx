@@ -1,4 +1,5 @@
 import React, { useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useShallow } from "zustand/react/shallow";
@@ -122,6 +123,43 @@ export const App: React.FC = () => {
       }
     });
 
+    // macOS Finder "Open With -> Lumina" & native NSMenu events
+    const unlistenOpenFileProm = listen<string>(
+      "open-local-video-request",
+      (ev) => {
+        if (ev.payload) {
+          void useAppStore.getState().openAndPlayLocalVideo(ev.payload, false);
+        }
+      }
+    );
+    const unlistenMenuOpenProm = listen("menu-open-local-video", () => {
+      void useAppStore.getState().openAndPlayLocalVideo();
+    });
+    const unlistenMenuSettingsProm = listen("menu-open-settings", () => {
+      useAppStore.getState().openSettingsTab("general");
+    });
+    const unlistenMenuPlayProm = listen("menu-toggle-play", () => {
+      if (useAppStore.getState().activePlayback) {
+        void invoke("mpv_toggle_pause").catch(() => {});
+      }
+    });
+    const unlistenMenuShotProm = listen("menu-take-screenshot", () => {
+      const pb = useAppStore.getState().activePlayback;
+      if (!pb) return;
+      void invoke<string>("mpv_take_screenshot", {
+        includeSubtitles: true,
+        mediaTitle: pb.item.SeriesName || pb.item.Name,
+      })
+        .then((saved) =>
+          useAppStore.getState().showToast("已保存无损截图", "打开目录", () => {
+            void invoke("reveal_in_explorer", { path: saved });
+          })
+        )
+        .catch((err) =>
+          useAppStore.getState().showToast(`截图失败: ${String(err)}`)
+        );
+    });
+
     return () => {
       void unlistenStateProm.then((fn) => fn());
       void unlistenHdrProm.then((fn) => fn());
@@ -130,6 +168,11 @@ export const App: React.FC = () => {
       void unlistenUpdaterProm.then((fn) => fn());
       void unlistenEofProm.then((fn) => fn());
       void unlistenLoadErrProm.then((fn) => fn());
+      void unlistenOpenFileProm.then((fn) => fn());
+      void unlistenMenuOpenProm.then((fn) => fn());
+      void unlistenMenuSettingsProm.then((fn) => fn());
+      void unlistenMenuPlayProm.then((fn) => fn());
+      void unlistenMenuShotProm.then((fn) => fn());
     };
   }, []);
 

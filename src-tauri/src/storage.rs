@@ -219,8 +219,11 @@ pub struct PlayerSettings {
     pub hdr_mode: String,
     pub audio_exclusive_passthrough: bool,
     pub audio_night_mode: bool,
-    /// "d3d11va" | "nvdec" | "auto-safe"
+    /// "d3d11va" | "nvdec" | "videotoolbox" | "auto-safe" | "no"
     pub hwdec_mode: String,
+    /// macOS renderer backend: "auto" | "metal_gpu_next" | "opengl_edr"
+    #[serde(default = "default_macos_render_backend")]
+    pub macos_render_backend: String,
     pub buffer_size_mb: u32,
     /// "auto" | "button" | "off"
     pub skip_intro_mode: String,
@@ -300,6 +303,10 @@ fn default_shader_preset() -> String {
     "off".to_string()
 }
 
+fn default_macos_render_backend() -> String {
+    "auto".to_string()
+}
+
 fn default_close_behavior() -> String {
     "ask".to_string()
 }
@@ -321,6 +328,7 @@ impl Default for PlayerSettings {
             } else {
                 "d3d11va".to_string()
             },
+            macos_render_backend: default_macos_render_backend(),
             buffer_size_mb: 256,
             skip_intro_mode: "button".to_string(),
             hold_speed_multiplier: 2.5,

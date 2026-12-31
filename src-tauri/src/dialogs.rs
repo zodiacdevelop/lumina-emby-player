@@ -447,6 +447,8 @@ mod macos_dialog {
     extern "C" {}
     #[link(name = "Foundation", kind = "framework")]
     extern "C" {}
+    #[link(name = "UniformTypeIdentifiers", kind = "framework")]
+    extern "C" {}
 
     struct AutoreleasePool(*mut c_void);
 
@@ -502,6 +504,18 @@ mod macos_dialog {
         type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8;
         let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
         f(obj, s, a) != 0
+    }
+
+    unsafe fn msg_ptr_ptr(obj: *mut c_void, s: *mut c_void, a: *mut c_void) -> *mut c_void {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s, a)
+    }
+
+    unsafe fn msg_usize0(obj: *mut c_void, s: *mut c_void) -> usize {
+        type F = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+        let f = std::mem::transmute::<ObjcMsgSendRaw, F>(objc_msgSend);
+        f(obj, s)
     }
 
     unsafe fn msg_isize0(obj: *mut c_void, s: *mut c_void) -> isize {
@@ -569,17 +583,50 @@ mod macos_dialog {
                 msg_void_i8(panel, other_sel, 1);
             }
             let arr_cls = cls(c"NSMutableArray");
-            let allow_sel = sel(c"setAllowedFileTypes:");
-            if !arr_cls.is_null() && msg_bool_ptr(panel, sel(c"respondsToSelector:"), allow_sel) {
-                let arr = msg_ptr0(arr_cls, sel(c"array"));
-                if !arr.is_null() {
-                    for ext in extensions {
-                        let ns_ext = make_nsstring(ext);
-                        if !ns_ext.is_null() {
-                            msg_void_ptr(arr, sel(c"addObject:"), ns_ext);
+            // Prefer macOS 11/12+ UniformTypeIdentifiers (`UTType` + `setAllowedContentTypes:`)
+            // to eliminate deprecated `setAllowedFileTypes:` warnings, with clean fallback.
+            let uttype_cls = cls(c"UTType");
+            let content_types_sel = sel(c"setAllowedContentTypes:");
+            let mut applied_uttypes = false;
+            if !arr_cls.is_null()
+                && !uttype_cls.is_null()
+                && msg_bool_ptr(panel, sel(c"respondsToSelector:"), content_types_sel)
+            {
+                let ext_sel = sel(c"typeWithFilenameExtension:");
+                if msg_bool_ptr(uttype_cls, sel(c"respondsToSelector:"), ext_sel) {
+                    let arr = msg_ptr0(arr_cls, sel(c"array"));
+                    if !arr.is_null() {
+                        for ext in extensions {
+                            let ns_ext = make_nsstring(ext);
+                            if !ns_ext.is_null() {
+                                let ut = msg_ptr_ptr(uttype_cls, ext_sel, ns_ext);
+                                if !ut.is_null() {
+                                    msg_void_ptr(arr, sel(c"addObject:"), ut);
+                                }
+                            }
+                        }
+                        if msg_usize0(arr, sel(c"count")) > 0 {
+                            msg_void_ptr(panel, content_types_sel, arr);
+                            applied_uttypes = true;
                         }
                     }
-                    msg_void_ptr(panel, allow_sel, arr);
+                }
+            }
+
+            if !applied_uttypes {
+                let allow_sel = sel(c"setAllowedFileTypes:");
+                if !arr_cls.is_null() && msg_bool_ptr(panel, sel(c"respondsToSelector:"), allow_sel)
+                {
+                    let arr = msg_ptr0(arr_cls, sel(c"array"));
+                    if !arr.is_null() {
+                        for ext in extensions {
+                            let ns_ext = make_nsstring(ext);
+                            if !ns_ext.is_null() {
+                                msg_void_ptr(arr, sel(c"addObject:"), ns_ext);
+                            }
+                        }
+                        msg_void_ptr(panel, allow_sel, arr);
+                    }
                 }
             }
         }
