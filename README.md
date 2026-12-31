@@ -30,7 +30,7 @@
 
 在 macOS 与 Apple TV 上，Infuse 提供了流畅的 Emby 免转码直连与 HDR 观影体验；而在 Windows 桌面端，基于浏览器内核的播放器受限于解码与色彩管线，传统播放器外挂脚本又往往难以兼顾海报墙浏览、`302` 网盘直链代理分流、原生 HDR 输出与字幕弹幕交互。
 
-**Lumina** 基于 **Tauri v2 (Rust) + React 19 + `libmpv`** 构建（Windows 采用 `vo=gpu-next` + Direct3D 11，macOS 当前采用 `NSOpenGLView` + VideoToolbox 零拷贝并在 v0.3.0 规划升级 Metal / MoltenVK `vo=gpu-next`），针对 **Windows** 与 **macOS** 分别定制底层原生图形与系统管线，在不同操作系统上发挥各自的硬件优势，同时统一覆盖 **Emby / Jellyfin 免转码直连**、**WebDAV（Alist / NAS）与本地 / SMB 刮削影库**、**M3U 电视直播**与**本地视频播放**。
+**Lumina** 基于 **Cargo Workspace（纯 Rust `lumina-core` 核心库 + Tauri v2 桌面壳）+ React 19 + `libmpv`** 构建，针对 **Windows** 与 **macOS** 分别定制底层原生图形与系统管线，并将媒体协议、代理中继、弹幕、字幕、刮削与端到端加密云同步抽离为零 UI 依赖的 `crates/lumina-core`，为后续面向 **iOS / tvOS / Android / Android TV** 的原生客户端（UniFFI）奠定统一核心基础。
 
 ---
 
@@ -40,12 +40,12 @@
 
 | 能力维度 | Windows 10 / 11 原生管线 | macOS 12+ (Apple Silicon & Intel) 原生管线 |
 | :--- | :--- | :--- |
-| **底层图形与窗口合成** | 双层无边框 Win32 `HWND` + DWM 零边框合成，独占 **Direct3D 11 (`rgb10_a2` 10-bit)** 交换链 | 同窗 **`NSOpenGLView` (`CGLContextObj` 64-bit Float RGBA Core Profile 3.2)** 视图树合成（v0.3.0 规划升级 `CAMetalLayer` + MoltenVK `vo=gpu-next`），控制栏具备实时视频高斯毛玻璃 (`-webkit-backdrop-filter`) |
+| **底层图形与窗口合成** | 双层无边框 Win32 `HWND` + DWM 零边框合成，独占 **Direct3D 11 (`rgb10_a2` 10-bit)** 交换链 | 同窗 **64-bit Float Apple EDR `NSOpenGLView` + 可选 `CAMetalLayer` / MoltenVK `vo=gpu-next`（自动安全回退）** 视图树合成，控制栏具备实时视频高斯毛玻璃 (`-webkit-backdrop-filter`) |
 | **硬件解码器** | **D3D11VA** / **NVIDIA NVDEC** 零拷贝硬件解码 | **Apple VideoToolbox** 媒体引擎（原生硬解 4K/8K 10-bit HEVC / AV1 / ProRes，MacBook 超低功耗长续航） |
 | **HDR / 杜比视界直通** | 实时联动 `DXGI` (`IDXGIOutput6`) 与 `Win+Alt+B` 热切换，支持 HDR10 PQ 直通与 DoVi RPU 重塑 | 实时读取 `NSScreen` **Apple EDR (Liquid Retina XDR 1600 nits)** 头空余量，支持 XDR 原生直通与 SDR `libplacebo` 动态映射 |
 | **音频输出引擎** | **WASAPI** 低延迟音频管线 + HDMI 独占源码透传（TrueHD Atmos / DTS-HD MA / E-AC3） | **CoreAudio** AudioUnit 低延迟输出 + **Hog Mode** 独占采样率直通（适配外置 USB DAC / 功放） |
 | **系统安全与网络感知** | Windows **DPAPI** 会话级凭证加密 · 注册表系统代理实时感知 · `IFileOpenDialog` 原生面板 | **macOS 登录钥匙串 (Keychain)** 主密钥加密库 · `scutil --proxy` 实时感知 ClashX / Surge · 原生红绿灯标题栏与 `NSOpenPanel` 访达面板 |
-| **电源与触控交互** | `SetThreadExecutionState` 观影防息屏 · 鼠标侧键全局返回 | `IOKit` (`PreventUserIdleDisplaySleep`) 观影防息屏 · 窗口播放红绿灯随 HUD 自动隐现 · MacBook 触控板双指无级平滑调音与 `⌘` 快捷键 |
+| **电源与触控交互** | `SetThreadExecutionState` 观影防息屏 · 鼠标侧键全局返回 · 无边框置顶画中画 (PiP) | `IOKit` 防息屏 · 红绿灯随 HUD 自动隐现 · 跨空间悬浮迷你画中画 (PiP) · 触控板双指调音 / 水平拖拽进度 / 捏合切画幅 · 原生顶栏 `NSMenu` 与 Finder 文件关联 |
 
 ### Emby / Jellyfin 双协议直连、离线缓存与代理分流
 - **双服务端协议自适应**：原生支持 **Emby** 与 **Jellyfin** 服务端自动识别及双鉴权头兼容，100% 免转码直连（`DirectPlay`），支持同一影片多版本片源（如 `4K DoVi` / `1080p`）与多音轨即时切换，内置 `256 MB` 内存预读缓冲。
@@ -62,10 +62,12 @@
 - **多格式直播源与节目单**：支持导入在线或本地 **M3U / M3U8 / TXT（`#genre#`）** 订阅列表、接入 Emby / Jellyfin Live TV 频道以及单条流地址即点即播；支持解析 **XMLTV (EPG)** 电子节目单展示当前与下一档节目。
 - **多线路聚合与智能直连分流**：自动将同名频道合并为多条备用线路，主源断流时自动容灾切源；针对国内纯 **IPv6** 直播源、局域网 `udpxy` 组播转单播地址及 `rtsp://` 流自动绕过系统代理强制直连，并启用低延迟直播缓冲策略。
 
-### 字幕、弹幕与追剧交互
-- **多源字幕与 HDR 图形字幕压暗**：内置 `libass` 满帧渲染复杂 ASS / SSA 特效字幕；支持在 HDR 直通模式下调节字幕峰值亮度（`80 ~ 300 nits`）及蓝光原盘 **PGS (`.sup`) 图形字幕灰阶柔化**，消除 HDR 下字幕过白刺眼感；支持拖入本地字幕、服务端远程字幕、**OpenSubtitles REST API v1（首尾 `64 KB` 视频特征哈希精准匹配）** 与 Assrt 在线搜索。
-- **全场景进度条悬停画面预览**：除完整兼容 Emby `.bif` 帧归档与 Jellyfin 网格雪碧图（Tile Grid）外，内置基于 `libmpv` 离屏软件渲染的实时关键帧缩略图提取引擎，即便面对无预生成缩略图的 `302` 网盘直链、WebDAV 或本地视频，悬停拖拽进度条也能即时浮现预览画面。
-- **高帧率弹幕引擎与追剧细节**：接入弹弹 Play 弹幕库（剧集元数据匹配 + 远程流/本地文件前 `16 MB` 哈希精准匹配）；支持章节片头片尾跳过、播放页内跨季选集 / 换台抽屉（`E`），以及预挂载 `scaletempo` 滤镜实现长按 `→` 静默无顿挫倍速快进。
+### 字幕、弹幕、超分着色器与追剧交互
+- **双语双字幕与 HDR 图形字幕压暗**：内置 `libass` 满帧渲染复杂 ASS / SSA 特效字幕，原生支持**主字幕 + 副字幕 (`secondary-sid`) 双语同显**（独立顶部/底部位置、ASS 定位覆盖与独立时间偏移）；支持在 HDR 直通模式下调节字幕峰值亮度（`80 ~ 300 nits`）及蓝光原盘 **PGS (`.sup`) 图形字幕灰阶柔化**；支持拖入本地字幕、服务端远程字幕、**OpenSubtitles REST API v1** 与 Assrt 在线搜索。
+- **内置超分滤镜、画面微调与自定义 `mpv.conf`**：内置免外链 **Anime4K（轻量 / 高质还原）**、**电影超分（AMD CAS）** 与 **影院去色带** GLSL 着色器预设并支持导入自定义 `.glsl`；播放页「音画与超分」抽屉支持亮度 / 对比度 / 饱和度 / Gamma / 锐度微调、音频偏移（`audio-delay`）与一键无损 PNG 截图（`S`）；设置页提供安全过滤黑名单保护的专家模式自定义 `mpv.conf`。
+- **端到端加密跨设备云同步 & 跨服聚合检索**：支持使用 **PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305** 本地口令加密后将服务器、线路、快捷键与历史同步至 **WebDAV / GitHub 私有 Gist / S3-R2**；`Ctrl/⌘ + K` 支持并发跨所有已连接服务器与外部挂载源聚合搜索；详情页支持可点击演职员作品、合集（BoxSet）与相似影片推荐；外部影库优先解析本地 Kodi/Emby `.nfo` 与本地 `poster.jpg`/`fanart.jpg`，支持多版本归组与手动「修正匹配 (Fix Match)」。
+- **下一集后台预缓冲 & Jellyfin Media Segments**：在剧集末尾自动预解析下一集 `PlaybackInfo` 并预热 302 CDN 连接实现秒切；原生兼容 Jellyfin 10.10+ **Media Segments API** 自动识别片头片尾区间。
+- **全场景进度条悬停画面预览与高帧率弹幕引擎**：完整兼容 Emby `.bif`、Jellyfin 网格雪碧图与 `libmpv` 离屏实时关键帧缩略图提取；接入弹弹 Play 弹幕库（元数据 + 前 `16 MB` 哈希精准匹配）；预挂载 `scaletempo` 滤镜实现长按 `→` 静默无顿挫倍速快进。
 
 ### 桌面体验、自定义快捷键与 GitHub 在线更新
 - **GitHub Releases 在线热更新**：内置遵循当前代理配置的更新检查与自更新引擎，自动识别便携版（Portable ZIP 退出后静默覆盖重启）与安装版（NSIS Setup），并针对 `SHA256SUMS.txt` 执行下载流式完整性校验。
@@ -147,45 +149,40 @@ flowchart TB
   Emby --> Remote
 ```
 
-### 目录结构
+### 目录结构（Cargo Workspace）
 
 ```text
 lumina-emby-player/
+├── Cargo.toml                  # Rust Cargo Workspace 根配置
 ├── .github/workflows/
-│   └── build.yml               # GitHub Actions 自动化构建与发版工作流
-├── docs/
-│   └── requirements-and-design.md
-├── public/
-│   └── app-icon.png
-├── src/                        # 前端界面层 (React 19 + TypeScript + Tailwind CSS v4)
-│   ├── components/
-│   │   ├── layout/             # 自定义无边框标题栏与侧边导航栏
-│   │   ├── media/              # 海报卡片与观看进度组件
-│   │   ├── modals/             # 服务器接入、多线路测速与全局搜索弹窗
-│   │   └── player/             # 透明播放控制层、自定义时间轴与 Canvas 弹幕组件
-│   ├── pages/                  # 首页、媒体库、详情页与设置页
-│   ├── stores/                 # Zustand 状态管理与播放会话编排
-│   └── types/                  # Emby 接口模型与媒体信息格式化工具
-└── src-tauri/                  # 原生后端层 (Rust + Tauri v2 + Win32 / DXGI)
-    ├── resources/              # 运行时资源目录 (放置 libmpv-2.dll)
+│   └── build.yml               # Windows x64 + macOS arm64/x64 自动化 CI、公证钩子与统一发版
+├── crates/
+│   └── lumina-core/            # 零 UI/Tauri 依赖的跨平台纯 Rust 核心库（面向桌面 + 未来 UniFFI 移动/TV 端）
+│       └── src/
+│           ├── traits.rs       # 平台抽象 Trait（CoreEventSink / CoreSpawner / SecretVault）
+│           ├── media_ext.rs    # 媒体扩展名与图片协议 URL 规范化
+│           ├── emby.rs         # Emby / Jellyfin 双协议客户端、Media Segments、演职员/合集/相似推荐
+│           ├── proxy.rs        # 系统代理感知、纯 SOCKS5 隧道桥接与 302 HTTP Range 流中继
+│           ├── sync.rs         # PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 端到端加密云同步
+│           ├── sources.rs      # WebDAV / 本地 / SMB 扫描、.nfo 解析、多版本归组与 TMDB / Fix Match
+│           ├── shaders.rs      # 内置 Anime4K / AMD CAS / 去色带 GLSL 着色器与计划解析
+│           ├── downloads.rs    # HTTP Range 断点续传离线队列与断网进度回写
+│           ├── iptv.rs         # M3U / TXT 聚合、IPv6 分流与 XMLTV EPG
+│           ├── danmaku.rs      # 弹弹 Play 16MB 哈希匹配与弹幕解析
+│           ├── subtitle.rs     # 远程字幕、OpenSubtitles 哈希与 Assrt 检索
+│           ├── trickplay.rs    # Emby .bif 与 Jellyfin 网格雪碧图解析
+│           ├── storage.rs      # 原子配置持久化与 DPAPI / Keychain 密钥封装
+│           └── fs_utils.rs     # 原子 JSON 写盘与磁盘缓存 LRU 淘汰
+├── src/                        # 桌面端 React 19 + TypeScript + Tailwind CSS v4 界面层
+└── src-tauri/                  # 桌面端原生壳（Tauri v2 + Win32/macOS 合成器 + libmpv FFI）
     └── src/
-        ├── compositor.rs       # Win32/DWM 无边框双窗口 Z 序合成、无边框全屏与 DXGI HDR 检测
-        ├── mpv.rs              # libmpv 动态 FFI 绑定、画幅裁切、HDR 字幕压制与点播/直播双态管线
-        ├── proxy.rs            # 系统代理感知、纯 SOCKS5 隧道桥接与 LRU 安全的 HTTP Range 流中继
-        ├── updater.rs          # GitHub Releases 在线检查、SHA-256 签名校验与自更新引擎
-        ├── protocol.rs         # embyimg:// 本地图片/缩略图缓存协议与 SSRF 边界防护
-        ├── fs_utils.rs         # 串行化原子 JSON 写盘、损坏自动备份与磁盘缓存 LRU 淘汰
-        ├── emby.rs             # Emby / Jellyfin 双协议客户端、DirectPlay 协商与多线路并发测速
-        ├── trickplay.rs        # Emby .bif 与 Jellyfin 网格雪碧图进度条预览帧解析与缓存
-        ├── thumbnailer.rs      # 基于 libmpv 离屏渲染的客户端实时关键帧进度条预览引擎
-        ├── downloads.rs        # HTTP Range 断点续传离线下载队列与断网进度延迟回写
-        ├── iptv.rs             # M3U / TXT 直播源解析、同名多源聚合、IPv6 分流与 XMLTV EPG
-        ├── sources.rs          # WebDAV / 本地 / SMB 目录扫描、文件名解析与 TMDB 海报刮削
-        ├── dialogs.rs          # 原生 Win32 文件与目录选择器 FFI
-        ├── danmaku.rs          # 弹弹 Play 流/本地文件前 16MB 哈希匹配与弹幕解析
-        ├── subtitle.rs         # 远程字幕下载、视频特征哈希匹配与 Assrt 在线字幕检索
-        ├── storage.rs          # 本地配置、本地播放历史持久化与 Windows DPAPI 加密
-        └── lib.rs              # embyimg:// 磁盘图片缓存协议与 Tauri 命令入口
+        ├── compositor.rs       # Win32 DWM 与 macOS NSOpenGLView/CAMetalLayer 合成、跨空间 PiP 与 HDR/EDR 检测
+        ├── mpv.rs              # libmpv 动态 FFI、双字幕、着色器、色彩 EQ、无损截图与自定义 mpv.conf
+        ├── thumbnailer.rs      # 基于 libmpv 离屏渲染的客户端实时关键帧缩略图引擎
+        ├── protocol.rs         # embyimg:// 本地图片/安全目录海报/远程防 SSRF 缓存协议
+        ├── dialogs.rs          # 原生 Win32 IFileOpenDialog 与 macOS UTType NSOpenPanel
+        ├── updater.rs          # GitHub Releases 在线检查、SHA-256 校验与双端自更新
+        └── lib.rs              # Tauri 命令桥接、系统托盘、macOS 原生 NSMenu 与 Finder 文件关联
 ```
 
 详细的架构选型与模块设计说明可参阅 [`docs/requirements-and-design.md`](docs/requirements-and-design.md)。

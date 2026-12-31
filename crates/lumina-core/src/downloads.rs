@@ -3,6 +3,7 @@ use crate::fs_utils::AtomicJsonStore;
 use crate::proxy::ProxyManager;
 use crate::storage::StorageManager;
 use crate::subtitle::SubtitleService;
+use crate::traits::{spawn_core, CoreEventSink, CoreSpawner};
 use futures_util::StreamExt;
 use parking_lot::RwLock;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE};
@@ -13,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 
@@ -66,7 +66,7 @@ struct PersistedDownloadsState {
 }
 
 pub struct DownloadManager {
-    app: AppHandle,
+    event_sink: Arc<dyn CoreEventSink>,
     store: AtomicJsonStore,
     pub downloads_dir: PathBuf,
     state: RwLock<PersistedDownloadsState>,
@@ -80,7 +80,8 @@ pub struct DownloadManager {
 
 impl DownloadManager {
     pub fn new(
-        app: AppHandle,
+        event_sink: Arc<dyn CoreEventSink>,
+        spawner: Arc<dyn CoreSpawner>,
         storage: Arc<StorageManager>,
         proxy: Arc<ProxyManager>,
         emby: Arc<EmbyClient>,
@@ -109,7 +110,7 @@ impl DownloadManager {
         }
 
         let mgr = Arc::new(Self {
-            app,
+            event_sink,
             store,
             downloads_dir,
             state: RwLock::new(loaded),
@@ -125,7 +126,7 @@ impl DownloadManager {
         }
 
         let worker_mgr = mgr.clone();
-        tauri::async_runtime::spawn(async move {
+        spawn_core(&spawner, async move {
             worker_mgr.run_queue_loop().await;
         });
 
@@ -139,7 +140,9 @@ impl DownloadManager {
 
     fn emit_snapshot(&self) {
         let tasks = self.list_tasks();
-        let _ = self.app.emit("downloads-updated", &tasks);
+        if let Ok(val) = serde_json::to_value(&tasks) {
+            self.event_sink.emit_json("downloads-updated", val);
+        }
     }
 
     pub fn list_tasks(&self) -> Vec<DownloadTask> {
