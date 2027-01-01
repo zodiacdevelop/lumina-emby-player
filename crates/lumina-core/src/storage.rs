@@ -1,11 +1,49 @@
 use crate::fs_utils::{enforce_dirs_lru_budget, AtomicJsonStore};
+use crate::traits::SecretVault;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct VaultHandle(pub Arc<dyn SecretVault>);
+
+impl std::fmt::Debug for VaultHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VaultHandle(..)")
+    }
+}
+
+/// Default desktop secret vault (Windows DPAPI on Windows; macOS Keychain + ChaCha20-Poly1305 AEAD on macOS/Unix).
+pub struct DesktopSecretVault;
+
+impl SecretVault for DesktopSecretVault {
+    fn seal(&self, plaintext: &str) -> Result<String, String> {
+        dpapi_encrypt(plaintext)
+    }
+
+    fn open(&self, ciphertext: &str) -> Result<String, String> {
+        dpapi_decrypt(ciphertext)
+    }
+}
+
+fn global_secret_vault_cell() -> &'static RwLock<Arc<dyn SecretVault>> {
+    static CELL: OnceLock<RwLock<Arc<dyn SecretVault>>> = OnceLock::new();
+    CELL.get_or_init(|| RwLock::new(Arc::new(DesktopSecretVault)))
+}
+
+/// Installs a platform-native `SecretVault` (e.g. iOS/tvOS Keychain or Android Keystore via UniFFI).
+pub fn install_global_secret_vault(vault: Arc<dyn SecretVault>) {
+    *global_secret_vault_cell().write() = vault;
+}
+
+pub fn active_secret_vault() -> Arc<dyn SecretVault> {
+    global_secret_vault_cell().read().clone()
+}
 
 pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
 
@@ -123,9 +161,11 @@ pub struct EmbyServerProfile {
     pub active_route_id: String,
     pub username: String,
     pub user_id: String,
-    /// Encrypted via Windows DPAPI (base64)
+    /// Encrypted via platform `SecretVault` (Windows DPAPI, macOS Keychain AEAD, or mobile Keychain/Keystore)
     pub encrypted_token: String,
     pub identity: ClientIdentityConfig,
+    #[serde(skip)]
+    pub vault_override: Option<VaultHandle>,
 }
 
 fn default_server_type() -> String {
@@ -151,7 +191,11 @@ impl EmbyServerProfile {
     }
 
     pub fn access_token(&self) -> Result<String, String> {
-        dpapi_decrypt(&self.encrypted_token)
+        if let Some(vh) = &self.vault_override {
+            vh.0.open(&self.encrypted_token)
+        } else {
+            active_secret_vault().open(&self.encrypted_token)
+        }
     }
 }
 
@@ -455,6 +499,7 @@ impl Default for PersistedConfig {
 
 pub struct StorageManager {
     store: AtomicJsonStore,
+    pub vault: Arc<dyn SecretVault>,
     pub app_data_dir: PathBuf,
     pub app_cache_dir: PathBuf,
     pub image_cache_dir: PathBuf,
@@ -464,6 +509,14 @@ pub struct StorageManager {
 
 impl StorageManager {
     pub fn new(app_data_dir: PathBuf, app_cache_dir: PathBuf) -> Self {
+        Self::with_vault(app_data_dir, app_cache_dir, active_secret_vault())
+    }
+
+    pub fn with_vault(
+        app_data_dir: PathBuf,
+        app_cache_dir: PathBuf,
+        vault: Arc<dyn SecretVault>,
+    ) -> Self {
         let _ = fs::create_dir_all(&app_data_dir);
         let image_cache_dir = app_cache_dir.join("images");
         let sub_cache_dir = app_cache_dir.join("subtitles");
@@ -475,8 +528,11 @@ impl StorageManager {
         let store = AtomicJsonStore::new(config_path);
         let (mut config, had_corruption): (PersistedConfig, bool) = store.load_or_backup_default();
 
-        // Hydrate decrypted API keys into runtime memory & auto-migrate any legacy plaintext fields
-        let migrated = hydrate_runtime_secrets(&mut config);
+        // Bind vault override onto all loaded server profiles & hydrate runtime secrets
+        for srv in &mut config.servers {
+            srv.vault_override = Some(VaultHandle(vault.clone()));
+        }
+        let migrated = hydrate_runtime_secrets(&mut config, vault.as_ref());
 
         // Enforce 512 MB mtime LRU cache cap on startup
         let trickplay_dir = app_cache_dir.join("trickplay");
@@ -491,6 +547,7 @@ impl StorageManager {
 
         let mgr = Self {
             store,
+            vault,
             app_data_dir,
             app_cache_dir,
             image_cache_dir,
@@ -505,9 +562,17 @@ impl StorageManager {
         mgr
     }
 
+    pub fn seal_secret(&self, plaintext: &str) -> Result<String, String> {
+        self.vault.seal(plaintext)
+    }
+
+    pub fn open_secret(&self, ciphertext: &str) -> Result<String, String> {
+        self.vault.open(ciphertext)
+    }
+
     pub fn save(&self) {
         let mut disk_copy = self.config.read().clone();
-        seal_secrets_for_disk(&mut disk_copy);
+        seal_secrets_for_disk(&mut disk_copy, self.vault.as_ref());
         if let Err(err) = self.store.save_atomic(&disk_copy) {
             eprintln!("[Lumina] Failed saving config.json: {err}");
         }
@@ -531,17 +596,25 @@ impl StorageManager {
             .servers
             .iter()
             .find(|s| s.id == server_id)
-            .cloned()
+            .map(|s| {
+                let mut cloned = s.clone();
+                cloned.vault_override = Some(VaultHandle(self.vault.clone()));
+                cloned
+            })
     }
 
     pub fn active_server(&self) -> Option<EmbyServerProfile> {
         let cfg = self.config.read();
-        if let Some(active_id) = &cfg.active_server_id {
-            if let Some(found) = cfg.servers.iter().find(|s| &s.id == active_id) {
-                return Some(found.clone());
-            }
-        }
-        cfg.servers.first().cloned()
+        let found = cfg
+            .active_server_id
+            .as_ref()
+            .and_then(|active_id| cfg.servers.iter().find(|s| &s.id == active_id))
+            .or_else(|| cfg.servers.first());
+        found.map(|s| {
+            let mut cloned = s.clone();
+            cloned.vault_override = Some(VaultHandle(self.vault.clone()));
+            cloned
+        })
     }
 
     pub fn device_id(&self) -> String {
@@ -641,7 +714,7 @@ impl StorageManager {
     }
 }
 
-fn hydrate_runtime_secrets(cfg: &mut PersistedConfig) -> bool {
+fn hydrate_runtime_secrets(cfg: &mut PersistedConfig, vault: &dyn SecretVault) -> bool {
     let mut had_legacy_plaintext = false;
 
     let merge_one = |plain_slot: &mut Option<String>,
@@ -650,7 +723,7 @@ fn hydrate_runtime_secrets(cfg: &mut PersistedConfig) -> bool {
         if plain_slot.as_ref().is_some_and(|s| !s.trim().is_empty()) {
             *migrated = true;
         } else if let Some(enc) = enc_slot {
-            if let Ok(dec) = dpapi_decrypt(enc) {
+            if let Ok(dec) = vault.open(enc) {
                 if !dec.trim().is_empty() {
                     *plain_slot = Some(dec);
                 }
@@ -692,13 +765,13 @@ fn hydrate_runtime_secrets(cfg: &mut PersistedConfig) -> bool {
     had_legacy_plaintext
 }
 
-fn seal_secrets_for_disk(cfg: &mut PersistedConfig) {
+fn seal_secrets_for_disk(cfg: &mut PersistedConfig, vault: &dyn SecretVault) {
     let enc_opt = |plain: &mut Option<String>| -> Option<String> {
         let val = plain.take()?.trim().to_string();
         if val.is_empty() {
             None
         } else {
-            dpapi_encrypt(&val).ok()
+            vault.seal(&val).ok()
         }
     };
 
@@ -804,9 +877,15 @@ pub fn dpapi_decrypt(cipher_b64: &str) -> Result<String, String> {
 
 #[cfg(not(windows))]
 pub fn dpapi_encrypt(plain: &str) -> Result<String, String> {
+    use chacha20poly1305::{
+        aead::{AeadCore, OsRng},
+        ChaCha20Poly1305,
+    };
     let key = unix_vault_master_key()?;
-    let nonce = generate_vault_nonce_16();
-    Ok(seal_with_master_key(&key, &nonce, plain.as_bytes()))
+    let nonce_ga = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_ga);
+    seal_aead_v2_with_master_key(&key, &nonce, plain.as_bytes())
 }
 
 #[cfg(not(windows))]
@@ -814,18 +893,6 @@ pub fn dpapi_decrypt(cipher_b64: &str) -> Result<String, String> {
     let key = unix_vault_master_key()?;
     let bytes = open_with_master_key(&key, cipher_b64)?;
     String::from_utf8(bytes).map_err(|e| format!("UTF-8 token error: {e}"))
-}
-
-#[cfg(not(windows))]
-fn generate_vault_nonce_16() -> [u8; 16] {
-    use std::io::Read;
-    let mut buf = [0u8; 16];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut buf).is_ok() {
-            return buf;
-        }
-    }
-    *Uuid::new_v4().as_bytes()
 }
 
 #[cfg(not(windows))]
@@ -1163,7 +1230,42 @@ fn load_or_create_unix_master_key() -> Result<[u8; 32], String> {
 }
 
 #[cfg(any(not(windows), test))]
-fn seal_with_master_key(master_key: &[u8; 32], nonce: &[u8; 16], plain: &[u8]) -> String {
+fn seal_aead_v2_with_master_key(
+    master_key: &[u8; 32],
+    nonce_12: &[u8; 12],
+    plain: &[u8],
+) -> Result<String, String> {
+    use chacha20poly1305::{
+        aead::{Aead, KeyInit, Payload},
+        ChaCha20Poly1305, Nonce,
+    };
+    use sha2::{Digest, Sha256};
+
+    let subkey: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(master_key);
+        h.update(b"lumina-vault-aead-v2");
+        h.finalize().into()
+    };
+    let cipher = ChaCha20Poly1305::new((&subkey).into());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(nonce_12),
+            Payload {
+                msg: plain,
+                aad: b"lumina-vault-aead-v2",
+            },
+        )
+        .map_err(|_| "Vault ChaCha20-Poly1305 seal failed".to_string())?;
+
+    let mut payload = Vec::with_capacity(12 + ct.len());
+    payload.extend_from_slice(nonce_12);
+    payload.extend_from_slice(&ct);
+    Ok(format!("v2:{}", BASE64.encode(payload)))
+}
+
+#[cfg(test)]
+fn seal_legacy_v1_with_master_key(master_key: &[u8; 32], nonce: &[u8; 16], plain: &[u8]) -> String {
     use sha2::{Digest, Sha256};
 
     let enc_key: [u8; 32] = {
@@ -1206,10 +1308,41 @@ fn open_with_master_key(
     master_key: &[u8; 32],
     sealed: &str,
 ) -> Result<Vec<u8>, String> {
+    let trimmed = sealed.trim();
+    if let Some(b64_v2) = trimmed.strip_prefix("v2:") {
+        use chacha20poly1305::{
+            aead::{Aead, KeyInit, Payload},
+            ChaCha20Poly1305, Nonce,
+        };
+        use sha2::{Digest, Sha256};
+
+        let raw = BASE64
+            .decode(b64_v2)
+            .map_err(|e| format!("Vault v2 base64 error: {e}"))?;
+        if raw.len() < 12 + 16 {
+            return Err("Vault v2 ciphertext truncated".to_string());
+        }
+        let subkey: [u8; 32] = {
+            let mut h = Sha256::new();
+            h.update(master_key);
+            h.update(b"lumina-vault-aead-v2");
+            h.finalize().into()
+        };
+        let cipher = ChaCha20Poly1305::new((&subkey).into());
+        return cipher
+            .decrypt(
+                Nonce::from_slice(&raw[..12]),
+                Payload {
+                    msg: &raw[12..],
+                    aad: b"lumina-vault-aead-v2",
+                },
+            )
+            .map_err(|_| "Vault v2 AEAD authentication failed".to_string());
+    }
+
     use sha2::{Digest, Sha256};
 
-    let b64_part = sealed
-        .trim()
+    let b64_part = trimmed
         .strip_prefix("v1:")
         .ok_or_else(|| "Unsupported vault token version".to_string())?;
     let raw = BASE64
@@ -1292,16 +1425,75 @@ mod tests {
     #[test]
     fn test_vault_authenticated_cipher_roundtrip_and_tamper_rejection() {
         let key = [0x42u8; 32];
-        let nonce = [0x19u8; 16];
+        let nonce_v1 = [0x19u8; 16];
+        let nonce_v2 = [0x27u8; 12];
         let secret = "emby_secret_access_token_9876543210_中文密钥";
-        let sealed = seal_with_master_key(&key, &nonce, secret.as_bytes());
-        assert!(sealed.starts_with("v1:"));
 
-        let opened = open_with_master_key(&key, &sealed).expect("valid vault token");
-        assert_eq!(String::from_utf8(opened).unwrap(), secret);
+        // 1. New v2 ChaCha20-Poly1305 AEAD format
+        let sealed_v2 = seal_aead_v2_with_master_key(&key, &nonce_v2, secret.as_bytes())
+            .expect("v2 seal ok");
+        assert!(sealed_v2.starts_with("v2:"));
+        let opened_v2 = open_with_master_key(&key, &sealed_v2).expect("valid v2 vault token");
+        assert_eq!(String::from_utf8(opened_v2).unwrap(), secret);
 
-        // Tampering with wrong key must fail constant-time HMAC check
+        // 2. Legacy v1 backward-compatible decryption
+        let sealed_v1 = seal_legacy_v1_with_master_key(&key, &nonce_v1, secret.as_bytes());
+        assert!(sealed_v1.starts_with("v1:"));
+        let opened_v1 = open_with_master_key(&key, &sealed_v1).expect("valid v1 vault token");
+        assert_eq!(String::from_utf8(opened_v1).unwrap(), secret);
+
+        // 3. Wrong key must fail both v2 Poly1305 and v1 HMAC checks
         let wrong_key = [0x43u8; 32];
-        assert!(open_with_master_key(&wrong_key, &sealed).is_err());
+        assert!(open_with_master_key(&wrong_key, &sealed_v2).is_err());
+        assert!(open_with_master_key(&wrong_key, &sealed_v1).is_err());
+    }
+
+    #[test]
+    fn test_injected_mobile_secret_vault_isolates_storage_and_server_tokens() {
+        struct MockMobileVault;
+        impl SecretVault for MockMobileVault {
+            fn seal(&self, plaintext: &str) -> Result<String, String> {
+                Ok(format!("ios_kc:{}", BASE64.encode(plaintext.as_bytes())))
+            }
+            fn open(&self, ciphertext: &str) -> Result<String, String> {
+                let b64 = ciphertext
+                    .strip_prefix("ios_kc:")
+                    .ok_or_else(|| "not ios_kc".to_string())?;
+                let bytes = BASE64.decode(b64).map_err(|e| e.to_string())?;
+                String::from_utf8(bytes).map_err(|e| e.to_string())
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("lumina_vault_inj_{}", Uuid::new_v4()));
+        let vault: Arc<dyn SecretVault> = Arc::new(MockMobileVault);
+        let mgr = StorageManager::with_vault(tmp.join("data"), tmp.join("cache"), vault.clone());
+        let enc_tok = mgr.seal_secret("tok-abc").unwrap();
+        assert!(enc_tok.starts_with("ios_kc:"));
+
+        mgr.config.write().settings.tmdb_api_key = Some("tmdb-xyz".to_string());
+        mgr.config.write().servers.push(EmbyServerProfile {
+            id: "s1".to_string(),
+            name: "NAS".to_string(),
+            server_system_name: None,
+            server_type: "emby".to_string(),
+            routes: vec![],
+            active_route_id: String::new(),
+            username: "u".to_string(),
+            user_id: "uid".to_string(),
+            encrypted_token: enc_tok,
+            identity: ClientIdentityConfig::default(),
+            vault_override: Some(VaultHandle(vault.clone())),
+        });
+        mgr.save();
+
+        // Reload with injected vault and verify seamless decryption
+        let mgr2 = StorageManager::with_vault(tmp.join("data"), tmp.join("cache"), vault);
+        assert_eq!(
+            mgr2.config.read().settings.tmdb_api_key.as_deref(),
+            Some("tmdb-xyz")
+        );
+        let srv = mgr2.get_server("s1").unwrap();
+        assert_eq!(srv.access_token().unwrap(), "tok-abc");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1,7 +1,8 @@
 use crate::media_ext::is_supported_video_path;
 use crate::fs_utils::AtomicJsonStore;
 use crate::proxy::ProxyManager;
-use crate::storage::{dpapi_decrypt, dpapi_encrypt, StorageManager};
+use crate::storage::StorageManager;
+use crate::traits::SecretVault;
 use base64::{engine::general_purpose::STANDARD as BASE64, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use md5::{Digest, Md5};
 use parking_lot::RwLock;
@@ -121,6 +122,19 @@ impl From<&PersistedSourceRecord> for ExternalStorageSource {
             last_scanned_ms: r.last_scanned_ms,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncableExternalSource {
+    pub id: String,
+    pub name: String,
+    /// Portable "webdav" external source synced across devices
+    pub kind: String,
+    pub endpoint: String,
+    pub username: Option<String>,
+    /// Decrypted WebDAV password protected exclusively inside E2E ChaCha20-Poly1305 ciphertext
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,7 +286,106 @@ impl ExternalSourceManager {
     pub fn get_source_basic_auth_header(&self, source_id: &str) -> Option<String> {
         let guard = self.state.read();
         let src = guard.sources.iter().find(|s| s.id == source_id)?;
-        build_basic_auth(src.username.as_deref(), src.encrypted_password.as_deref())
+        build_basic_auth(
+            src.username.as_deref(),
+            src.encrypted_password.as_deref(),
+            self.storage.vault.as_ref(),
+        )
+    }
+
+    /// Exports portable WebDAV sources (decrypting passwords via this device's `SecretVault`
+    /// solely for sealing inside the E2E ChaCha20-Poly1305 sync snapshot).
+    pub fn export_syncable_sources(&self) -> Vec<SyncableExternalSource> {
+        let guard = self.state.read();
+        guard
+            .sources
+            .iter()
+            .filter(|s| s.kind == "webdav")
+            .map(|s| SyncableExternalSource {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                kind: s.kind.clone(),
+                endpoint: s.endpoint.clone(),
+                username: s.username.clone(),
+                password: s
+                    .encrypted_password
+                    .as_deref()
+                    .and_then(|enc| self.storage.open_secret(enc).ok()),
+            })
+            .collect()
+    }
+
+    /// Merges remote synced WebDAV sources, re-encrypting passwords with this device's `SecretVault`
+    /// and performing a bounded best-effort directory scan for newly added sources.
+    pub async fn merge_synced_sources(&self, incoming: Vec<SyncableExternalSource>) -> usize {
+        let mut new_ids_to_scan = Vec::new();
+        {
+            let mut guard = self.state.write();
+            for rs in incoming {
+                if rs.kind != "webdav" {
+                    continue;
+                }
+                let norm_ep = rs.endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+                if norm_ep.is_empty() {
+                    continue;
+                }
+                let enc_pw = rs
+                    .password
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .and_then(|pw| self.storage.seal_secret(pw).ok());
+                let norm_user = rs
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string);
+
+                let existing = guard.sources.iter_mut().find(|ls| {
+                    ls.id == rs.id
+                        || (ls.kind == "webdav"
+                            && ls.endpoint.trim().trim_end_matches('/').to_ascii_lowercase()
+                                == norm_ep
+                            && ls.username.as_deref().unwrap_or("")
+                                == norm_user.as_deref().unwrap_or(""))
+                });
+
+                if let Some(ex) = existing {
+                    ex.name = rs.name;
+                    ex.username = norm_user;
+                    if enc_pw.is_some() {
+                        ex.encrypted_password = enc_pw;
+                    }
+                    if ex.item_count == 0 {
+                        new_ids_to_scan.push(ex.id.clone());
+                    }
+                } else {
+                    let sid = rs.id;
+                    guard.sources.push(PersistedSourceRecord {
+                        id: sid.clone(),
+                        name: rs.name,
+                        kind: "webdav".to_string(),
+                        endpoint: rs.endpoint.trim().to_string(),
+                        username: norm_user,
+                        encrypted_password: enc_pw,
+                        item_count: 0,
+                        last_scanned_ms: 0,
+                    });
+                    new_ids_to_scan.push(sid);
+                }
+            }
+        }
+        self.persist();
+
+        for sid in new_ids_to_scan {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.rescan_source(&sid),
+            )
+            .await;
+        }
+
+        self.state.read().sources.len()
     }
 
     pub fn find_episode_for_playback(
@@ -346,7 +459,7 @@ impl ExternalSourceManager {
         }
 
         let enc_pw = match password.filter(|p| !p.is_empty()) {
-            Some(pw) => Some(dpapi_encrypt(&pw)?),
+            Some(pw) => Some(self.storage.seal_secret(&pw)?),
             None => None,
         };
 
@@ -408,7 +521,11 @@ impl ExternalSourceManager {
             .ok_or_else(|| "未找到指定的存储源".to_string())?;
 
         let (raw_videos, scan_notice) = if src.kind == "webdav" {
-            let auth = build_basic_auth(src.username.as_deref(), src.encrypted_password.as_deref());
+            let auth = build_basic_auth(
+                src.username.as_deref(),
+                src.encrypted_password.as_deref(),
+                self.storage.vault.as_ref(),
+            );
             scan_webdav_directory(self.proxy.api_client(), &src.endpoint, auth.as_deref()).await?
         } else {
             let ep_clone = src.endpoint.clone();
@@ -607,13 +724,17 @@ impl ExternalSourceManager {
     }
 }
 
-fn build_basic_auth(username: Option<&str>, encrypted_pw: Option<&str>) -> Option<String> {
+fn build_basic_auth(
+    username: Option<&str>,
+    encrypted_pw: Option<&str>,
+    vault: &dyn SecretVault,
+) -> Option<String> {
     let user = username?.trim();
     if user.is_empty() {
         return None;
     }
     let pw = encrypted_pw
-        .and_then(|enc| dpapi_decrypt(enc).ok())
+        .and_then(|enc| vault.open(enc).ok())
         .unwrap_or_default();
     let token = BASE64.encode(format!("{user}:{pw}"));
     Some(format!("Basic {token}"))

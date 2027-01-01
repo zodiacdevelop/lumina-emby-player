@@ -1713,13 +1713,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await flushPendingSettings();
     try {
       const outcome = await invoke<CloudSyncOutcome>("cloud_sync_pull");
-      const fresh = await invoke<BootstrapPayload>("get_bootstrap_state");
+      const [fresh, iptvData, extData] = await Promise.all([
+        invoke<BootstrapPayload>("get_bootstrap_state"),
+        invoke<LiveTvStatePayload>("get_iptv_state"),
+        invoke<ExternalSourcesPayload>("get_external_sources_state"),
+      ]);
       set({
         servers: fresh.servers,
         activeServerId: fresh.activeServerId ?? fresh.servers[0]?.id ?? null,
         settings: { ...DEFAULT_SETTINGS, ...fresh.settings },
         seriesSkipRules: fresh.seriesSkipRules,
         localHistory: fresh.localHistory ?? [],
+        liveSubscriptions: iptvData.subscriptions,
+        liveChannels: normalizeLiveChannels(iptvData.channels),
+        liveGroups: iptvData.groups,
+        externalSources: extData.sources,
+        scrapedGroups: normalizeScrapedGroups(extData.groups),
       });
       if (!silent) {
         get().showToast(outcome.message);

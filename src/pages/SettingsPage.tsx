@@ -365,7 +365,7 @@ export const SettingsPage: React.FC = () => {
               <SettingsGroup title="跨设备端到端加密云同步 (ChaCha20-Poly1305)">
                 <SettingsRow
                   label="云端同步后端"
-                  desc="将服务器配置、多线路、快捷键、跳片头规则与历史在本地口令加密后同步至 WebDAV / 私有 Gist / S3-R2"
+                  desc="将服务器配置、多线路、IPTV 直播源、WebDAV 挂载源、快捷键、跳片头规则与历史在本地口令加密后同步至 WebDAV / 私有 Gist / S3-R2"
                   right={
                     <select
                       value={settings.cloudSync?.provider ?? "webdav"}
