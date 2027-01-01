@@ -215,6 +215,10 @@ impl ProxyManager {
         &self.raw_stream_client
     }
 
+    pub fn relay_port(&self) -> u16 {
+        self.local_port
+    }
+
     pub fn update_config(&self, mode: String, custom_url: String) {
         {
             let mut cfg = self.config.write();

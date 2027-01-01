@@ -2,5 +2,6 @@
 resolver = "2"
 members = [
   "crates/lumina-core",
+  "crates/lumina-ffi",
   "src-tauri",
 ]
