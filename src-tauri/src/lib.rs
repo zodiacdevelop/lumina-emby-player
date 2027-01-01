@@ -1,5 +1,6 @@
 pub mod compositor;
 pub mod dialogs;
+pub mod media_controls;
 pub mod mpv;
 pub mod protocol;
 pub mod thumbnailer;
@@ -112,6 +113,7 @@ pub struct AppState {
     pub sources: Arc<ExternalSourceManager>,
     pub sync: Arc<CloudSyncService>,
     pub compositor: Arc<WindowCompositor>,
+    pub media_controls: Arc<media_controls::OsMediaControlsManager>,
     pub mpv: Arc<MpvEngine>,
     pub updater: Arc<UpdaterService>,
     pub main_hwnd: isize,
@@ -428,6 +430,18 @@ fn set_mini_player(app: AppHandle, state: State<'_, AppState>, enabled: bool) ->
 fn toggle_mini_player(app: AppHandle, state: State<'_, AppState>) -> bool {
     let next = !state.mini_player_active.load(Ordering::SeqCst);
     apply_mini_player_mode(&app, &state, next)
+}
+
+#[tauri::command]
+fn update_os_now_playing(
+    state: State<'_, AppState>,
+    title: String,
+    artist: Option<String>,
+    duration_sec: f64,
+) {
+    state
+        .media_controls
+        .set_now_playing_metadata(title, artist, duration_sec);
 }
 
 #[tauri::command]
@@ -2119,6 +2133,7 @@ fn flush_playback_blocking_before_quit(state: &AppState) {
         let st = state.mpv.state.lock();
         (st.time_pos, st.duration)
     };
+    state.media_controls.clear_now_playing();
     state.mpv.stop_playback();
     let active = state.active_session.lock().take();
     match active {
@@ -2425,6 +2440,7 @@ async fn stop_and_close_playback(
         state.compositor.set_borderless_fullscreen(false);
         let _ = app.emit("fullscreen-changed", false);
     }
+    state.media_controls.clear_now_playing();
     state.mpv.stop_playback();
 
     let storage_for_prune = state.storage.clone();
@@ -2785,6 +2801,10 @@ pub fn run() {
             let compositor = WindowCompositor::new(app.handle().clone(), &main_win)
                 .expect("Failed to initialize native video host compositor");
             let main_hwnd_isize = compositor.main_window_handle_isize();
+            let media_controls = media_controls::OsMediaControlsManager::init_on_main_thread(
+                app.handle().clone(),
+                main_hwnd_isize,
+            );
 
             let mpv = MpvEngine::new(
                 app.handle().clone(),
@@ -2866,6 +2886,7 @@ pub fn run() {
                 sources,
                 sync,
                 compositor,
+                media_controls,
                 mpv,
                 updater,
                 main_hwnd: main_hwnd_isize,
@@ -2934,6 +2955,7 @@ pub fn run() {
             toggle_player_fullscreen,
             set_mini_player,
             toggle_mini_player,
+            update_os_now_playing,
             get_mpv_telemetry,
             update_player_settings,
             save_series_skip_rule,

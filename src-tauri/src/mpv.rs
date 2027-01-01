@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(windows)]
 pub const LIBMPV_FILENAME: &str = "libmpv-2.dll";
@@ -1310,6 +1310,14 @@ fn spawn_mpv_event_loop(
             if force_emit || last_emit.elapsed() >= Duration::from_millis(65) {
                 let snapshot = state.lock().clone();
                 let _ = app.emit("mpv-state", &snapshot);
+                if let Some(app_st) = app.try_state::<crate::AppState>() {
+                    app_st.media_controls.sync_playback_progress(
+                        snapshot.playing,
+                        snapshot.paused,
+                        snapshot.time_pos,
+                        snapshot.duration,
+                    );
+                }
                 last_emit = Instant::now();
             }
         }
@@ -1699,7 +1707,6 @@ pub(crate) fn locate_libmpv_library(app: Option<&AppHandle>) -> Option<PathBuf> 
     }
 
     if let Some(app_handle) = app {
-        use tauri::Manager;
         if let Ok(res_dir) = app_handle.path().resource_dir() {
             search_dirs.push(res_dir.clone());
             search_dirs.push(res_dir.join("resources"));

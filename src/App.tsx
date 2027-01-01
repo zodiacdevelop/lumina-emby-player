@@ -160,6 +160,98 @@ export const App: React.FC = () => {
         );
     });
 
+    // OS Media Controls (macOS Now Playing / Media Keys / AirPods & Windows SMTC)
+    const unlistenOsNextProm = listen("os-media-next", () => {
+      const st = useAppStore.getState();
+      const pb = st.activePlayback;
+      if (!pb) return;
+      if (pb.mode === "live" && pb.liveContext) {
+        const list = pb.liveContext.channelList;
+        if (list.length > 1) {
+          const curIdx = list.findIndex(
+            (c) => c.id === pb.liveContext!.channel.id
+          );
+          const nextCh = list[(curIdx + 1) % list.length];
+          void st.playLiveChannel(nextCh, 0, list);
+        }
+        return;
+      }
+      if (pb.mode === "external" && pb.externalGroup && pb.externalEpisodeId) {
+        const eps = pb.externalGroup.episodes;
+        const idx = eps.findIndex((e) => e.id === pb.externalEpisodeId);
+        if (idx >= 0 && idx + 1 < eps.length) {
+          void st.playExternalMedia(
+            pb.externalGroup.id,
+            eps[idx + 1].id,
+            false
+          );
+        }
+        return;
+      }
+      if (pb.mode === "server") {
+        const idx = pb.episodeQueue.findIndex((e) => e.Id === pb.item.Id);
+        if (idx >= 0 && idx + 1 < pb.episodeQueue.length) {
+          void st.playMedia(pb.episodeQueue[idx + 1], {
+            serverIdOverride: pb.serverId,
+            episodeQueue: pb.episodeQueue,
+            seasons: pb.seasons,
+          });
+        }
+      }
+    });
+
+    const unlistenOsPrevProm = listen("os-media-previous", () => {
+      const st = useAppStore.getState();
+      const pb = st.activePlayback;
+      if (!pb) return;
+      if (pb.mode === "live" && pb.liveContext) {
+        const list = pb.liveContext.channelList;
+        if (list.length > 1) {
+          const curIdx = list.findIndex(
+            (c) => c.id === pb.liveContext!.channel.id
+          );
+          const prevCh = list[(curIdx - 1 + list.length) % list.length];
+          void st.playLiveChannel(prevCh, 0, list);
+        }
+        return;
+      }
+      const nowSec = useMpvStore.getState().telemetry?.timePos ?? 0;
+      if (nowSec > 8) {
+        void invoke("mpv_seek", { positionSec: 0, relative: false }).catch(
+          () => {}
+        );
+        return;
+      }
+      if (pb.mode === "external" && pb.externalGroup && pb.externalEpisodeId) {
+        const eps = pb.externalGroup.episodes;
+        const idx = eps.findIndex((e) => e.id === pb.externalEpisodeId);
+        if (idx > 0) {
+          void st.playExternalMedia(
+            pb.externalGroup.id,
+            eps[idx - 1].id,
+            false
+          );
+        }
+        return;
+      }
+      if (pb.mode === "server") {
+        const idx = pb.episodeQueue.findIndex((e) => e.Id === pb.item.Id);
+        if (idx > 0) {
+          void st.playMedia(pb.episodeQueue[idx - 1], {
+            serverIdOverride: pb.serverId,
+            episodeQueue: pb.episodeQueue,
+            seasons: pb.seasons,
+          });
+        }
+      }
+    });
+
+    const unlistenOsStopProm = listen("os-media-stop", () => {
+      if (useAppStore.getState().activePlayback) {
+        void useAppStore.getState().closePlayback();
+      }
+    });
+
     return () => {
       void unlistenStateProm.then((fn) => fn());
       void unlistenHdrProm.then((fn) => fn());
@@ -173,6 +265,9 @@ export const App: React.FC = () => {
       void unlistenMenuSettingsProm.then((fn) => fn());
       void unlistenMenuPlayProm.then((fn) => fn());
       void unlistenMenuShotProm.then((fn) => fn());
+      void unlistenOsNextProm.then((fn) => fn());
+      void unlistenOsPrevProm.then((fn) => fn());
+      void unlistenOsStopProm.then((fn) => fn());
     };
   }, []);
 

@@ -1033,6 +1033,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       useMpvStore
         .getState()
         .primePlaybackSession(session.startPositionSec, session.durationSec);
+      const osTitle =
+        item.Type === "Episode" && item.IndexNumber != null
+          ? `S${String(item.ParentIndexNumber ?? 1).padStart(2, "0")}E${String(
+              item.IndexNumber
+            ).padStart(2, "0")} · ${item.Name}`
+          : item.Name;
+      const osArtist =
+        item.SeriesName ??
+        get().servers.find((s) => s.id === serverId)?.name ??
+        null;
+      void invoke("update_os_now_playing", {
+        title: osTitle,
+        artist: osArtist,
+        durationSec: session.durationSec,
+      }).catch(() => {});
       set({
         activePlayback: {
           mode: "server",
@@ -1295,6 +1310,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       useMpvStore
         .getState()
         .primePlaybackSession(launched.startPositionSec, 0);
+      void invoke("update_os_now_playing", {
+        title: cleanTitle,
+        artist: "本地视频文件",
+        durationSec: 0,
+      }).catch(() => {});
       set({
         localHistory: launched.localHistory,
         activePlayback: {
@@ -1540,6 +1560,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ++danmakuRequestSeq;
       document.documentElement.setAttribute("data-playing", "true");
       useMpvStore.getState().primePlaybackSession(0, 0);
+      void invoke("update_os_now_playing", {
+        title: channel.name,
+        artist: channel.epg?.nowTitle
+          ? `${channel.group} · ${channel.epg.nowTitle}`
+          : channel.group,
+        durationSec: 0,
+      }).catch(() => {});
       set({
         activePlayback: {
           mode: "live",
@@ -1817,6 +1844,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       useMpvStore
         .getState()
         .primePlaybackSession(launched.startPositionSec, episode.durationSec);
+      void invoke("update_os_now_playing", {
+        title: isTv ? `${episode.title} · ${episode.fileName}` : group.title,
+        artist: isTv ? group.title : group.sourceName,
+        durationSec: episode.durationSec,
+      }).catch(() => {});
       set({
         activePlayback: {
           mode: "external",
