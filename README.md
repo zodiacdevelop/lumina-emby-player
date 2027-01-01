@@ -30,7 +30,7 @@
 
 在 macOS 与 Apple TV 上，Infuse 提供了流畅的 Emby 免转码直连与 HDR 观影体验；而在 Windows 桌面端，基于浏览器内核的播放器受限于解码与色彩管线，传统播放器外挂脚本又往往难以兼顾海报墙浏览、`302` 网盘直链代理分流、原生 HDR 输出与字幕弹幕交互。
 
-**Lumina** 基于 **Cargo Workspace（纯 Rust `lumina-core` 核心库 + Tauri v2 桌面壳）+ React 19 + `libmpv`** 构建，针对 **Windows** 与 **macOS** 分别定制底层原生图形与系统管线，并将媒体协议、代理中继、弹幕、字幕、刮削与端到端加密云同步抽离为零 UI 依赖的 `crates/lumina-core`，为后续面向 **iOS / tvOS / Android / Android TV** 的原生客户端（UniFFI）奠定统一核心基础。
+**Lumina** 基于 **Cargo Workspace（纯 Rust `lumina-core` 核心库 + `lumina-ffi` Mozilla UniFFI 跨端桥接库 + Tauri v2 桌面壳）+ React 19 + `libmpv`** 构建，针对 **Windows** 与 **macOS** 分别定制底层原生图形与系统管线，并将媒体协议、代理中继、弹幕、字幕、刮削与端到端加密云同步抽离为零 UI 依赖的 `crates/lumina-core`，通过 `crates/lumina-ffi` 一键导出面向 **iOS / tvOS (Swift)** 与 **Android / Android TV (Kotlin)** 的原生类型安全绑定。
 
 ---
 
@@ -45,7 +45,7 @@
 | **HDR / 杜比视界直通** | 实时联动 `DXGI` (`IDXGIOutput6`) 与 `Win+Alt+B` 热切换，支持 HDR10 PQ 直通与 DoVi RPU 重塑 | 实时读取 `NSScreen` **Apple EDR (Liquid Retina XDR 1600 nits)** 头空余量，支持 XDR 原生直通与 SDR `libplacebo` 动态映射 |
 | **音频输出引擎** | **WASAPI** 低延迟音频管线 + HDMI 独占源码透传（TrueHD Atmos / DTS-HD MA / E-AC3） | **CoreAudio** AudioUnit 低延迟输出 + **Hog Mode** 独占采样率直通（适配外置 USB DAC / 功放） |
 | **系统安全与网络感知** | Windows **DPAPI** 会话级凭证加密 · 注册表系统代理实时感知 · `IFileOpenDialog` 原生面板 | **macOS 登录钥匙串 (Keychain)** 主密钥加密库 · `scutil --proxy` 实时感知 ClashX / Surge · 原生红绿灯标题栏与 `NSOpenPanel` 访达面板 |
-| **电源与触控交互** | `SetThreadExecutionState` 观影防息屏 · 鼠标侧键全局返回 · 无边框置顶画中画 (PiP) | `IOKit` 防息屏 · 红绿灯随 HUD 自动隐现 · 跨空间悬浮迷你画中画 (PiP) · 触控板双指调音 / 水平拖拽进度 / 捏合切画幅 · 原生顶栏 `NSMenu` 与 Finder 文件关联 |
+| **电源、媒体键与触控交互** | `SetThreadExecutionState` 观影防息屏 · **Windows SMTC 系统媒体控制卡片**与多媒体键盘切集 · 鼠标侧键全局返回 · 无边框置顶画中画 (PiP) | `IOKit` 防息屏 · **macOS 控制中心 Now Playing / 键盘媒体键 / AirPods 摘下暂停联动** · 跨空间悬浮迷你画中画 (PiP) · 触控板双指调音 / 水平拖拽进度 / 捏合切画幅 · 原生顶栏 `NSMenu` 与 Finder 文件关联 |
 
 ### Emby / Jellyfin 双协议直连、离线缓存与代理分流
 - **双服务端协议自适应**：原生支持 **Emby** 与 **Jellyfin** 服务端自动识别及双鉴权头兼容，100% 免转码直连（`DirectPlay`），支持同一影片多版本片源（如 `4K DoVi` / `1080p`）与多音轨即时切换，内置 `256 MB` 内存预读缓冲。
@@ -65,7 +65,7 @@
 ### 字幕、弹幕、超分着色器与追剧交互
 - **双语双字幕与 HDR 图形字幕压暗**：内置 `libass` 满帧渲染复杂 ASS / SSA 特效字幕，原生支持**主字幕 + 副字幕 (`secondary-sid`) 双语同显**（独立顶部/底部位置、ASS 定位覆盖与独立时间偏移）；支持在 HDR 直通模式下调节字幕峰值亮度（`80 ~ 300 nits`）及蓝光原盘 **PGS (`.sup`) 图形字幕灰阶柔化**；支持拖入本地字幕、服务端远程字幕、**OpenSubtitles REST API v1** 与 Assrt 在线搜索。
 - **内置超分滤镜、画面微调与自定义 `mpv.conf`**：内置免外链 **Anime4K（轻量 / 高质还原）**、**电影超分（AMD CAS）** 与 **影院去色带** GLSL 着色器预设并支持导入自定义 `.glsl`；播放页「音画与超分」抽屉支持亮度 / 对比度 / 饱和度 / Gamma / 锐度微调、音频偏移（`audio-delay`）与一键无损 PNG 截图（`S`）；设置页提供安全过滤黑名单保护的专家模式自定义 `mpv.conf`。
-- **端到端加密跨设备云同步 & 跨服聚合检索**：支持使用 **PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305** 本地口令加密后将服务器、线路、快捷键与历史同步至 **WebDAV / GitHub 私有 Gist / S3-R2**；`Ctrl/⌘ + K` 支持并发跨所有已连接服务器与外部挂载源聚合搜索；详情页支持可点击演职员作品、合集（BoxSet）与相似影片推荐；外部影库优先解析本地 Kodi/Emby `.nfo` 与本地 `poster.jpg`/`fanart.jpg`，支持多版本归组与手动「修正匹配 (Fix Match)」。
+- **端到端加密跨设备全量云同步 & 跨服聚合检索**：支持使用 **PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305** 本地口令加密后将**媒体服务器、多线路、IPTV 直播订阅源、WebDAV 外部挂载源、快捷键、跳片头规则与历史**全量同步至 **WebDAV / GitHub 私有 Gist / S3-R2**；`Ctrl/⌘ + K` 支持并发跨所有已连接服务器与外部挂载源聚合搜索；详情页支持可点击演职员作品、合集（BoxSet）与相似影片推荐；外部影库优先解析本地 Kodi/Emby `.nfo` 与本地 `poster.jpg`/`fanart.jpg`，支持多版本归组与手动「修正匹配 (Fix Match)」。
 - **下一集后台预缓冲 & Jellyfin Media Segments**：在剧集末尾自动预解析下一集 `PlaybackInfo` 并预热 302 CDN 连接实现秒切；原生兼容 Jellyfin 10.10+ **Media Segments API** 自动识别片头片尾区间。
 - **全场景进度条悬停画面预览与高帧率弹幕引擎**：完整兼容 Emby `.bif`、Jellyfin 网格雪碧图与 `libmpv` 离屏实时关键帧缩略图提取；接入弹弹 Play 弹幕库（元数据 + 前 `16 MB` 哈希精准匹配）；预挂载 `scaletempo` 滤镜实现长按 `→` 静默无顿挫倍速快进。
 
@@ -157,26 +157,31 @@ lumina-emby-player/
 ├── .github/workflows/
 │   └── build.yml               # Windows x64 + macOS arm64/x64 自动化 CI、公证钩子与统一发版
 ├── crates/
-│   └── lumina-core/            # 零 UI/Tauri 依赖的跨平台纯 Rust 核心库（面向桌面 + 未来 UniFFI 移动/TV 端）
+│   ├── lumina-core/            # 零 UI/Tauri 依赖的跨平台纯 Rust 核心库
+│   │   └── src/
+│   │       ├── traits.rs       # 平台抽象 Trait（CoreEventSink / CoreSpawner / SecretVault）
+│   │       ├── media_ext.rs    # 媒体扩展名与图片协议 URL 规范化
+│   │       ├── emby.rs         # Emby / Jellyfin 双协议客户端、Media Segments、演职员/合集/相似推荐
+│   │       ├── proxy.rs        # 系统代理感知、纯 SOCKS5 隧道桥接与 302 HTTP Range 流中继
+│   │       ├── sync.rs         # PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 端到端加密全量云同步
+│   │       ├── sources.rs      # WebDAV / 本地 / SMB 扫描、.nfo 解析、多版本归组与 TMDB / Fix Match
+│   │       ├── shaders.rs      # 内置 Anime4K / AMD CAS / 去色带 GLSL 着色器与计划解析
+│   │       ├── downloads.rs    # HTTP Range 断点续传离线队列与断网进度回写
+│   │       ├── iptv.rs         # M3U / TXT 聚合、IPv6 分流与 XMLTV EPG
+│   │       ├── danmaku.rs      # 弹弹 Play 16MB 哈希匹配与弹幕解析
+│   │       ├── subtitle.rs     # 远程字幕、OpenSubtitles 哈希与 Assrt 检索
+│   │       ├── trickplay.rs    # Emby .bif 与 Jellyfin 网格雪碧图解析
+│   │       ├── storage.rs      # 原子配置持久化与 DPAPI / ChaCha20-Poly1305 Keychain 密钥库
+│   │       └── fs_utils.rs     # 原子 JSON 写盘与磁盘缓存 LRU 淘汰
+│   └── lumina-ffi/             # Mozilla UniFFI 0.28 跨端桥接层（导出 iOS/tvOS Swift 与 Android/TV Kotlin）
 │       └── src/
-│           ├── traits.rs       # 平台抽象 Trait（CoreEventSink / CoreSpawner / SecretVault）
-│           ├── media_ext.rs    # 媒体扩展名与图片协议 URL 规范化
-│           ├── emby.rs         # Emby / Jellyfin 双协议客户端、Media Segments、演职员/合集/相似推荐
-│           ├── proxy.rs        # 系统代理感知、纯 SOCKS5 隧道桥接与 302 HTTP Range 流中继
-│           ├── sync.rs         # PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 端到端加密云同步
-│           ├── sources.rs      # WebDAV / 本地 / SMB 扫描、.nfo 解析、多版本归组与 TMDB / Fix Match
-│           ├── shaders.rs      # 内置 Anime4K / AMD CAS / 去色带 GLSL 着色器与计划解析
-│           ├── downloads.rs    # HTTP Range 断点续传离线队列与断网进度回写
-│           ├── iptv.rs         # M3U / TXT 聚合、IPv6 分流与 XMLTV EPG
-│           ├── danmaku.rs      # 弹弹 Play 16MB 哈希匹配与弹幕解析
-│           ├── subtitle.rs     # 远程字幕、OpenSubtitles 哈希与 Assrt 检索
-│           ├── trickplay.rs    # Emby .bif 与 Jellyfin 网格雪碧图解析
-│           ├── storage.rs      # 原子配置持久化与 DPAPI / Keychain 密钥封装
-│           └── fs_utils.rs     # 原子 JSON 写盘与磁盘缓存 LRU 淘汰
+│           ├── lib.rs          # LuminaCoreRuntime、FfiSecretVault 与异步 Tokio 运行时桥接
+│           └── bin/lumina-bindgen.rs # Swift / Kotlin 原生绑定代码生成 CLI
 ├── src/                        # 桌面端 React 19 + TypeScript + Tailwind CSS v4 界面层
 └── src-tauri/                  # 桌面端原生壳（Tauri v2 + Win32/macOS 合成器 + libmpv FFI）
     └── src/
         ├── compositor.rs       # Win32 DWM 与 macOS NSOpenGLView/CAMetalLayer 合成、跨空间 PiP 与 HDR/EDR 检测
+        ├── media_controls.rs   # macOS Now Playing / 媒体键 / AirPods 与 Windows SMTC 系统媒体控制中心
         ├── mpv.rs              # libmpv 动态 FFI、双字幕、着色器、色彩 EQ、无损截图与自定义 mpv.conf
         ├── thumbnailer.rs      # 基于 libmpv 离屏渲染的客户端实时关键帧缩略图引擎
         ├── protocol.rs         # embyimg:// 本地图片/安全目录海报/远程防 SSRF 缓存协议
@@ -210,6 +215,16 @@ lumina-emby-player/
    npm run tauri dev
    npm run tauri build
    ```
+
+### 生成移动端 / TV 端 UniFFI 原生绑定（iOS / tvOS Swift & Android / Android TV Kotlin）
+```bash
+# 编译 lumina-ffi 动态库并导出 Swift 绑定（供 iOS / iPadOS / tvOS XCFramework 使用）
+cargo build -p lumina-ffi --release
+cargo run -p lumina-ffi --bin lumina-bindgen -- generate --library target/release/liblumina_ffi.dylib --language swift --out-dir target/bindings/swift
+
+# 导出 Kotlin JNI 绑定（供 Android / Android TV Compose 客户端使用）
+cargo run -p lumina-ffi --bin lumina-bindgen -- generate --library target/release/liblumina_ffi.dylib --language kotlin --out-dir target/bindings/kotlin
+```
 
 ---
 

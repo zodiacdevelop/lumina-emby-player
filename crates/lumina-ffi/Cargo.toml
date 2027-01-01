@@ -1,0 +1,22 @@
+[package]
+name = "lumina-ffi"
+version = "0.3.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Mozilla UniFFI Swift (iOS/tvOS) & Kotlin (Android/Android TV) bindings for lumina-core"
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "lumina-bindgen"
+path = "src/bin/lumina-bindgen.rs"
+
+[dependencies]
+lumina-core = { path = "../lumina-core" }
+uniffi = { version = "0.28", features = ["tokio", "cli"] }
+thiserror = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.11", features = ["v4"] }
