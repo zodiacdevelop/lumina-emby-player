@@ -1,7 +1,9 @@
+use crate::iptv::{IptvManager, LiveSubscription};
 use crate::proxy::ProxyManager;
+use crate::sources::{ExternalSourceManager, SyncableExternalSource};
 use crate::storage::{
-    dpapi_encrypt, CloudSyncConfig, EmbyServerProfile, LocalPlaybackRecord, PlayerSettings,
-    SeriesSkipRule, StorageManager,
+    CloudSyncConfig, EmbyServerProfile, LocalPlaybackRecord, PlayerSettings, SeriesSkipRule,
+    StorageManager, VaultHandle,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
@@ -61,6 +63,12 @@ pub struct SyncSnapshotPayload {
     pub series_skip_rules: HashMap<String, SeriesSkipRule>,
     #[serde(default)]
     pub local_history: Vec<LocalPlaybackRecord>,
+    #[serde(default)]
+    pub iptv_subscriptions: Vec<LiveSubscription>,
+    #[serde(default)]
+    pub iptv_favorite_ids: Vec<String>,
+    #[serde(default)]
+    pub external_sources: Vec<SyncableExternalSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +78,10 @@ pub struct CloudSyncOutcome {
     pub updated_at_ms: u64,
     pub servers_merged: usize,
     pub history_merged: usize,
+    #[serde(default)]
+    pub iptv_merged: usize,
+    #[serde(default)]
+    pub sources_merged: usize,
     pub gist_id: Option<String>,
     pub message: String,
 }
@@ -77,11 +89,27 @@ pub struct CloudSyncOutcome {
 pub struct CloudSyncService {
     storage: Arc<StorageManager>,
     proxy: Arc<ProxyManager>,
+    iptv: Option<Arc<IptvManager>>,
+    sources: Option<Arc<ExternalSourceManager>>,
 }
 
 impl CloudSyncService {
     pub fn new(storage: Arc<StorageManager>, proxy: Arc<ProxyManager>) -> Arc<Self> {
-        Arc::new(Self { storage, proxy })
+        Self::with_managers(storage, proxy, None, None)
+    }
+
+    pub fn with_managers(
+        storage: Arc<StorageManager>,
+        proxy: Arc<ProxyManager>,
+        iptv: Option<Arc<IptvManager>>,
+        sources: Option<Arc<ExternalSourceManager>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            storage,
+            proxy,
+            iptv,
+            sources,
+        })
     }
 
     pub async fn push_snapshot(&self) -> Result<CloudSyncOutcome, String> {
@@ -118,8 +146,12 @@ impl CloudSyncService {
         {
             let mut st = self.storage.config.write();
             st.settings.cloud_sync.last_sync_ms = Some(now);
-            st.settings.cloud_sync.last_sync_status =
-                Some(format!("已加密上传 ({} 个服务器)", snapshot.servers.len()));
+            st.settings.cloud_sync.last_sync_status = Some(format!(
+                "已加密上传 ({} 服务器 / {} 直播源 / {} WebDAV)",
+                snapshot.servers.len(),
+                snapshot.iptv_subscriptions.len(),
+                snapshot.external_sources.len()
+            ));
             if let Some(ref gid) = returned_gist_id {
                 st.settings.cloud_sync.gist_id = Some(gid.clone());
             }
@@ -131,12 +163,15 @@ impl CloudSyncService {
             updated_at_ms: snapshot.updated_at_ms,
             servers_merged: snapshot.servers.len(),
             history_merged: snapshot.local_history.len(),
+            iptv_merged: snapshot.iptv_subscriptions.len(),
+            sources_merged: snapshot.external_sources.len(),
             gist_id: returned_gist_id,
             message: format!(
-                "已端到端加密上传至 {}（含 {} 个服务器与 {} 条本地记录）",
+                "已端到端加密上传至 {}（{} 个服务器、{} 个直播源、{} 个 WebDAV 源）",
                 provider_label(&cfg.provider),
                 snapshot.servers.len(),
-                snapshot.local_history.len()
+                snapshot.iptv_subscriptions.len(),
+                snapshot.external_sources.len()
             ),
         })
     }
@@ -161,14 +196,29 @@ impl CloudSyncService {
         let envelope: EncryptedSyncEnvelope = serde_json::from_str(&raw_json)
             .map_err(|e| format!("云端同步文件格式无效: {e}"))?;
         let remote = open_sync_snapshot(&envelope, passphrase)?;
+        let remote_iptv_subs = remote.iptv_subscriptions.clone();
+        let remote_iptv_favs = remote.iptv_favorite_ids.clone();
+        let remote_ext_sources = remote.external_sources.clone();
         let (servers_merged, history_merged) = self.merge_remote_snapshot(remote.clone())?;
+
+        let iptv_merged = if let Some(iptv) = &self.iptv {
+            iptv.merge_synced_iptv(remote_iptv_subs, remote_iptv_favs)
+                .await
+        } else {
+            0
+        };
+        let sources_merged = if let Some(sources) = &self.sources {
+            sources.merge_synced_sources(remote_ext_sources).await
+        } else {
+            0
+        };
 
         let now = now_ms();
         {
             let mut st = self.storage.config.write();
             st.settings.cloud_sync.last_sync_ms = Some(now);
             st.settings.cloud_sync.last_sync_status = Some(format!(
-                "已解密合并 ({servers_merged} 服务器 / {history_merged} 历史)"
+                "已解密合并 ({servers_merged} 服务器 / {iptv_merged} 直播源 / {sources_merged} 存储源)"
             ));
         }
         self.storage.save();
@@ -178,9 +228,11 @@ impl CloudSyncService {
             updated_at_ms: remote.updated_at_ms,
             servers_merged,
             history_merged,
+            iptv_merged,
+            sources_merged,
             gist_id: cfg.gist_id,
             message: format!(
-                "已解密并合并云端配置（共 {servers_merged} 个服务器、{history_merged} 条历史记录）"
+                "已解密并合并云端配置（{servers_merged} 个服务器、{iptv_merged} 个直播源、{sources_merged} 个存储源）"
             ),
         })
     }
@@ -189,7 +241,11 @@ impl CloudSyncService {
         let cfg = self.storage.config.read();
         let mut servers = Vec::with_capacity(cfg.servers.len());
         for s in &cfg.servers {
-            if let Ok(token) = s.access_token() {
+            let mut cloned = s.clone();
+            if cloned.vault_override.is_none() {
+                cloned.vault_override = Some(VaultHandle(self.storage.vault.clone()));
+            }
+            if let Ok(token) = cloned.access_token() {
                 servers.push(SyncableServerRecord {
                     id: s.id.clone(),
                     name: s.name.clone(),
@@ -210,8 +266,19 @@ impl CloudSyncService {
         portable_settings.cloud_sync.secret_token = None;
         portable_settings.cloud_sync.passphrase = None;
 
+        let (iptv_subscriptions, iptv_favorite_ids) = self
+            .iptv
+            .as_ref()
+            .map(|m| m.export_syncable_iptv())
+            .unwrap_or_default();
+        let external_sources = self
+            .sources
+            .as_ref()
+            .map(|m| m.export_syncable_sources())
+            .unwrap_or_default();
+
         SyncSnapshotPayload {
-            schema_version: 1,
+            schema_version: 2,
             updated_at_ms: now_ms(),
             source_device_id: cfg.device_id.clone(),
             servers,
@@ -219,6 +286,9 @@ impl CloudSyncService {
             settings: portable_settings,
             series_skip_rules: cfg.series_skip_rules.clone(),
             local_history: cfg.local_history.clone(),
+            iptv_subscriptions,
+            iptv_favorite_ids,
+            external_sources,
         }
     }
 
@@ -233,7 +303,7 @@ impl CloudSyncService {
         // so two devices that logged into the same Emby/Jellyfin server independently before enabling
         // sync merge cleanly without creating duplicate server entries or breaking local downloads.
         for rs in remote.servers {
-            let Ok(re_encrypted) = dpapi_encrypt(&rs.access_token) else {
+            let Ok(re_encrypted) = self.storage.seal_secret(&rs.access_token) else {
                 continue;
             };
             let profile = EmbyServerProfile {
@@ -247,6 +317,7 @@ impl CloudSyncService {
                 user_id: rs.user_id,
                 encrypted_token: re_encrypted,
                 identity: rs.identity,
+                vault_override: Some(VaultHandle(self.storage.vault.clone())),
             };
             if let Some(existing) = cfg
                 .servers
@@ -934,11 +1005,47 @@ mod tests {
             user_id: "u-123".to_string(),
             encrypted_token: "enc1".to_string(),
             identity: crate::storage::ClientIdentityConfig::default(),
+            vault_override: None,
         };
         let mut srv_mac = srv_win.clone();
         srv_mac.id = "uuid-mac".to_string();
         srv_mac.routes[0].url = "https://EMBY.example.com".to_string();
         assert!(is_same_logical_server(&srv_mac, &srv_win));
+
+        // Verify v2 snapshot carrying IPTV subscriptions + WebDAV external sources seals & opens intact
+        let snap_v2 = SyncSnapshotPayload {
+            schema_version: 2,
+            updated_at_ms: 1_735_700_000_000,
+            source_device_id: "dev-win".to_string(),
+            iptv_subscriptions: vec![LiveSubscription {
+                id: "iptv-1".to_string(),
+                name: "Global Live".to_string(),
+                kind: "url".to_string(),
+                source_url_or_path: "https://iptv.example.com/live.m3u".to_string(),
+                epg_url: Some("https://iptv.example.com/epg.xml".to_string()),
+                channel_count: 120,
+                updated_at_ms: 100,
+            }],
+            iptv_favorite_ids: vec!["ch-1".to_string()],
+            external_sources: vec![SyncableExternalSource {
+                id: "dav-1".to_string(),
+                name: "Home Alist WebDAV".to_string(),
+                kind: "webdav".to_string(),
+                endpoint: "https://alist.example.com/dav/Movies".to_string(),
+                username: Some("admin".to_string()),
+                password: Some("dav-secret-pw".to_string()),
+            }],
+            ..Default::default()
+        };
+        let env_v2 = seal_sync_snapshot(&snap_v2, "cross-device-pass").unwrap();
+        let dec_v2 = open_sync_snapshot(&env_v2, "cross-device-pass").unwrap();
+        assert_eq!(dec_v2.iptv_subscriptions.len(), 1);
+        assert_eq!(dec_v2.iptv_favorite_ids, vec!["ch-1".to_string()]);
+        assert_eq!(dec_v2.external_sources.len(), 1);
+        assert_eq!(
+            dec_v2.external_sources[0].password.as_deref(),
+            Some("dav-secret-pw")
+        );
     }
 
     #[test]

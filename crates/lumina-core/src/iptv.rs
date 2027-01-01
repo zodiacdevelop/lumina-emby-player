@@ -275,6 +275,94 @@ impl IptvManager {
         self.get_state_payload()
     }
 
+    /// Exports portable IPTV subscriptions (`url` & `emby_livetv`, excluding OS-local `file` paths)
+    /// and favorite channel IDs for E2E encrypted cross-device cloud sync.
+    pub fn export_syncable_iptv(&self) -> (Vec<LiveSubscription>, Vec<String>) {
+        let guard = self.state.read();
+        let subs = guard
+            .subscriptions
+            .iter()
+            .filter(|s| {
+                s.kind == "emby_livetv"
+                    || s.source_url_or_path.starts_with("http://")
+                    || s.source_url_or_path.starts_with("https://")
+            })
+            .cloned()
+            .collect();
+        (subs, guard.favorite_ids.clone())
+    }
+
+    /// Merges remote synced IPTV subscriptions and favorite channel IDs into local state.
+    pub async fn merge_synced_iptv(
+        &self,
+        incoming_subs: Vec<LiveSubscription>,
+        incoming_favs: Vec<String>,
+    ) -> usize {
+        let mut to_refresh: Vec<LiveSubscription> = Vec::new();
+        {
+            let mut guard = self.state.write();
+            for fav in incoming_favs {
+                if !fav.trim().is_empty() && !guard.favorite_ids.contains(&fav) {
+                    guard.favorite_ids.push(fav);
+                }
+            }
+            for rs in incoming_subs {
+                let is_portable = rs.kind == "emby_livetv"
+                    || rs.source_url_or_path.starts_with("http://")
+                    || rs.source_url_or_path.starts_with("https://");
+                if !is_portable {
+                    continue;
+                }
+                let norm_rs = rs
+                    .source_url_or_path
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                let existing = guard.subscriptions.iter_mut().find(|ls| {
+                    ls.id == rs.id
+                        || (ls.kind.eq_ignore_ascii_case(&rs.kind)
+                            && ls
+                                .source_url_or_path
+                                .trim()
+                                .trim_end_matches('/')
+                                .to_ascii_lowercase()
+                                == norm_rs)
+                });
+                if let Some(ex) = existing {
+                    ex.name = rs.name.clone();
+                    if ex.epg_url.is_none() && rs.epg_url.is_some() {
+                        ex.epg_url = rs.epg_url.clone();
+                    }
+                    if ex.channel_count == 0 {
+                        to_refresh.push(ex.clone());
+                    }
+                } else {
+                    let mut placeholder = rs.clone();
+                    placeholder.channel_count = 0;
+                    guard.subscriptions.push(placeholder);
+                    to_refresh.push(rs);
+                }
+            }
+        }
+        self.persist();
+
+        for sub in to_refresh {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                self.add_or_refresh_subscription(
+                    Some(sub.id),
+                    sub.name,
+                    sub.kind,
+                    sub.source_url_or_path,
+                    sub.epg_url,
+                ),
+            )
+            .await;
+        }
+
+        self.state.read().subscriptions.len()
+    }
+
     pub async fn refresh_all_epg(&self) -> LiveTvStatePayload {
         let epg_urls: Vec<String> = self
             .state

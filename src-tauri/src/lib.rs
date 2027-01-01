@@ -52,8 +52,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use storage::{
-    dpapi_encrypt, ClientIdentityConfig, EmbyServerProfile, LocalPlaybackRecord, PlayerSettings,
-    PublicServerProfile, SeriesSkipRule, ServerRoute, StorageManager,
+    ClientIdentityConfig, EmbyServerProfile, LocalPlaybackRecord, PlayerSettings,
+    PublicServerProfile, SeriesSkipRule, ServerRoute, StorageManager, VaultHandle,
 };
 use subtitle::{OnlineSubtitleCandidate, SubtitleService};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -531,7 +531,7 @@ async fn login_emby_server(
         )
         .await?;
 
-    let encrypted_token = dpapi_encrypt(&auth.access_token)?;
+    let encrypted_token = state.storage.seal_secret(&auth.access_token)?;
     let primary_route_id = Uuid::new_v4().to_string();
 
     let mut routes = vec![ServerRoute {
@@ -581,6 +581,7 @@ async fn login_emby_server(
         user_id: auth.user_id,
         encrypted_token,
         identity: payload.identity,
+        vault_override: Some(VaultHandle(state.storage.vault.clone())),
     };
 
     let pub_profile = PublicServerProfile::from(&server_profile);
@@ -2627,7 +2628,12 @@ pub fn run() {
             );
             let iptv = IptvManager::new(storage.clone(), proxy.clone(), emby.clone());
             let sources = ExternalSourceManager::new(storage.clone(), proxy.clone());
-            let sync = CloudSyncService::new(storage.clone(), proxy.clone());
+            let sync = CloudSyncService::with_managers(
+                storage.clone(),
+                proxy.clone(),
+                Some(iptv.clone()),
+                Some(sources.clone()),
+            );
             let updater = UpdaterService::new(proxy.clone());
 
             // Install rich native macOS Application / File / Edit / Playback / Window Menu Bar

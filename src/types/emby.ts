@@ -62,6 +62,8 @@ export interface CloudSyncOutcome {
   updatedAtMs: number;
   serversMerged: number;
   historyMerged: number;
+  iptvMerged?: number;
+  sourcesMerged?: number;
   gistId?: string | null;
   message: string;
 }
