@@ -314,14 +314,24 @@ fn default_true_flag() -> bool {
 pub struct ContentFilterSaveResult {
     pub settings: PlayerSettings,
     pub has_pin: bool,
+    pub local_history: Vec<LocalPlaybackRecord>,
+    pub downloads: Vec<DownloadTask>,
 }
 
 #[tauri::command]
 fn get_bootstrap_state(state: State<'_, AppState>) -> BootstrapPayload {
-    let cfg = state.storage.config.read();
-    let servers = cfg.servers.iter().map(PublicServerProfile::from).collect();
-    let content_filter_has_pin = cfg.settings.content_filter.has_pin();
-    let clean_settings = sanitize_settings_for_frontend(cfg.settings.clone());
+    let (servers, active_server_id, content_filter_has_pin, clean_settings, series_skip_rules) = {
+        let cfg = state.storage.config.read();
+        (
+            cfg.servers.iter().map(PublicServerProfile::from).collect(),
+            cfg.active_server_id.clone(),
+            cfg.settings.content_filter.has_pin(),
+            sanitize_settings_for_frontend(cfg.settings.clone()),
+            cfg.series_skip_rules.clone(),
+        )
+    };
+    let local_history = state.storage.visible_local_history();
+    let downloads = state.downloads.list_tasks();
     let mpv_st = state.mpv.state.lock();
 
     let mut startup_video_path = None;
@@ -338,13 +348,13 @@ fn get_bootstrap_state(state: State<'_, AppState>) -> BootstrapPayload {
 
     BootstrapPayload {
         servers,
-        active_server_id: cfg.active_server_id.clone(),
+        active_server_id,
         settings: clean_settings,
         content_filter_has_pin,
         proxy_status: state.proxy.current_status(),
-        series_skip_rules: cfg.series_skip_rules.clone(),
-        local_history: cfg.local_history.clone(),
-        downloads: state.downloads.list_tasks(),
+        series_skip_rules,
+        local_history,
+        downloads,
         pending_sync_count: state.downloads.pending_sync_count(),
         startup_video_path,
         mpv_available: mpv_st.available,
@@ -644,6 +654,8 @@ fn save_content_filter_settings(
     Ok(ContentFilterSaveResult {
         settings: clean_settings,
         has_pin,
+        local_history: state.storage.visible_local_history(),
+        downloads: state.downloads.list_tasks(),
     })
 }
 

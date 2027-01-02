@@ -55,6 +55,7 @@ data class AndroidPlaybackTicket(
     val introEndSec: Double?,
     val creditsStartSec: Double?,
     val danmakuQuery: FfiDanmakuMatchQuery?,
+    val httpHeaders: Map<String, String> = emptyMap(),
     val origin: PlaybackOrigin
 )
 
@@ -73,6 +74,8 @@ data class LuminaUiState(
     val selectedLibraryId: String? = null,
     val libraryItems: List<FfiMediaCard> = emptyList(),
     val libraryTotalCount: UInt = 0u,
+    val libraryNextStartIndex: UInt = 0u,
+    val libraryHasMore: Boolean = false,
     val isLoadingLibrary: Boolean = false,
     val isLoadingMoreLibrary: Boolean = false,
     val favoritesOnly: Boolean = false,
@@ -227,7 +230,15 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
         if (next != null) {
             loadHomeDashboard(next)
         } else {
-            _uiState.update { it.copy(dashboard = null, libraryItems = emptyList()) }
+            _uiState.update {
+                it.copy(
+                    dashboard = null,
+                    libraryItems = emptyList(),
+                    libraryTotalCount = 0u,
+                    libraryNextStartIndex = 0u,
+                    libraryHasMore = false
+                )
+            }
         }
     }
 
@@ -291,7 +302,14 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                 if (defaultLibId != null) {
                     loadLibraryItems(defaultLibId, _uiState.value.favoritesOnly)
                 } else {
-                    _uiState.update { it.copy(libraryItems = emptyList(), libraryTotalCount = 0u) }
+                    _uiState.update {
+                        it.copy(
+                            libraryItems = emptyList(),
+                            libraryTotalCount = 0u,
+                            libraryNextStartIndex = 0u,
+                            libraryHasMore = false
+                        )
+                    }
                 }
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoadingDashboard = false) }
@@ -333,6 +351,8 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                     it.copy(
                         libraryItems = paged.items,
                         libraryTotalCount = paged.totalCount,
+                        libraryNextStartIndex = paged.nextStartIndex,
+                        libraryHasMore = paged.hasMore,
                         isLoadingLibrary = false
                     )
                 }
@@ -349,7 +369,7 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
         val sid = snapshot.activeServerId ?: return
         if (snapshot.isLoadingLibrary ||
             snapshot.isLoadingMoreLibrary ||
-            snapshot.libraryItems.size.toUInt() >= snapshot.libraryTotalCount
+            !snapshot.libraryHasMore
         ) {
             return
         }
@@ -368,15 +388,17 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                             isPlayed = null,
                             sortBy = "DateCreated,SortName",
                             sortOrder = "Descending",
-                            startIndex = snapshot.libraryItems.size.toUInt(),
+                            startIndex = snapshot.libraryNextStartIndex,
                             limit = 120u
                         )
                     )
                 }
                 _uiState.update { curr ->
+                    val hasMore = paged.hasMore && paged.items.isNotEmpty()
                     if (paged.items.isEmpty()) {
                         curr.copy(
-                            libraryTotalCount = curr.libraryItems.size.toUInt(),
+                            libraryNextStartIndex = paged.nextStartIndex,
+                            libraryHasMore = false,
                             isLoadingMoreLibrary = false
                         )
                     } else {
@@ -385,7 +407,9 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                         val merged = curr.libraryItems + appended
                         curr.copy(
                             libraryItems = merged,
-                            libraryTotalCount = if (appended.isEmpty()) merged.size.toUInt() else paged.totalCount,
+                            libraryTotalCount = paged.totalCount,
+                            libraryNextStartIndex = paged.nextStartIndex,
+                            libraryHasMore = hasMore,
                             isLoadingMoreLibrary = false
                         )
                     }
@@ -439,6 +463,12 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                     fileName = stream.fileName,
                     fileSize = stream.fileSize
                 )
+                val headers = buildMap {
+                    val ua = stream.userAgent.trim()
+                    if (!uri.startsWith("file:") && ua.isNotEmpty()) {
+                        put("User-Agent", ua)
+                    }
+                }
                 _uiState.update {
                     it.copy(
                         activePlayback = AndroidPlaybackTicket(
@@ -452,6 +482,7 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                             introEndSec = stream.introEndSec,
                             creditsStartSec = stream.creditsStartSec,
                             danmakuQuery = dmQuery,
+                            httpHeaders = headers,
                             origin = PlaybackOrigin.EmbyServer(stream)
                         )
                     )
@@ -503,6 +534,10 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
     }
 
     fun launchLiveChannel(ch: FfiLiveChannelItem) {
+        val headers = buildMap {
+            ch.userAgent?.trim()?.takeIf { it.isNotEmpty() }?.let { put("User-Agent", it) }
+            ch.referrer?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Referer", it) }
+        }
         _uiState.update {
             it.copy(
                 activePlayback = AndroidPlaybackTicket(
@@ -516,6 +551,7 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                     introEndSec = null,
                     creditsStartSec = null,
                     danmakuQuery = null,
+                    httpHeaders = headers,
                     origin = PlaybackOrigin.LiveTv(ch.name, ch.backupStreamUrls)
                 )
             )

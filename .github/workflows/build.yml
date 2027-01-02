@@ -92,7 +92,7 @@ jobs:
 
       - name: Run Rust Clippy lints & unit tests
         run: |
-          cargo clippy --workspace --lib -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --lib
 
       - name: Build Tauri application & NSIS installer
@@ -205,7 +205,7 @@ jobs:
 
       - name: Run Rust Clippy lints & unit tests on macOS
         run: |
-          cargo clippy --workspace --lib -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --lib
 
       - name: Build Tauri macOS .app bundle

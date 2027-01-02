@@ -83,6 +83,8 @@ export interface ContentFilterUpdatePayload extends ContentFilterConfig {
 export interface ContentFilterSaveResult {
   settings: PlayerSettings;
   hasPin: boolean;
+  localHistory: LocalPlaybackRecord[];
+  downloads: DownloadTask[];
 }
 
 export interface CloudSyncOutcome {
@@ -478,6 +480,7 @@ export interface EmbyMediaItem {
 export interface EmbyItemsEnvelope {
   Items: EmbyMediaItem[];
   TotalRecordCount: number;
+  NextStartIndex?: number | null;
 }
 
 export interface HomeSectionRow {

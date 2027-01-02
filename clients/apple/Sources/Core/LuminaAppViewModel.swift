@@ -19,6 +19,7 @@ struct ActivePlaybackTicket: Identifiable {
     let introEndSec: Double?
     let creditsStartSec: Double?
     let danmakuQuery: FfiDanmakuMatchQuery?
+    let httpHeaders: [String: String]
     let sourceKind: SourceKind
 }
 
@@ -37,8 +38,10 @@ final class LuminaAppViewModel: ObservableObject {
     @Published var selectedLibraryId: String?
     @Published var libraryItems: [FfiMediaCard] = []
     @Published var libraryTotalCount: UInt32 = 0
+    @Published var libraryHasMore = false
     @Published var isLoadingLibrary = false
     @Published var isLoadingMoreLibrary = false
+    private var libraryNextStartIndex: UInt32 = 0
     private var currentLibraryGenre: String?
     private var currentLibraryFavoritesOnly = false
 
@@ -172,6 +175,9 @@ final class LuminaAppViewModel: ObservableObject {
         } else {
             dashboard = nil
             libraryItems = []
+            libraryTotalCount = 0
+            libraryHasMore = false
+            libraryNextStartIndex = 0
         }
     }
 
@@ -227,6 +233,8 @@ final class LuminaAppViewModel: ObservableObject {
             } else {
                 libraryItems = []
                 libraryTotalCount = 0
+                libraryHasMore = false
+                libraryNextStartIndex = 0
             }
         } catch {
             errorMessage = "加载首页失败：\(describeError(error))"
@@ -258,6 +266,8 @@ final class LuminaAppViewModel: ObservableObject {
             )
             libraryItems = paged.items
             libraryTotalCount = paged.totalCount
+            libraryNextStartIndex = paged.nextStartIndex
+            libraryHasMore = paged.hasMore
         } catch {
             errorMessage = "加载媒体库失败：\(describeError(error))"
         }
@@ -268,7 +278,7 @@ final class LuminaAppViewModel: ObservableObject {
               let sid = activeServerId,
               !isLoadingLibrary,
               !isLoadingMoreLibrary,
-              UInt32(libraryItems.count) < libraryTotalCount
+              libraryHasMore
         else { return }
 
         isLoadingMoreLibrary = true
@@ -285,17 +295,17 @@ final class LuminaAppViewModel: ObservableObject {
                     isPlayed: nil,
                     sortBy: "DateCreated,SortName",
                     sortOrder: "Descending",
-                    startIndex: UInt32(libraryItems.count),
+                    startIndex: libraryNextStartIndex,
                     limit: 120
                 )
             )
-            if paged.items.isEmpty {
-                libraryTotalCount = UInt32(libraryItems.count)
-            } else {
+            libraryNextStartIndex = paged.nextStartIndex
+            libraryHasMore = paged.hasMore && !paged.items.isEmpty
+            if !paged.items.isEmpty {
                 let existingIds = Set(libraryItems.map(\.id))
                 let appended = paged.items.filter { !existingIds.contains($0.id) }
                 libraryItems.append(contentsOf: appended)
-                libraryTotalCount = appended.isEmpty ? UInt32(libraryItems.count) : paged.totalCount
+                libraryTotalCount = paged.totalCount
             }
         } catch {
             errorMessage = "加载更多影片失败：\(describeError(error))"
@@ -355,6 +365,12 @@ final class LuminaAppViewModel: ObservableObject {
                 fileSize: stream.fileSize
             )
 
+            var headers: [String: String] = [:]
+            let cleanUA = stream.userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !playURL.isFileURL && !cleanUA.isEmpty {
+                headers["User-Agent"] = cleanUA
+            }
+
             activePlayback = ActivePlaybackTicket(
                 title: stream.title,
                 subtitle: stream.subtitle,
@@ -366,6 +382,7 @@ final class LuminaAppViewModel: ObservableObject {
                 introEndSec: stream.introEndSec,
                 creditsStartSec: stream.creditsStartSec,
                 danmakuQuery: dmQuery,
+                httpHeaders: headers,
                 sourceKind: .embyServer(stream)
             )
         } catch {
@@ -406,6 +423,7 @@ final class LuminaAppViewModel: ObservableObject {
                 introEndSec: nil,
                 creditsStartSec: nil,
                 danmakuQuery: dmQuery,
+                httpHeaders: [:],
                 sourceKind: .externalWebDav(resolved)
             )
         } catch {
@@ -418,6 +436,13 @@ final class LuminaAppViewModel: ObservableObject {
             errorMessage = "无效的直播流地址"
             return
         }
+        var headers: [String: String] = [:]
+        if let ua = ch.userAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            headers["User-Agent"] = ua
+        }
+        if let ref = ch.referrer?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
+            headers["Referer"] = ref
+        }
         activePlayback = ActivePlaybackTicket(
             title: ch.name,
             subtitle: ch.nowTitle ?? ch.group,
@@ -429,6 +454,7 @@ final class LuminaAppViewModel: ObservableObject {
             introEndSec: nil,
             creditsStartSec: nil,
             danmakuQuery: nil,
+            httpHeaders: headers,
             sourceKind: .liveTv(
                 channelName: ch.name,
                 groupName: ch.group,

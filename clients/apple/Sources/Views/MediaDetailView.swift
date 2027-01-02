@@ -136,19 +136,23 @@ struct MediaDetailView: View {
                                 }
                                 .buttonStyle(.plain)
                                 #endif
-                            } else if let firstEp = seasonsBundle?.episodes.first {
+                            } else if let targetEp = preferredSeriesEpisode {
                                 Button {
                                     Task {
                                         await vm.launchEmbyPlayback(
                                             serverId: serverId,
-                                            itemId: firstEp.id,
+                                            itemId: targetEp.id,
                                             resumePosition: true,
-                                            seasonNumber: firstEp.seasonNumber,
-                                            episodeNumber: firstEp.episodeNumber
+                                            seasonNumber: targetEp.seasonNumber,
+                                            episodeNumber: targetEp.episodeNumber
                                         )
                                     }
                                 } label: {
-                                    Label("播放第 \(firstEp.episodeNumber ?? 1) 集", systemImage: "play.fill")
+                                    let epNum = targetEp.episodeNumber ?? 1
+                                    let ctaLabel = targetEp.positionSec > 15
+                                        ? "续播第 \(epNum) 集 (\(formatDuration(targetEp.positionSec)))"
+                                        : "播放第 \(epNum) 集"
+                                    Label(ctaLabel, systemImage: "play.fill")
                                         .font(.callout.bold())
                                         .padding(.horizontal, 20)
                                         .padding(.vertical, 12)
@@ -345,6 +349,13 @@ struct MediaDetailView: View {
         .task(id: itemId) {
             await loadFullDetail()
         }
+    }
+
+    private var preferredSeriesEpisode: FfiMediaCard? {
+        guard let eps = seasonsBundle?.episodes, !eps.isEmpty else { return nil }
+        return eps.first(where: { $0.positionSec > 15 })
+            ?? eps.first(where: { !$0.isPlayed })
+            ?? eps.first
     }
 
     private var headerHeight: CGFloat {

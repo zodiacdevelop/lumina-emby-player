@@ -66,6 +66,12 @@ export const HomePage: React.FC = () => {
   }, [activeServerId]);
 
   useEffect(() => {
+    if (heroIdx >= heroItems.length && heroItems.length > 0) {
+      setHeroIdx(0);
+    }
+  }, [heroItems.length, heroIdx]);
+
+  useEffect(() => {
     if (!activeServerId) return;
     const mainEl = rootRef.current?.closest("main");
     if (!mainEl) return;
@@ -182,7 +188,8 @@ export const HomePage: React.FC = () => {
     );
   }
 
-  const activeHero = heroItems[heroIdx] ?? heroItems[0];
+  const safeHeroIdx = heroIdx < heroItems.length ? heroIdx : 0;
+  const activeHero = heroItems[safeHeroIdx] ?? heroItems[0];
   const heroBackdrop = activeHero
     ? resolveBackdropUrl(activeServerId, activeHero, 1920)
     : null;
@@ -301,7 +308,7 @@ export const HomePage: React.FC = () => {
                       type="button"
                       onClick={() => setHeroIdx(i)}
                       className={`h-1.5 rounded-full transition-all ${
-                        i === heroIdx
+                        i === safeHeroIdx
                           ? "w-5 bg-white"
                           : "w-1.5 bg-white/30 hover:bg-white/55"
                       }`}

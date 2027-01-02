@@ -146,7 +146,18 @@ impl DownloadManager {
     }
 
     pub fn list_tasks(&self) -> Vec<DownloadTask> {
-        self.state.read().tasks.clone()
+        let filter = self.storage.config.read().settings.content_filter.clone();
+        let tasks = self.state.read().tasks.clone();
+        if !filter.enabled {
+            return tasks;
+        }
+        tasks
+            .into_iter()
+            .filter(|t| {
+                !filter.is_emby_item_hidden(&t.item_snapshot)
+                    && !filter.is_text_blocked(&t.title)
+            })
+            .collect()
     }
 
     pub fn pending_sync_count(&self) -> usize {
@@ -159,6 +170,7 @@ impl DownloadManager {
         item_id: &str,
         media_source_id: Option<&str>,
     ) -> Option<DownloadTask> {
+        let filter = self.storage.config.read().settings.content_filter.clone();
         let guard = self.state.read();
         guard
             .tasks
@@ -170,6 +182,9 @@ impl DownloadManager {
                     && media_source_id
                         .filter(|m| !m.is_empty())
                         .is_none_or(|m| t.media_source_id == m)
+                    && (!filter.enabled
+                        || (!filter.is_emby_item_hidden(&t.item_snapshot)
+                            && !filter.is_text_blocked(&t.title)))
                     && PathBuf::from(&t.local_file_path).exists()
             })
             .cloned()

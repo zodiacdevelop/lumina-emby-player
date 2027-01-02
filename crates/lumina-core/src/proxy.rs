@@ -1,4 +1,5 @@
 use crate::traits::{spawn_core, CoreSpawner};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::StreamExt;
 use parking_lot::RwLock;
 use reqwest::header::{
@@ -10,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 const MAX_STREAM_SESSIONS: usize = 64;
@@ -110,11 +112,20 @@ pub struct ProxyManager {
     sys_cache: Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>>,
     sys_refreshing: Arc<AtomicBool>,
     socks_target: Arc<RwLock<Option<Socks5Upstream>>>,
-    socks_bridge_port: u16,
+    socks_bridge_url: String,
     api_client: Client,
     raw_stream_client: Client,
     sessions: Arc<RwLock<LruSessionTable>>,
     local_port: u16,
+    is_shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+}
+
+impl Drop for ProxyManager {
+    fn drop(&mut self) {
+        self.is_shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.notify_waiters();
+    }
 }
 
 impl ProxyManager {
@@ -133,7 +144,7 @@ impl ProxyManager {
         let sys_refreshing = Arc::new(AtomicBool::new(false));
         let socks_target: Arc<RwLock<Option<Socks5Upstream>>> = Arc::new(RwLock::new(None));
 
-        // Bind local HTTP-to-SOCKS5 protocol bridge so both reqwest AND libmpv work natively with pure socks5:// servers!
+        // Bind local HTTP-to-SOCKS5 protocol bridge guarded by a per-instance random Proxy-Authorization secret!
         let socks_std_listener = std::net::TcpListener::bind("127.0.0.1:0")
             .expect("Failed to bind 127.0.0.1 SOCKS5 bridge");
         let _ = socks_std_listener.set_nonblocking(true);
@@ -141,13 +152,20 @@ impl ProxyManager {
             .local_addr()
             .map(|a| a.port())
             .unwrap_or(0);
+        let bridge_secret = Uuid::new_v4().simple().to_string();
+        let expected_proxy_auth = Arc::new(format!(
+            "Basic {}",
+            BASE64.encode(format!("lumina:{bridge_secret}"))
+        ));
+        let socks_bridge_url =
+            format!("http://lumina:{bridge_secret}@127.0.0.1:{socks_bridge_port}");
 
         let api_proxy = build_dynamic_reqwest_proxy(
             config.clone(),
             sys_cache.clone(),
             sys_refreshing.clone(),
             socks_target.clone(),
-            socks_bridge_port,
+            socks_bridge_url.clone(),
         );
         let api_client = Client::builder()
             .timeout(Duration::from_secs(22))
@@ -162,7 +180,7 @@ impl ProxyManager {
             sys_cache.clone(),
             sys_refreshing.clone(),
             socks_target.clone(),
-            socks_bridge_port,
+            socks_bridge_url.clone(),
         );
         let raw_stream_client = Client::builder()
             .connect_timeout(Duration::from_secs(12))
@@ -178,29 +196,46 @@ impl ProxyManager {
             .expect("Failed to bind 127.0.0.1 stream relay");
         let _ = std_listener.set_nonblocking(true);
         let local_port = std_listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let is_shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
 
         let mgr = Arc::new(Self {
             config,
             sys_cache,
             sys_refreshing,
             socks_target: socks_target.clone(),
-            socks_bridge_port,
+            socks_bridge_url,
             api_client,
             raw_stream_client,
             sessions,
             local_port,
+            is_shutdown: is_shutdown.clone(),
+            shutdown: shutdown.clone(),
         });
 
-        let mgr_clone = mgr.clone();
+        // Hold Weak<ProxyManager> in the background stream relay so dropping the external Arc<ProxyManager>
+        // immediately runs `Drop` and shuts down both loopback listeners cleanly.
+        let mgr_weak = Arc::downgrade(&mgr);
+        let relay_shutdown = shutdown.clone();
+        let relay_flag = is_shutdown.clone();
         spawn_core(&spawner, async move {
             if let Ok(listener) = TcpListener::from_std(std_listener) {
-                run_local_stream_relay(listener, mgr_clone).await;
+                run_local_stream_relay(listener, mgr_weak, relay_flag, relay_shutdown).await;
             }
         });
 
+        let bridge_shutdown = shutdown;
+        let bridge_flag = is_shutdown;
         spawn_core(&spawner, async move {
             if let Ok(listener) = TcpListener::from_std(socks_std_listener) {
-                run_http_to_socks5_bridge(listener, socks_target).await;
+                run_http_to_socks5_bridge(
+                    listener,
+                    socks_target,
+                    expected_proxy_auth,
+                    bridge_flag,
+                    bridge_shutdown,
+                )
+                .await;
             }
         });
 
@@ -259,10 +294,7 @@ impl ProxyManager {
                 Some(socks_up) => {
                     let disp = socks_up.display_url.clone();
                     *self.socks_target.write() = Some(socks_up);
-                    (
-                        Some(format!("http://127.0.0.1:{}", self.socks_bridge_port)),
-                        Some(disp),
-                    )
+                    (Some(self.socks_bridge_url.clone()), Some(disp))
                 }
                 None => (Some(raw.clone()), Some(raw)),
             },
@@ -395,7 +427,7 @@ fn build_dynamic_reqwest_proxy(
     sys_cache: Arc<RwLock<Option<(Instant, SystemProxySnapshot)>>>,
     sys_refreshing: Arc<AtomicBool>,
     socks_target: Arc<RwLock<Option<Socks5Upstream>>>,
-    socks_bridge_port: u16,
+    socks_bridge_url: String,
 ) -> Proxy {
     Proxy::custom(move |target_url: &Url| -> Option<String> {
         let host = target_url.host_str()?;
@@ -427,7 +459,7 @@ fn build_dynamic_reqwest_proxy(
 
         if let Some(socks_up) = parse_socks5_upstream(&selected) {
             *socks_target.write() = Some(socks_up);
-            Some(format!("http://127.0.0.1:{socks_bridge_port}"))
+            Some(socks_bridge_url.clone())
         } else {
             Some(selected)
         }
@@ -781,48 +813,112 @@ fn matches_ip_cidr(host_ip: IpAddr, cidr_pat: &str) -> bool {
 async fn run_http_to_socks5_bridge(
     listener: TcpListener,
     socks_target: Arc<RwLock<Option<Socks5Upstream>>>,
+    expected_proxy_auth: Arc<String>,
+    is_shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
 ) {
     loop {
-        let Ok((mut client_sock, _)) = listener.accept().await else {
+        if is_shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let accept_res = tokio::select! {
+            _ = shutdown.notified() => break,
+            res = listener.accept() => res,
+        };
+        let Ok((mut client_sock, _)) = accept_res else {
+            if is_shutdown.load(Ordering::Relaxed) {
+                break;
+            }
             continue;
         };
         let _ = client_sock.set_nodelay(true);
         let upstream_opt = socks_target.read().clone();
-        let Some(upstream) = upstream_opt else {
-            continue;
-        };
+        let auth_cl = expected_proxy_auth.clone();
         tokio::spawn(async move {
-            let _ = handle_socks5_bridge_client(&mut client_sock, &upstream).await;
+            let _ = handle_socks5_bridge_client(&mut client_sock, upstream_opt.as_ref(), &auth_cl)
+                .await;
         });
     }
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn handle_socks5_bridge_client(
     client_sock: &mut TcpStream,
-    upstream: &Socks5Upstream,
+    upstream: Option<&Socks5Upstream>,
+    expected_proxy_auth: &str,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 8192];
     let mut filled = 0usize;
-    let header_end = loop {
-        if filled >= buf.len() {
-            return Err("Proxy header too large".to_string());
+    let header_end = match tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if filled >= buf.len() {
+                return Err("Proxy header too large".to_string());
+            }
+            let n = client_sock
+                .read(&mut buf[filled..])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(0usize);
+            }
+            filled += n;
+            if let Some(idx) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(idx + 4);
+            }
         }
-        let n = client_sock
-            .read(&mut buf[filled..])
-            .await
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
+    })
+    .await
+    {
+        Ok(Ok(0)) => return Ok(()),
+        Ok(Ok(end)) => end,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            let _ = client_sock
+                .write_all(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n")
+                .await;
             return Ok(());
-        }
-        filled += n;
-        if let Some(idx) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
-            break idx + 4;
         }
     };
 
     let head_str = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = head_str.lines();
     let first_line = lines.next().unwrap_or("");
+    let header_lines: Vec<&str> = lines.collect();
+
+    let is_authorized = header_lines.iter().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("proxy-authorization")
+                && constant_time_eq(v.trim(), expected_proxy_auth)
+        })
+    });
+    if !is_authorized {
+        let _ = client_sock
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Lumina\"\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+
+    let Some(upstream) = upstream else {
+        let _ = client_sock
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
+    };
+
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
@@ -854,12 +950,14 @@ async fn handle_socks5_bridge_client(
             None => parsed_url.path().to_string(),
         };
         let mut rewritten = format!("{method} {path_and_q} {version}\r\n");
-        for line in lines {
+        for line in header_lines {
             if line.is_empty() {
                 continue;
             }
             let lower_line = line.to_ascii_lowercase();
-            if lower_line.starts_with("proxy-connection:") || lower_line.starts_with("connection:")
+            if lower_line.starts_with("proxy-connection:")
+                || lower_line.starts_with("proxy-authorization:")
+                || lower_line.starts_with("connection:")
             {
                 continue;
             }
@@ -1024,13 +1122,30 @@ async fn dial_socks5_tunnel(
 // Local Zero-Copy HTTP Range Stream Relay
 // ============================================================================
 
-async fn run_local_stream_relay(listener: TcpListener, mgr: Arc<ProxyManager>) {
+async fn run_local_stream_relay(
+    listener: TcpListener,
+    mgr_weak: Weak<ProxyManager>,
+    is_shutdown: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+) {
     loop {
-        let Ok((mut socket, _)) = listener.accept().await else {
+        if is_shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let accept_res = tokio::select! {
+            _ = shutdown.notified() => break,
+            res = listener.accept() => res,
+        };
+        let Ok((mut socket, _)) = accept_res else {
+            if is_shutdown.load(Ordering::Relaxed) {
+                break;
+            }
             continue;
         };
+        let Some(mgr_cl) = mgr_weak.upgrade() else {
+            break;
+        };
         let _ = socket.set_nodelay(true);
-        let mgr_cl = mgr.clone();
         tokio::spawn(async move {
             let _ = handle_stream_socket(&mut socket, &mgr_cl).await;
         });
@@ -1041,20 +1156,35 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
     let mut buf = vec![0u8; 8192];
     let mut filled = 0usize;
 
-    loop {
-        if filled >= buf.len() {
-            break;
+    let read_ok = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if filled >= buf.len() {
+                return Ok::<bool, String>(true);
+            }
+            let n = socket
+                .read(&mut buf[filled..])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(false);
+            }
+            filled += n;
+            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(true);
+            }
         }
-        let n = socket
-            .read(&mut buf[filled..])
-            .await
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
+    })
+    .await;
+
+    match read_ok {
+        Ok(Ok(false)) => return Ok(()),
+        Ok(Ok(true)) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            let _ = socket
+                .write_all(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n")
+                .await;
             return Ok(());
-        }
-        filled += n;
-        if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
         }
     }
 
@@ -1369,5 +1499,52 @@ mod tests {
             snap_socks.proxy_url.as_deref(),
             Some("socks5://127.0.0.1:1080")
         );
+    }
+
+    #[tokio::test]
+    async fn test_socks5_bridge_rejects_unauthenticated_local_probe_and_drops_cleanly() {
+        let spawner = Arc::new(crate::traits::TokioHandleSpawner(
+            tokio::runtime::Handle::current(),
+        ));
+        let mgr = ProxyManager::new(
+            "custom".to_string(),
+            "socks5://127.0.0.1:19999".to_string(),
+            spawner,
+        );
+        let status = mgr.current_status();
+        let bridge_url = Url::parse(
+            status
+                .effective_proxy_url
+                .as_deref()
+                .expect("bridge URL present"),
+        )
+        .unwrap();
+        assert_eq!(bridge_url.username(), "lumina");
+        assert!(bridge_url.password().is_some_and(|p| p.len() >= 16));
+        let bridge_port = bridge_url.port().unwrap();
+        let relay_port = mgr.relay_port();
+
+        // Unauthenticated local process probing the SOCKS5 bridge MUST be rejected with HTTP 407!
+        let mut probe = TcpStream::connect(("127.0.0.1", bridge_port))
+            .await
+            .expect("connect to local bridge");
+        probe
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_buf = vec![0u8; 256];
+        let n = probe.read(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 407"),
+            "Expected HTTP 407, got: {resp_str}"
+        );
+        drop(probe);
+
+        // Dropping ProxyManager must immediately notify and release both loopback listeners!
+        drop(mgr);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(TcpStream::connect(("127.0.0.1", bridge_port)).await.is_err());
+        assert!(TcpStream::connect(("127.0.0.1", relay_port)).await.is_err());
     }
 }
