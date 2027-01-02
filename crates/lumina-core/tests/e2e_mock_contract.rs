@@ -377,7 +377,8 @@ async fn handle_mock_http(
                 .await;
             return Ok(());
         } else if method == "GET" {
-            if let Some(saved) = state.sync_blob.read().clone() {
+            let saved_opt = { state.sync_blob.read().clone() };
+            if let Some(saved) = saved_opt {
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     saved.len()

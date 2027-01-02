@@ -1403,6 +1403,7 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_with_manual_redirects(
     mgr: &ProxyManager,
     token: Option<&str>,
