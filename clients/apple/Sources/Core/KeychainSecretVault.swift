@@ -9,8 +9,13 @@ import Security
 final class KeychainSecretVault: FfiSecretVault, @unchecked Sendable {
     private let serviceName = "com.lumina.player.vault.v1"
     private let accountName = "master-aes-gcm-256-key"
+    private let fallbackKeyFileURL: URL?
     private let lock = NSLock()
     private var cachedKey: SymmetricKey?
+
+    init(fallbackKeyFileURL: URL? = nil) {
+        self.fallbackKeyFileURL = fallbackKeyFileURL
+    }
 
     private func vaultError(_ msg: String) -> NSError {
         NSError(domain: "com.lumina.player.vault", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
@@ -67,6 +72,19 @@ final class KeychainSecretVault: FfiSecretVault, @unchecked Sendable {
             cachedKey = key
             return key
         }
+        if status == errSecInteractionNotAllowed {
+            throw vaultError("设备钥匙串尚未解锁 (errSecInteractionNotAllowed)，已拒绝生成临时密钥以保护既有凭证")
+        }
+        if status != errSecItemNotFound {
+            #if targetEnvironment(simulator)
+            if status == -34018 {
+                let simKey = try loadOrPersistSimulatorFallbackKey()
+                cachedKey = simKey
+                return simKey
+            }
+            #endif
+            throw vaultError("读取 Apple Keychain 主密钥失败 (OSStatus \(status))")
+        }
 
         let freshKey = SymmetricKey(size: .bits256)
         let rawBytes = freshKey.withUnsafeBytes { Data($0) }
@@ -79,15 +97,49 @@ final class KeychainSecretVault: FfiSecretVault, @unchecked Sendable {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
         let addStatus = SecItemAdd(addAttrs as CFDictionary, nil)
-        if addStatus == errSecSuccess || addStatus == errSecDuplicateItem {
+        if addStatus == errSecSuccess {
             cachedKey = freshKey
             return freshKey
         }
+        if addStatus == errSecDuplicateItem {
+            var retryItem: CFTypeRef?
+            let retryStatus = SecItemCopyMatching(query as CFDictionary, &retryItem)
+            guard retryStatus == errSecSuccess,
+                  let retryData = retryItem as? Data,
+                  retryData.count == 32
+            else {
+                throw vaultError("并发读取已存在的 Apple Keychain 主密钥失败 (OSStatus \(retryStatus))")
+            }
+            let existingKey = SymmetricKey(data: retryData)
+            cachedKey = existingKey
+            return existingKey
+        }
 
-        // Simulator fallback when running headless `xcodebuild` without active keychain entitlement
-        cachedKey = freshKey
-        return freshKey
+        #if targetEnvironment(simulator)
+        if addStatus == -34018 {
+            let simKey = try loadOrPersistSimulatorFallbackKey()
+            cachedKey = simKey
+            return simKey
+        }
+        #endif
+
+        throw vaultError("写入 Apple Keychain 主密钥失败 (OSStatus \(addStatus))")
     }
+
+    #if targetEnvironment(simulator)
+    private func loadOrPersistSimulatorFallbackKey() throws -> SymmetricKey {
+        if let fileURL = fallbackKeyFileURL {
+            if let existing = try? Data(contentsOf: fileURL), existing.count == 32 {
+                return SymmetricKey(data: existing)
+            }
+            let fresh = SymmetricKey(size: .bits256)
+            let raw = fresh.withUnsafeBytes { Data($0) }
+            try? raw.write(to: fileURL, options: .atomic)
+            return fresh
+        }
+        return SymmetricKey(size: .bits256)
+    }
+    #endif
 }
 
 final class CoreEventBridge: FfiEventListener, @unchecked Sendable {

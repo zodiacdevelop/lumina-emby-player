@@ -221,6 +221,15 @@ impl ExternalSourceManager {
         }
     }
 
+    pub fn list_all_raw_sources(&self) -> Vec<ExternalStorageSource> {
+        self.state
+            .read()
+            .sources
+            .iter()
+            .map(ExternalStorageSource::from)
+            .collect()
+    }
+
     pub fn get_payload(&self) -> ExternalSourcesPayload {
         self.get_payload_with_notice(None)
     }
@@ -230,10 +239,12 @@ impl ExternalSourceManager {
         if kw.is_empty() {
             return Vec::new();
         }
+        let filter = self.storage.config.read().settings.content_filter.clone();
         let guard = self.state.read();
         guard
             .groups
             .iter()
+            .filter(|g| !filter.is_scraped_group_hidden(g))
             .filter(|g| {
                 g.title.to_lowercase().contains(&kw)
                     || g.clean_query_title.to_lowercase().contains(&kw)
@@ -270,14 +281,22 @@ impl ExternalSourceManager {
     }
 
     fn get_payload_with_notice(&self, scan_notice: Option<String>) -> ExternalSourcesPayload {
+        let filter = self.storage.config.read().settings.content_filter.clone();
         let guard = self.state.read();
+        let sources = guard
+            .sources
+            .iter()
+            .filter(|s| !filter.is_external_source_hidden(&s.id, &s.name))
+            .map(ExternalStorageSource::from)
+            .collect();
         let groups = guard
             .groups
             .iter()
+            .filter(|g| !filter.is_scraped_group_hidden(g))
             .map(normalize_group_image_urls)
             .collect();
         ExternalSourcesPayload {
-            sources: guard.sources.iter().map(ExternalStorageSource::from).collect(),
+            sources,
             groups,
             scan_notice,
         }

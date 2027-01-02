@@ -1,5 +1,6 @@
+use crate::content_filter::ContentFilterConfig;
 use crate::proxy::ProxyManager;
-use crate::storage::{ClientIdentityConfig, EmbyServerProfile, ServerRoute};
+use crate::storage::{ClientIdentityConfig, EmbyServerProfile, ServerRoute, StorageManager};
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -225,6 +226,7 @@ pub struct LibraryQueryParams {
 
 pub struct EmbyClient {
     proxy: Arc<ProxyManager>,
+    storage: Option<Arc<StorageManager>>,
 }
 
 const ITEM_DETAIL_FIELDS: &str = "Overview,Taglines,Genres,MediaSources,MediaStreams,Chapters,People,CommunityRating,CriticRating,OfficialRating,ProductionYear,OriginalTitle,ParentId";
@@ -232,7 +234,24 @@ const CARD_FIELDS: &str = "Overview,Genres,CommunityRating,OfficialRating,Produc
 
 impl EmbyClient {
     pub fn new(proxy: Arc<ProxyManager>) -> Self {
-        Self { proxy }
+        Self {
+            proxy,
+            storage: None,
+        }
+    }
+
+    pub fn with_storage(proxy: Arc<ProxyManager>, storage: Arc<StorageManager>) -> Self {
+        Self {
+            proxy,
+            storage: Some(storage),
+        }
+    }
+
+    fn active_filter(&self) -> ContentFilterConfig {
+        self.storage
+            .as_ref()
+            .map(|s| s.config.read().settings.content_filter.clone())
+            .unwrap_or_default()
     }
 
     fn http(&self) -> &reqwest::Client {
@@ -490,7 +509,8 @@ impl EmbyClient {
         out
     }
 
-    pub async fn get_views(
+    /// Unfiltered view list used by the Family Content Filter management panel so users can toggle hidden libraries back on.
+    pub async fn get_views_raw(
         &self,
         server: &EmbyServerProfile,
         device_id: &str,
@@ -532,103 +552,219 @@ impl EmbyClient {
             .collect())
     }
 
+    pub async fn get_views(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+    ) -> Result<Vec<EmbyMediaItem>, String> {
+        let filter = self.active_filter();
+        let views = self.get_views_raw(server, device_id).await?;
+        Ok(views
+            .into_iter()
+            .filter(|v| !filter.is_library_hidden(v))
+            .collect())
+    }
+
     pub async fn get_home_dashboard(
         &self,
         server: &EmbyServerProfile,
         device_id: &str,
     ) -> Result<HomeDashboardData, String> {
+        let filter = self.active_filter();
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
         let base = server.active_url();
         let prefix = server.api_prefix();
         let uid = &server.user_id;
 
-        let views_fut = self.get_views(server, device_id);
+        let raw_views = self.get_views_raw(server, device_id).await?;
+        let libraries: Vec<EmbyMediaItem> = raw_views
+            .iter()
+            .filter(|v| !filter.is_library_hidden(v))
+            .cloned()
+            .collect();
+        let has_hidden_libs = filter.enabled && libraries.len() < raw_views.len();
 
-        let resume_url = format!(
-            "{base}{prefix}/Users/{uid}/Items/Resume?Limit=16&Recursive=true&Fields={CARD_FIELDS}&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
-        );
-        let hero_url = format!(
-            "{base}{prefix}/Users/{uid}/Items?IncludeItemTypes=Movie,Series&Recursive=true&SortBy=DateCreated,CommunityRating&SortOrder=Descending&Limit=8&Fields={CARD_FIELDS}&ImageTypes=Backdrop&EnableImageTypes=Primary,Backdrop,Logo"
-        );
-        let nextup_url = format!(
-            "{base}{prefix}/Shows/NextUp?UserId={uid}&Limit=16&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
-        );
-
-        let h1 = headers.clone();
-        let h2 = headers.clone();
-        let h3 = headers.clone();
-
-        let (views_res, resume_resp, hero_resp, nextup_resp) = tokio::join!(
-            views_fut,
-            self.http().get(&resume_url).headers(h1).send(),
-            self.http().get(&hero_url).headers(h2).send(),
-            self.http().get(&nextup_url).headers(h3).send(),
-        );
-
-        let libraries = views_res?;
         let mut sections = Vec::new();
-
-        if let Ok(r) = resume_resp {
-            if let Ok(env) = r.json::<EmbyItemsEnvelope>().await {
-                if !env.items.is_empty() {
-                    sections.push(HomeSectionRow {
-                        id: "resume".to_string(),
-                        title: "继续观看".to_string(),
-                        library_id: None,
-                        card_shape: "backdrop".to_string(),
-                        items: env.items,
-                    });
-                }
-            }
-        }
-
-        if let Ok(r) = nextup_resp {
-            if let Ok(env) = r.json::<EmbyItemsEnvelope>().await {
-                if !env.items.is_empty() {
-                    sections.push(HomeSectionRow {
-                        id: "nextup".to_string(),
-                        title: "接下来播放".to_string(),
-                        library_id: None,
-                        card_shape: "backdrop".to_string(),
-                        items: env.items,
-                    });
-                }
-            }
-        }
-
         let mut hero_items = Vec::new();
-        if let Ok(r) = hero_resp {
-            if let Ok(env) = r.json::<EmbyItemsEnvelope>().await {
-                hero_items = env
-                    .items
-                    .into_iter()
-                    .filter(|i| !i.backdrop_image_tags.is_empty() || i.image_tags.contains_key("Primary"))
-                    .take(6)
-                    .collect();
+
+        if has_hidden_libs {
+            // Strictly scope Resume & NextUp to visible library ParentIds so items inside hidden libraries never leak
+            let mut resume_tasks = Vec::new();
+            let mut nextup_tasks = Vec::new();
+            for lib in libraries.iter().take(12) {
+                let http1 = self.http().clone();
+                let hdr1 = headers.clone();
+                let r_url = format!(
+                    "{base}{prefix}/Users/{uid}/Items/Resume?ParentId={}&Limit=12&Recursive=true&Fields={CARD_FIELDS}&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo",
+                    lib.id
+                );
+                resume_tasks.push(tokio::spawn(async move {
+                    if let Ok(r) = http1.get(&r_url).headers(hdr1).send().await {
+                        if let Ok(env) = r.json::<EmbyItemsEnvelope>().await {
+                            return env.items;
+                        }
+                    }
+                    Vec::new()
+                }));
+
+                let http2 = self.http().clone();
+                let hdr2 = headers.clone();
+                let n_url = format!(
+                    "{base}{prefix}/Shows/NextUp?UserId={uid}&ParentId={}&Limit=12&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop,Thumb,Logo",
+                    lib.id
+                );
+                nextup_tasks.push(tokio::spawn(async move {
+                    if let Ok(r) = http2.get(&n_url).headers(hdr2).send().await {
+                        if let Ok(env) = r.json::<EmbyItemsEnvelope>().await {
+                            return env.items;
+                        }
+                    }
+                    Vec::new()
+                }));
+            }
+
+            let mut resume_merged = Vec::new();
+            for t in resume_tasks {
+                if let Ok(items) = t.await {
+                    for it in items {
+                        if !filter.is_emby_item_hidden(&it)
+                            && !resume_merged.iter().any(|e: &EmbyMediaItem| e.id == it.id)
+                        {
+                            resume_merged.push(it);
+                        }
+                    }
+                }
+            }
+            resume_merged.truncate(16);
+            if !resume_merged.is_empty() {
+                sections.push(HomeSectionRow {
+                    id: "resume".to_string(),
+                    title: "继续观看".to_string(),
+                    library_id: None,
+                    card_shape: "backdrop".to_string(),
+                    items: resume_merged,
+                });
+            }
+
+            let mut nextup_merged = Vec::new();
+            for t in nextup_tasks {
+                if let Ok(items) = t.await {
+                    for it in items {
+                        if !filter.is_emby_item_hidden(&it)
+                            && !nextup_merged.iter().any(|e: &EmbyMediaItem| e.id == it.id)
+                        {
+                            nextup_merged.push(it);
+                        }
+                    }
+                }
+            }
+            nextup_merged.truncate(16);
+            if !nextup_merged.is_empty() {
+                sections.push(HomeSectionRow {
+                    id: "nextup".to_string(),
+                    title: "接下来播放".to_string(),
+                    library_id: None,
+                    card_shape: "backdrop".to_string(),
+                    items: nextup_merged,
+                });
+            }
+        } else {
+            let resume_url = format!(
+                "{base}{prefix}/Users/{uid}/Items/Resume?Limit=16&Recursive=true&Fields={CARD_FIELDS}&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
+            );
+            let hero_url = format!(
+                "{base}{prefix}/Users/{uid}/Items?IncludeItemTypes=Movie,Series&Recursive=true&SortBy=DateCreated,CommunityRating&SortOrder=Descending&Limit=12&Fields={CARD_FIELDS}&ImageTypes=Backdrop&EnableImageTypes=Primary,Backdrop,Logo"
+            );
+            let nextup_url = format!(
+                "{base}{prefix}/Shows/NextUp?UserId={uid}&Limit=16&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop,Thumb,Logo"
+            );
+
+            let (resume_resp, hero_resp, nextup_resp) = tokio::join!(
+                self.http().get(&resume_url).headers(headers.clone()).send(),
+                self.http().get(&hero_url).headers(headers.clone()).send(),
+                self.http().get(&nextup_url).headers(headers.clone()).send(),
+            );
+
+            if let Ok(r) = resume_resp {
+                if let Ok(env) = r.json::<EmbyItemsEnvelope>().await {
+                    let filtered: Vec<EmbyMediaItem> = env
+                        .items
+                        .into_iter()
+                        .filter(|i| !filter.is_emby_item_hidden(i))
+                        .collect();
+                    if !filtered.is_empty() {
+                        sections.push(HomeSectionRow {
+                            id: "resume".to_string(),
+                            title: "继续观看".to_string(),
+                            library_id: None,
+                            card_shape: "backdrop".to_string(),
+                            items: filtered,
+                        });
+                    }
+                }
+            }
+
+            if let Ok(r) = nextup_resp {
+                if let Ok(env) = r.json::<EmbyItemsEnvelope>().await {
+                    let filtered: Vec<EmbyMediaItem> = env
+                        .items
+                        .into_iter()
+                        .filter(|i| !filter.is_emby_item_hidden(i))
+                        .collect();
+                    if !filtered.is_empty() {
+                        sections.push(HomeSectionRow {
+                            id: "nextup".to_string(),
+                            title: "接下来播放".to_string(),
+                            library_id: None,
+                            card_shape: "backdrop".to_string(),
+                            items: filtered,
+                        });
+                    }
+                }
+            }
+
+            if let Ok(r) = hero_resp {
+                if let Ok(env) = r.json::<EmbyItemsEnvelope>().await {
+                    hero_items = env
+                        .items
+                        .into_iter()
+                        .filter(|i| !filter.is_emby_item_hidden(i))
+                        .filter(|i| {
+                            !i.backdrop_image_tags.is_empty()
+                                || i.image_tags.contains_key("Primary")
+                        })
+                        .take(6)
+                        .collect();
+                }
             }
         }
 
-        // Concurrently load "Latest" for up to 8 primary libraries
+        // Concurrently load "Latest" for up to 8 visible libraries
         let mut latest_tasks = Vec::new();
         for lib in libraries.iter().take(8) {
             let http = self.http().clone();
             let hdrs = headers.clone();
             let lib_id = lib.id.clone();
             let lib_name = lib.name.clone();
+            let filter_cl = filter.clone();
             let url = format!(
                 "{base}{prefix}/Users/{uid}/Items/Latest?ParentId={lib_id}&Limit=18&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop,Logo"
             );
             latest_tasks.push(tokio::spawn(async move {
                 if let Ok(resp) = http.get(&url).headers(hdrs).send().await {
                     if let Ok(items) = resp.json::<Vec<EmbyMediaItem>>().await {
-                        if !items.is_empty() {
+                        let clean: Vec<EmbyMediaItem> = items
+                            .into_iter()
+                            .filter(|i| !filter_cl.is_emby_item_hidden(i))
+                            .collect();
+                        if !clean.is_empty() {
                             return Some(HomeSectionRow {
                                 id: format!("latest_{lib_id}"),
                                 title: format!("最新添加 · {lib_name}"),
                                 library_id: Some(lib_id),
                                 card_shape: "poster".to_string(),
-                                items,
+                                items: clean,
                             });
                         }
                     }
@@ -639,8 +775,18 @@ impl EmbyClient {
 
         for task in latest_tasks {
             if let Ok(Some(row)) = task.await {
-                if hero_items.is_empty() {
-                    hero_items = row.items.iter().take(5).cloned().collect();
+                if hero_items.len() < 6 {
+                    for candidate in &row.items {
+                        if hero_items.len() >= 6 {
+                            break;
+                        }
+                        if !hero_items.iter().any(|h| h.id == candidate.id)
+                            && (!candidate.backdrop_image_tags.is_empty()
+                                || candidate.image_tags.contains_key("Primary"))
+                        {
+                            hero_items.push(candidate.clone());
+                        }
+                    }
                 }
                 sections.push(row);
             }
@@ -658,6 +804,76 @@ impl EmbyClient {
         server: &EmbyServerProfile,
         device_id: &str,
         params: &LibraryQueryParams,
+    ) -> Result<EmbyItemsEnvelope, String> {
+        let filter = self.active_filter();
+        if let Some(pid) = params.parent_id.as_deref().filter(|s| !s.is_empty()) {
+            if filter.is_library_id_hidden(pid) {
+                return Ok(EmbyItemsEnvelope {
+                    items: Vec::new(),
+                    total_record_count: 0,
+                });
+            }
+            return self
+                .query_items_single(server, device_id, params, &filter)
+                .await;
+        }
+
+        // Unscoped query (e.g. Global Search): if any library on this server is hidden,
+        // fan out strictly across visible libraries so hidden library items never appear in search!
+        if filter.enabled {
+            if let Ok(raw_views) = self.get_views_raw(server, device_id).await {
+                let visible: Vec<EmbyMediaItem> = raw_views
+                    .iter()
+                    .filter(|v| !filter.is_library_hidden(v))
+                    .cloned()
+                    .collect();
+                if visible.len() < raw_views.len() {
+                    let mut merged_items = Vec::new();
+                    for lib in visible.iter().take(12) {
+                        let mut scoped = LibraryQueryParams {
+                            parent_id: Some(lib.id.clone()),
+                            include_item_types: params.include_item_types.clone(),
+                            sort_by: params.sort_by.clone(),
+                            sort_order: params.sort_order.clone(),
+                            search_term: params.search_term.clone(),
+                            is_favorite: params.is_favorite,
+                            is_played: params.is_played,
+                            genre: params.genre.clone(),
+                            start_index: params.start_index,
+                            limit: params.limit,
+                        };
+                        scoped.limit = params.limit.clamp(1, 200);
+                        if let Ok(env) = self
+                            .query_items_single(server, device_id, &scoped, &filter)
+                            .await
+                        {
+                            for it in env.items {
+                                if !merged_items.iter().any(|e: &EmbyMediaItem| e.id == it.id) {
+                                    merged_items.push(it);
+                                }
+                            }
+                        }
+                    }
+                    let total = merged_items.len();
+                    merged_items.truncate(params.limit.clamp(1, 200));
+                    return Ok(EmbyItemsEnvelope {
+                        items: merged_items,
+                        total_record_count: total,
+                    });
+                }
+            }
+        }
+
+        self.query_items_single(server, device_id, params, &filter)
+            .await
+    }
+
+    async fn query_items_single(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+        params: &LibraryQueryParams,
+        filter: &ContentFilterConfig,
     ) -> Result<EmbyItemsEnvelope, String> {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
@@ -734,9 +950,19 @@ impl EmbyClient {
             return Err(format!("查询媒体列表返回 HTTP {}", resp.status()));
         }
 
-        resp.json::<EmbyItemsEnvelope>()
+        let mut env = resp
+            .json::<EmbyItemsEnvelope>()
             .await
-            .map_err(|e| format!("解析媒体列表失败: {e}"))
+            .map_err(|e| format!("解析媒体列表失败: {e}"))?;
+
+        if filter.enabled {
+            let before = env.items.len();
+            env.items.retain(|i| !filter.is_emby_item_hidden(i));
+            let removed = before.saturating_sub(env.items.len());
+            env.total_record_count = env.total_record_count.saturating_sub(removed);
+        }
+
+        Ok(env)
     }
 
     pub async fn get_item_detail(
@@ -874,13 +1100,17 @@ impl EmbyClient {
         if !resp.status().is_success() {
             return Ok(Vec::new());
         }
-        let env = resp
+        let mut env = resp
             .json::<EmbyItemsEnvelope>()
             .await
             .unwrap_or(EmbyItemsEnvelope {
                 items: Vec::new(),
                 total_record_count: 0,
             });
+        let filter = self.active_filter();
+        if filter.enabled {
+            env.items.retain(|i| !filter.is_emby_item_hidden(i));
+        }
         Ok(env.items)
     }
 
@@ -908,10 +1138,14 @@ impl EmbyClient {
         if !resp.status().is_success() {
             return Err(format!("获取演职员作品返回 HTTP {}", resp.status()));
         }
-        let env = resp
+        let mut env = resp
             .json::<EmbyItemsEnvelope>()
             .await
             .map_err(|e| e.to_string())?;
+        let filter = self.active_filter();
+        if filter.enabled {
+            env.items.retain(|i| !filter.is_emby_item_hidden(i));
+        }
         Ok(env.items)
     }
 
@@ -939,13 +1173,17 @@ impl EmbyClient {
         if !resp.status().is_success() {
             return Ok(Vec::new());
         }
-        let env = resp
+        let mut env = resp
             .json::<EmbyItemsEnvelope>()
             .await
             .unwrap_or(EmbyItemsEnvelope {
                 items: Vec::new(),
                 total_record_count: 0,
             });
+        let filter = self.active_filter();
+        if filter.enabled {
+            env.items.retain(|i| !filter.is_emby_item_hidden(i));
+        }
         Ok(env.items)
     }
 
@@ -958,6 +1196,30 @@ impl EmbyClient {
         item_id: &str,
         preferred_media_source_id: Option<&str>,
         resume_from_saved: bool,
+    ) -> Result<ResolvedPlaybackSession, String> {
+        self.resolve_playback_for_client(
+            server,
+            device_id,
+            item_id,
+            preferred_media_source_id,
+            resume_from_saved,
+            false,
+        )
+        .await
+    }
+
+    /// Resolves playback session with optional Apple `AVPlayer` container-compatibility negotiation:
+    /// when `prefer_avplayer_compatible` is true, native `.mp4`/`.m4v`/`.mov`/`.m3u8` sources still use
+    /// 100% DirectPlay + 302 Range relay, while non-AVPlayer containers (`.mkv`/`.avi`/`.webm`) request
+    /// lossless `AllowVideoStreamCopy: true` fMP4 HLS remuxing from Emby / Jellyfin.
+    pub async fn resolve_playback_for_client(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+        item_id: &str,
+        preferred_media_source_id: Option<&str>,
+        resume_from_saved: bool,
+        prefer_avplayer_compatible: bool,
     ) -> Result<ResolvedPlaybackSession, String> {
         let token = server.access_token()?;
         let (_, _, _, ua) = server.identity.resolve();
@@ -990,22 +1252,54 @@ impl EmbyClient {
             }
         }
 
+        let preview_src = if let Some(pref_id) = preferred_media_source_id {
+            item.media_sources
+                .iter()
+                .find(|m| m.id == pref_id)
+                .or_else(|| item.media_sources.first())
+        } else {
+            item.media_sources.first()
+        };
+        let needs_avplayer_remux = prefer_avplayer_compatible
+            && preview_src.is_some_and(|src| {
+                let ext = normalize_stream_container_ext(src.container.as_deref(), src.path.as_deref());
+                let is_hls = src
+                    .path
+                    .as_deref()
+                    .is_some_and(is_hls_playlist_url);
+                !is_hls && !matches!(ext.as_str(), "mp4" | "m4v" | "mov")
+            });
+
         let playback_info_url = format!(
             "{base}{prefix}/Items/{item_id}/PlaybackInfo?UserId={}",
             server.user_id
         );
 
-        let mut payload = serde_json::json!({
-            "UserId": server.user_id,
-            "AutoOpenLiveStream": false,
-            "EnableDirectPlay": true,
-            "EnableDirectStream": true,
-            "EnableTranscoding": false,
-            "AllowVideoStreamCopy": true,
-            "AllowAudioStreamCopy": true,
-            "MaxStreamingBitrate": 1_000_000_000i64,
-            "DeviceProfile": build_direct_play_device_profile()
-        });
+        let mut payload = if needs_avplayer_remux {
+            serde_json::json!({
+                "UserId": server.user_id,
+                "AutoOpenLiveStream": true,
+                "EnableDirectPlay": false,
+                "EnableDirectStream": true,
+                "EnableTranscoding": true,
+                "AllowVideoStreamCopy": true,
+                "AllowAudioStreamCopy": true,
+                "MaxStreamingBitrate": 1_000_000_000i64,
+                "DeviceProfile": build_apple_avplayer_remux_device_profile()
+            })
+        } else {
+            serde_json::json!({
+                "UserId": server.user_id,
+                "AutoOpenLiveStream": false,
+                "EnableDirectPlay": true,
+                "EnableDirectStream": true,
+                "EnableTranscoding": false,
+                "AllowVideoStreamCopy": true,
+                "AllowAudioStreamCopy": true,
+                "MaxStreamingBitrate": 1_000_000_000i64,
+                "DeviceProfile": build_direct_play_device_profile()
+            })
+        };
 
         if let Some(ms_id) = preferred_media_source_id {
             if !ms_id.is_empty() {
@@ -1053,8 +1347,20 @@ impl EmbyClient {
         }
         .ok_or_else(|| "当前影片没有可用的媒体源 (MediaSources 为空)".to_string())?;
 
-        let (direct_stream_url, is_external_http_stream) =
-            build_direct_stream_url(&base, prefix, item_id, selected, &token, &play_session_id);
+        let (direct_stream_url, is_external_http_stream) = if needs_avplayer_remux {
+            if let Some(tr) = selected
+                .transcoding_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                (resolve_relative_server_media_url(&base, prefix, tr, &token), false)
+            } else {
+                build_direct_stream_url(&base, prefix, item_id, selected, &token, &play_session_id)
+            }
+        } else {
+            build_direct_stream_url(&base, prefix, item_id, selected, &token, &play_session_id)
+        };
 
         let effective_ua = selected
             .required_http_headers
@@ -1631,6 +1937,47 @@ fn build_direct_stream_url(
         ),
         false,
     )
+}
+
+pub fn is_hls_playlist_url(url: &str) -> bool {
+    let path_only = url.split(['?', '#']).next().unwrap_or(url);
+    path_only.to_ascii_lowercase().ends_with(".m3u8")
+}
+
+fn build_apple_avplayer_remux_device_profile() -> serde_json::Value {
+    serde_json::json!({
+        "Name": "Lumina Apple AVPlayer Remux Profile",
+        "MaxStreamingBitrate": 1_000_000_000i64,
+        "MaxStaticBitrate": 1_000_000_000i64,
+        "DirectPlayProfiles": [
+            {
+                "Container": "mp4,m4v,mov",
+                "Type": "Video",
+                "VideoCodec": "hevc,h264,av1",
+                "AudioCodec": "aac,ac3,eac3,alac,mp3,flac"
+            }
+        ],
+        "TranscodingProfiles": [
+            {
+                "Container": "mp4",
+                "Type": "Video",
+                "VideoCodec": "hevc,h264,av1",
+                "AudioCodec": "aac,ac3,eac3",
+                "Protocol": "hls",
+                "Context": "Streaming",
+                "MaxAudioChannels": "8",
+                "MinSegments": 1,
+                "BreakOnNonKeyFrames": false,
+                "CopyTimestamps": true
+            }
+        ],
+        "SubtitleProfiles": [
+            { "Format": "vtt", "Method": "Hls" },
+            { "Format": "srt", "Method": "External" },
+            { "Format": "ass", "Method": "Encode" },
+            { "Format": "pgssub", "Method": "Encode" }
+        ]
+    })
 }
 
 fn build_direct_play_device_profile() -> serde_json::Value {

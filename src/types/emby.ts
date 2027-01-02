@@ -57,6 +57,34 @@ export interface CloudSyncConfig {
   passphrase?: string | null;
 }
 
+export interface ContentFilterConfig {
+  enabled: boolean;
+  defaultEnabledOnSync: boolean;
+  hideAdultContent: boolean;
+  hiddenLibraryIds: string[];
+  hiddenIptvGroups: string[];
+  hiddenSourceIds: string[];
+  blockedCategories: string[];
+}
+
+export interface ContentFilterCatalogPayload {
+  libraries: EmbyMediaItem[];
+  iptvGroups: string[];
+  externalSources: ExternalStorageSource[];
+  hasPin: boolean;
+}
+
+export interface ContentFilterUpdatePayload extends ContentFilterConfig {
+  currentPin?: string | null;
+  newPin?: string | null;
+  clearPin?: boolean;
+}
+
+export interface ContentFilterSaveResult {
+  settings: PlayerSettings;
+  hasPin: boolean;
+}
+
 export interface CloudSyncOutcome {
   action: "push" | "pull" | string;
   updatedAtMs: number;
@@ -133,6 +161,7 @@ export interface PlayerSettings {
   assrtApiToken?: string | null;
   tmdbApiKey?: string | null;
   cloudSync?: CloudSyncConfig;
+  contentFilter?: ContentFilterConfig;
 }
 
 export interface UpdateCheckResult {
@@ -340,6 +369,7 @@ export interface BootstrapPayload {
   servers: PublicServerProfile[];
   activeServerId?: string | null;
   settings: PlayerSettings;
+  contentFilterHasPin?: boolean;
   proxyStatus: ProxyStatusInfo;
   seriesSkipRules: Record<string, SeriesSkipRule>;
   localHistory: LocalPlaybackRecord[];

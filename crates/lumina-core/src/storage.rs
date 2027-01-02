@@ -1,3 +1,4 @@
+use crate::content_filter::ContentFilterConfig;
 use crate::fs_utils::{enforce_dirs_lru_budget, AtomicJsonStore};
 use crate::traits::SecretVault;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -112,7 +113,7 @@ impl ClientIdentityConfig {
                 self.custom_version
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "0.4.0".to_string()),
+                    .unwrap_or_else(|| "0.4.1".to_string()),
                 self.custom_user_agent
                     .clone()
                     .filter(|s| !s.trim().is_empty())
@@ -121,7 +122,7 @@ impl ClientIdentityConfig {
             _ => (
                 "Lumina".to_string(),
                 default_platform_device_name().to_string(),
-                "0.4.0".to_string(),
+                "0.4.1".to_string(),
                 default_platform_lumina_ua(),
             ),
         }
@@ -146,17 +147,17 @@ fn default_platform_device_name() -> &'static str {
 
 fn default_platform_lumina_ua() -> String {
     if cfg!(target_os = "macos") {
-        "LuminaPlayer/0.4.0 (Macintosh; Mac OS X 15_2)".to_string()
+        "LuminaPlayer/0.4.1 (Macintosh; Mac OS X 15_2)".to_string()
     } else if cfg!(windows) {
-        "LuminaPlayer/0.4.0 (Windows NT 10.0; Win64; x64)".to_string()
+        "LuminaPlayer/0.4.1 (Windows NT 10.0; Win64; x64)".to_string()
     } else if cfg!(target_os = "tvos") {
-        "LuminaPlayer/0.4.0 (Apple TV; tvOS 18_0)".to_string()
+        "LuminaPlayer/0.4.1 (Apple TV; tvOS 18_0)".to_string()
     } else if cfg!(target_os = "ios") {
-        "LuminaPlayer/0.4.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)".to_string()
+        "LuminaPlayer/0.4.1 (iPhone; CPU iPhone OS 18_0 like Mac OS X)".to_string()
     } else if cfg!(target_os = "android") {
-        "LuminaPlayer/0.4.0 (Linux; Android 15; Lumina Mobile & TV)".to_string()
+        "LuminaPlayer/0.4.1 (Linux; Android 15; Lumina Mobile & TV)".to_string()
     } else {
-        "LuminaPlayer/0.4.0 (X11; Linux x86_64)".to_string()
+        "LuminaPlayer/0.4.1 (X11; Linux x86_64)".to_string()
     }
 }
 
@@ -380,6 +381,8 @@ pub struct PlayerSettings {
     pub tmdb_api_key: Option<String>,
     #[serde(default)]
     pub cloud_sync: CloudSyncConfig,
+    #[serde(default)]
+    pub content_filter: ContentFilterConfig,
 }
 
 fn default_proxy_mode() -> String {
@@ -463,6 +466,7 @@ impl Default for PlayerSettings {
             opensubtitles_api_key: None,
             tmdb_api_key: None,
             cloud_sync: CloudSyncConfig::default(),
+            content_filter: ContentFilterConfig::default(),
         }
     }
 }
@@ -479,6 +483,8 @@ pub struct EncryptedSettingsSecrets {
     pub sync_secret_token_enc: Option<String>,
     #[serde(default)]
     pub sync_passphrase_enc: Option<String>,
+    #[serde(default)]
+    pub content_filter_pin_enc: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -724,6 +730,49 @@ impl StorageManager {
         self.save();
         out
     }
+
+    /// Inserts or merges a server profile by logical identity `(server_type, user_id, normalized_route_url)`
+    /// so re-authenticating against an already-added Emby/Jellyfin server updates its token & routes in place
+    /// instead of creating duplicate server entries.
+    pub fn upsert_server_profile(&self, mut profile: EmbyServerProfile) -> EmbyServerProfile {
+        profile.vault_override = Some(VaultHandle(self.vault.clone()));
+        let saved = {
+            let mut cfg = self.config.write();
+            if let Some(existing) = cfg
+                .servers
+                .iter_mut()
+                .find(|s| crate::sync::is_same_logical_server(s, &profile))
+            {
+                let preserved_id = existing.id.clone();
+                let merged_routes =
+                    crate::sync::merge_server_routes(&existing.routes, &profile.routes);
+                let active_route_id = profile
+                    .routes
+                    .first()
+                    .and_then(|nr| {
+                        let nk = nr.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                        merged_routes
+                            .iter()
+                            .find(|r| r.url.trim().trim_end_matches('/').to_ascii_lowercase() == nk)
+                            .map(|r| r.id.clone())
+                    })
+                    .unwrap_or_else(|| existing.active_route_id.clone());
+                *existing = profile;
+                existing.id = preserved_id.clone();
+                existing.routes = merged_routes;
+                existing.active_route_id = active_route_id;
+                let out = existing.clone();
+                cfg.active_server_id = Some(preserved_id);
+                out
+            } else {
+                cfg.active_server_id = Some(profile.id.clone());
+                cfg.servers.push(profile.clone());
+                profile
+            }
+        };
+        self.save();
+        saved
+    }
 }
 
 fn hydrate_runtime_secrets(cfg: &mut PersistedConfig, vault: &dyn SecretVault) -> bool {
@@ -773,6 +822,11 @@ fn hydrate_runtime_secrets(cfg: &mut PersistedConfig, vault: &dyn SecretVault) -
         &cfg.encrypted_secrets.sync_passphrase_enc,
         &mut had_legacy_plaintext,
     );
+    merge_one(
+        &mut cfg.settings.content_filter.pin_code,
+        &cfg.encrypted_secrets.content_filter_pin_enc,
+        &mut had_legacy_plaintext,
+    );
 
     had_legacy_plaintext
 }
@@ -796,6 +850,8 @@ fn seal_secrets_for_disk(cfg: &mut PersistedConfig, vault: &dyn SecretVault) {
         enc_opt(&mut cfg.settings.cloud_sync.secret_token);
     cfg.encrypted_secrets.sync_passphrase_enc =
         enc_opt(&mut cfg.settings.cloud_sync.passphrase);
+    cfg.encrypted_secrets.content_filter_pin_enc =
+        enc_opt(&mut cfg.settings.content_filter.pin_code);
 }
 
 fn dir_size(path: &Path) -> u64 {

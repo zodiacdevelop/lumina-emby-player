@@ -1,3 +1,4 @@
+pub mod content_filter;
 pub mod danmaku;
 pub mod downloads;
 pub mod emby;

@@ -201,17 +201,31 @@ impl CloudSyncService {
         let remote_ext_sources = remote.external_sources.clone();
         let (servers_merged, history_merged) = self.merge_remote_snapshot(remote.clone())?;
 
-        let iptv_merged = if let Some(iptv) = &self.iptv {
-            iptv.merge_synced_iptv(remote_iptv_subs, remote_iptv_favs)
+        let iptv_fut = async {
+            if let Some(iptv) = &self.iptv {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    iptv.merge_synced_iptv(remote_iptv_subs, remote_iptv_favs),
+                )
                 .await
-        } else {
-            0
+                .unwrap_or(0)
+            } else {
+                0
+            }
         };
-        let sources_merged = if let Some(sources) = &self.sources {
-            sources.merge_synced_sources(remote_ext_sources).await
-        } else {
-            0
+        let sources_fut = async {
+            if let Some(sources) = &self.sources {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    sources.merge_synced_sources(remote_ext_sources),
+                )
+                .await
+                .unwrap_or(0)
+            } else {
+                0
+            }
         };
+        let (iptv_merged, sources_merged) = tokio::join!(iptv_fut, sources_fut);
 
         let now = now_ms();
         {
@@ -261,10 +275,11 @@ impl CloudSyncService {
             }
         }
 
-        // Strip local cloud sync credentials from the synced settings copy so devices keep their own sync auth
+        // Strip local cloud sync credentials & device PIN from the synced settings copy
         let mut portable_settings = cfg.settings.clone();
         portable_settings.cloud_sync.secret_token = None;
         portable_settings.cloud_sync.passphrase = None;
+        portable_settings.content_filter.pin_code = None;
 
         let (iptv_subscriptions, iptv_favorite_ids) = self
             .iptv
@@ -698,7 +713,7 @@ fn normalize_route_url_key(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-fn is_same_logical_server(a: &EmbyServerProfile, b: &EmbyServerProfile) -> bool {
+pub(crate) fn is_same_logical_server(a: &EmbyServerProfile, b: &EmbyServerProfile) -> bool {
     if a.id == b.id {
         return true;
     }
@@ -714,7 +729,7 @@ fn is_same_logical_server(a: &EmbyServerProfile, b: &EmbyServerProfile) -> bool 
     })
 }
 
-fn merge_server_routes(
+pub(crate) fn merge_server_routes(
     local_routes: &[crate::storage::ServerRoute],
     remote_routes: &[crate::storage::ServerRoute],
 ) -> Vec<crate::storage::ServerRoute> {
@@ -788,6 +803,19 @@ fn merge_portable_player_settings(
             .entry(k.clone())
             .or_insert_with(|| v.clone());
     }
+
+    // Preserve local device's PIN and per-device `enabled` toggle unless this device has no local filter rules
+    // and the remote snapshot explicitly requested `default_enabled_on_sync = true` (e.g. setting up parents' TV).
+    let local_had_no_rules = !local.content_filter.enabled
+        && local.content_filter.hidden_library_ids.is_empty()
+        && local.content_filter.hidden_iptv_groups.is_empty()
+        && local.content_filter.blocked_categories.is_empty()
+        && !local.content_filter.has_pin();
+    merged.content_filter.pin_code = local.content_filter.pin_code.clone();
+    if !(local_had_no_rules && merged.content_filter.default_enabled_on_sync) {
+        merged.content_filter.enabled = local.content_filter.enabled;
+    }
+
     merged
 }
 

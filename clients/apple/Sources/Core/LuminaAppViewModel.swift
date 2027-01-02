@@ -38,6 +38,25 @@ final class LuminaAppViewModel: ObservableObject {
     @Published var libraryItems: [FfiMediaCard] = []
     @Published var libraryTotalCount: UInt32 = 0
     @Published var isLoadingLibrary = false
+    @Published var isLoadingMoreLibrary = false
+    private var currentLibraryGenre: String?
+    private var currentLibraryFavoritesOnly = false
+
+    @Published var contentFilter = FfiContentFilterState(
+        enabled: false,
+        defaultEnabledOnSync: false,
+        hideAdultContent: true,
+        hiddenLibraryIds: [],
+        hiddenIptvGroups: [],
+        hiddenSourceIds: [],
+        blockedCategories: [],
+        hasPin: false
+    )
+    @Published var filterCatalog = FfiFilterCatalog(
+        libraries: [],
+        iptvGroups: [],
+        externalSources: []
+    )
 
     @Published var searchKeyword = ""
     @Published var searchResults: FfiGlobalSearchResults?
@@ -67,7 +86,9 @@ final class LuminaAppViewModel: ObservableObject {
         try? fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
-        let vault = KeychainSecretVault()
+        let vault = KeychainSecretVault(
+            fallbackKeyFileURL: baseDir.appendingPathComponent(".sim_vault_key.bin")
+        )
         do {
             let rt = try LuminaCoreRuntime(
                 appDataDir: baseDir.path,
@@ -99,6 +120,7 @@ final class LuminaAppViewModel: ObservableObject {
         externalState = rt.getExternalSources()
         liveTvState = rt.getIptvState()
         downloads = rt.listDownloads()
+        contentFilter = rt.getContentFilterState()
     }
 
     func loginServer(
@@ -196,11 +218,15 @@ final class LuminaAppViewModel: ObservableObject {
         do {
             let data = try await rt.fetchHomeDashboard(serverId: sid)
             dashboard = data
-            if selectedLibraryId == nil {
+            let validLibIds = Set(data.libraries.map(\.id))
+            if selectedLibraryId == nil || (selectedLibraryId != nil && !validLibIds.contains(selectedLibraryId!)) {
                 selectedLibraryId = data.libraries.first?.id
             }
             if let libId = selectedLibraryId {
-                await loadLibraryItems(libraryId: libId)
+                await loadLibraryItems(libraryId: libId, favoritesOnly: currentLibraryFavoritesOnly)
+            } else {
+                libraryItems = []
+                libraryTotalCount = 0
             }
         } catch {
             errorMessage = "加载首页失败：\(describeError(error))"
@@ -212,6 +238,8 @@ final class LuminaAppViewModel: ObservableObject {
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
         selectedLibraryId = libraryId
+        currentLibraryGenre = genre
+        currentLibraryFavoritesOnly = favoritesOnly
         do {
             let paged = try await rt.queryLibraryItems(
                 query: FfiLibraryQuery(
@@ -232,6 +260,45 @@ final class LuminaAppViewModel: ObservableObject {
             libraryTotalCount = paged.totalCount
         } catch {
             errorMessage = "加载媒体库失败：\(describeError(error))"
+        }
+    }
+
+    func loadMoreLibraryItems() async {
+        guard let rt = runtime,
+              let sid = activeServerId,
+              !isLoadingLibrary,
+              !isLoadingMoreLibrary,
+              UInt32(libraryItems.count) < libraryTotalCount
+        else { return }
+
+        isLoadingMoreLibrary = true
+        defer { isLoadingMoreLibrary = false }
+        do {
+            let paged = try await rt.queryLibraryItems(
+                query: FfiLibraryQuery(
+                    serverId: sid,
+                    parentId: selectedLibraryId,
+                    includeItemTypes: "Movie,Series",
+                    searchTerm: nil,
+                    genre: currentLibraryGenre,
+                    isFavorite: currentLibraryFavoritesOnly ? true : nil,
+                    isPlayed: nil,
+                    sortBy: "DateCreated,SortName",
+                    sortOrder: "Descending",
+                    startIndex: UInt32(libraryItems.count),
+                    limit: 120
+                )
+            )
+            if paged.items.isEmpty {
+                libraryTotalCount = UInt32(libraryItems.count)
+            } else {
+                let existingIds = Set(libraryItems.map(\.id))
+                let appended = paged.items.filter { !existingIds.contains($0.id) }
+                libraryItems.append(contentsOf: appended)
+                libraryTotalCount = appended.isEmpty ? UInt32(libraryItems.count) : paged.totalCount
+            }
+        } catch {
+            errorMessage = "加载更多影片失败：\(describeError(error))"
         }
     }
 
@@ -261,7 +328,7 @@ final class LuminaAppViewModel: ObservableObject {
     ) async {
         guard let rt = runtime else { return }
         do {
-            let stream = try await rt.resolvePlaybackStream(
+            let stream = try await rt.resolveAvplayerPlaybackStream(
                 serverId: serverId,
                 itemId: itemId,
                 mediaSourceId: mediaSourceId,
@@ -448,6 +515,34 @@ final class LuminaAppViewModel: ObservableObject {
             bannerMessage = res.message
         } catch {
             errorMessage = "云同步拉取失败：\(describeError(error))"
+        }
+    }
+
+    func loadFilterCatalog() async {
+        guard let rt = runtime else { return }
+        if let cat = try? await rt.fetchContentFilterCatalog(serverId: activeServerId) {
+            filterCatalog = cat
+        }
+    }
+
+    func verifyFilterPin(_ pin: String) -> Bool {
+        runtime?.verifyContentFilterPin(pin: pin) ?? false
+    }
+
+    func saveContentFilter(_ update: FfiContentFilterUpdate) async -> Bool {
+        guard let rt = runtime else { return false }
+        do {
+            let updated = try rt.updateContentFilter(input: update)
+            contentFilter = updated
+            refreshLocalSnapshots()
+            if let sid = activeServerId {
+                await loadHomeDashboard(serverId: sid)
+            }
+            bannerMessage = updated.enabled ? "已启用并更新家庭与长辈分类过滤" : "分类过滤配置已保存"
+            return true
+        } catch {
+            errorMessage = describeError(error)
+            return false
         }
     }
 

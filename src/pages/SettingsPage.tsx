@@ -14,15 +14,23 @@ import {
   Info,
   Keyboard,
   Loader2,
+  Lock,
   MonitorPlay,
+  Plus,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
+  Unlock,
+  X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { type SettingsTabId, useAppStore } from "../stores/useAppStore";
-import { formatBytes, formatNetSpeed } from "../types/emby";
+import {
+  type ContentFilterCatalogPayload,
+  formatBytes,
+  formatNetSpeed,
+} from "../types/emby";
 import { IS_MACOS } from "../utils/platform";
 import {
   DEFAULT_KEYBINDINGS,
@@ -45,6 +53,12 @@ const SETTINGS_TABS: {
     label: "常规与窗口",
     desc: "托盘行为、缓存与自动更新",
     icon: <SlidersHorizontal className="h-4 w-4 stroke-[1.75]" />,
+  },
+  {
+    id: "family",
+    label: "家庭与长辈过滤",
+    desc: "默认隐藏分类与管理密码",
+    icon: <ShieldCheck className="h-4 w-4 stroke-[1.75]" />,
   },
   {
     id: "playback",
@@ -81,6 +95,8 @@ const SETTINGS_TABS: {
 export const SettingsPage: React.FC = () => {
   const {
     settings,
+    contentFilterHasPin,
+    activeServerId,
     proxyStatus,
     monitorHdr,
     mpvAvailable,
@@ -92,6 +108,7 @@ export const SettingsPage: React.FC = () => {
     updateApplying,
     updateProgress,
     updateSettings,
+    saveContentFilter,
     refreshProxyStatus,
     clearCache,
     checkForUpdates,
@@ -100,6 +117,8 @@ export const SettingsPage: React.FC = () => {
   } = useAppStore(
     useShallow((s) => ({
       settings: s.settings,
+      contentFilterHasPin: s.contentFilterHasPin,
+      activeServerId: s.activeServerId,
       proxyStatus: s.proxyStatus,
       monitorHdr: s.monitorHdr,
       mpvAvailable: s.mpvAvailable,
@@ -111,6 +130,7 @@ export const SettingsPage: React.FC = () => {
       updateApplying: s.updateApplying,
       updateProgress: s.updateProgress,
       updateSettings: s.updateSettings,
+      saveContentFilter: s.saveContentFilter,
       refreshProxyStatus: s.refreshProxyStatus,
       clearCache: s.clearCache,
       checkForUpdates: s.checkForUpdates,
@@ -607,6 +627,27 @@ export const SettingsPage: React.FC = () => {
                 </div>
               </SettingsGroup>
             </>
+          )}
+
+          {/* TAB 1.5: FAMILY & PARENT CATEGORY FILTER */}
+          {activeTab === "family" && (
+            <FamilyContentFilterSection
+              activeServerId={activeServerId}
+              contentFilter={
+                settings.contentFilter ?? {
+                  enabled: false,
+                  defaultEnabledOnSync: false,
+                  hideAdultContent: true,
+                  hiddenLibraryIds: [],
+                  hiddenIptvGroups: [],
+                  hiddenSourceIds: [],
+                  blockedCategories: [],
+                }
+              }
+              hasPin={contentFilterHasPin}
+              onSave={saveContentFilter}
+              showToast={showToast}
+            />
           )}
 
           {/* TAB 2: PLAYBACK & AV */}
@@ -1500,6 +1541,566 @@ export const SettingsPage: React.FC = () => {
         </div>
       </div>
     </div>
+  );
+};
+
+const PRESET_FILTER_CATEGORIES = [
+  "恐怖",
+  "惊悚",
+  "血腥",
+  "成人",
+  "情色",
+  "动漫",
+  "二次元",
+  "选秀",
+  "购物",
+  "测试",
+];
+
+const FamilyContentFilterSection: React.FC<{
+  activeServerId: string | null;
+  contentFilter: NonNullable<import("../types/emby").PlayerSettings["contentFilter"]>;
+  hasPin: boolean;
+  onSave: (
+    payload: import("../types/emby").ContentFilterUpdatePayload
+  ) => Promise<void>;
+  showToast: (msg: string) => void;
+}> = ({ activeServerId, contentFilter, hasPin, onSave, showToast }) => {
+  const [catalog, setCatalog] = useState<ContentFilterCatalogPayload | null>(
+    null
+  );
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+
+  const [unlockedPin, setUnlockedPin] = useState<string | null>(null);
+  const [pinInput, setPinInput] = useState("");
+  const [verifyingPin, setVerifyingPin] = useState(false);
+
+  const [enabled, setEnabled] = useState(contentFilter.enabled);
+  const [defaultEnabledOnSync, setDefaultEnabledOnSync] = useState(
+    contentFilter.defaultEnabledOnSync
+  );
+  const [hideAdultContent, setHideAdultContent] = useState(
+    contentFilter.hideAdultContent
+  );
+  const [hiddenLibraryIds, setHiddenLibraryIds] = useState<string[]>(
+    contentFilter.hiddenLibraryIds
+  );
+  const [hiddenIptvGroups, setHiddenIptvGroups] = useState<string[]>(
+    contentFilter.hiddenIptvGroups
+  );
+  const [hiddenSourceIds, setHiddenSourceIds] = useState<string[]>(
+    contentFilter.hiddenSourceIds
+  );
+  const [blockedCategories, setBlockedCategories] = useState<string[]>(
+    contentFilter.blockedCategories
+  );
+  const [customTagInput, setCustomTagInput] = useState("");
+  const [newPinInput, setNewPinInput] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const isLocked = hasPin && unlockedPin === null;
+
+  useEffect(() => {
+    setEnabled(contentFilter.enabled);
+    setDefaultEnabledOnSync(contentFilter.defaultEnabledOnSync);
+    setHideAdultContent(contentFilter.hideAdultContent);
+    setHiddenLibraryIds(contentFilter.hiddenLibraryIds ?? []);
+    setHiddenIptvGroups(contentFilter.hiddenIptvGroups ?? []);
+    setHiddenSourceIds(contentFilter.hiddenSourceIds ?? []);
+    setBlockedCategories(contentFilter.blockedCategories ?? []);
+  }, [contentFilter]);
+
+  useEffect(() => {
+    if (isLocked) return;
+    let cancelled = false;
+    setLoadingCatalog(true);
+    void invoke<ContentFilterCatalogPayload>("get_content_filter_catalog", {
+      serverId: activeServerId,
+    })
+      .then((res) => {
+        if (!cancelled) setCatalog(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingCatalog(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeServerId, isLocked]);
+
+  const handleUnlock = async () => {
+    const clean = pinInput.trim();
+    if (!clean) return;
+    setVerifyingPin(true);
+    try {
+      const ok = await invoke<boolean>("verify_content_filter_pin", {
+        pin: clean,
+      });
+      if (ok) {
+        setUnlockedPin(clean);
+        setPinInput("");
+      } else {
+        showToast("管理密码错误，请重试");
+      }
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setVerifyingPin(false);
+    }
+  };
+
+  const toggleItemInList = (
+    list: string[],
+    setter: React.Dispatch<React.SetStateAction<string[]>>,
+    value: string
+  ) => {
+    if (list.includes(value)) {
+      setter(list.filter((x) => x !== value));
+    } else {
+      setter([...list, value]);
+    }
+  };
+
+  const addCustomCategory = () => {
+    const clean = customTagInput.trim();
+    if (!clean) return;
+    if (
+      !blockedCategories.some((x) => x.toLowerCase() === clean.toLowerCase())
+    ) {
+      setBlockedCategories([...blockedCategories, clean]);
+    }
+    setCustomTagInput("");
+  };
+
+  const persistChanges = async (opts?: { clearPin?: boolean }) => {
+    const cleanNewPin = newPinInput.trim();
+    if (
+      !opts?.clearPin &&
+      cleanNewPin &&
+      (!/^\d{4,8}$/.test(cleanNewPin))
+    ) {
+      showToast("管理密码需为 4 至 8 位数字");
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSave({
+        enabled,
+        defaultEnabledOnSync,
+        hideAdultContent,
+        hiddenLibraryIds,
+        hiddenIptvGroups,
+        hiddenSourceIds,
+        blockedCategories,
+        currentPin: unlockedPin,
+        newPin: opts?.clearPin ? null : cleanNewPin || null,
+        clearPin: Boolean(opts?.clearPin),
+      });
+      if (opts?.clearPin) {
+        setUnlockedPin(null);
+        setNewPinInput("");
+        showToast("已移除分类过滤管理密码并应用最新规则");
+      } else {
+        if (cleanNewPin) {
+          setUnlockedPin(cleanNewPin);
+          setNewPinInput("");
+        }
+        showToast(
+          enabled
+            ? "已启用并更新家庭与长辈分类过滤规则"
+            : "已保存分类过滤配置（当前本机未启用）"
+        );
+      }
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (isLocked) {
+    return (
+      <SettingsGroup title="家庭与长辈分类过滤（已锁定）">
+        <div className="flex flex-col items-center justify-center gap-4 px-6 py-10 text-center">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/[0.06] text-zinc-200 ring-1 ring-white/10">
+            <Lock className="h-5 w-5" />
+          </div>
+          <div>
+            <div className="text-sm font-semibold text-white">
+              家庭分类过滤已受管理密码保护
+            </div>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-400">
+              为防止家中长辈或儿童误触开关或看到已隐藏的分类名称，请输入 4–8 位数字管理密码解锁后再查看或调整过滤列表。
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="password"
+              inputMode="numeric"
+              maxLength={8}
+              placeholder="输入 4-8 位数字密码"
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleUnlock();
+              }}
+              className="w-44 rounded-lg border border-white/12 bg-black/50 px-3 py-1.5 text-center font-mono text-xs tracking-widest text-white placeholder-zinc-600 outline-none focus:border-white/30"
+            />
+            <button
+              type="button"
+              disabled={verifyingPin || pinInput.trim().length < 4}
+              onClick={() => void handleUnlock()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-40"
+            >
+              <Unlock className="h-3.5 w-3.5" />
+              <span>解锁配置</span>
+            </button>
+          </div>
+        </div>
+      </SettingsGroup>
+    );
+  }
+
+  return (
+    <>
+      <SettingsGroup title="家庭与长辈模式总开关">
+        <SettingsRow
+          label="在本机启用分类与媒体库过滤"
+          desc="开启后将从首页焦点横幅、继续观看、最近添加、侧边栏媒体库、全局搜索、相似推荐、电视直播与外部存储中彻底隐藏所选分类"
+          right={<ToggleSwitch checked={enabled} onChange={setEnabled} />}
+        />
+
+        <SettingsRow
+          label="自动屏蔽 18+ / 成人分级与敏感标签"
+          desc="自动拦截 NC-17 / R-18 / X / Adult / NSFW / 18+ / 成人 / 情色 / 伦理 等分级与流派标签（无需逐个手动勾选）"
+          right={
+            <ToggleSwitch
+              checked={hideAdultContent}
+              onChange={setHideAdultContent}
+            />
+          }
+        />
+
+        <SettingsRow
+          label="云同步至新设备时默认开启过滤"
+          desc="给父母的客厅电视 (Apple TV / Android TV)、iPad 或电脑拉取加密云同步配置时，自动在新设备上激活下方过滤列表"
+          right={
+            <ToggleSwitch
+              checked={defaultEnabledOnSync}
+              onChange={setDefaultEnabledOnSync}
+            />
+          }
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title="隐藏指定的媒体库、直播分组与挂载源">
+        <div className="space-y-3 px-4 py-3.5">
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="text-[13px] font-medium text-zinc-100">
+                隐藏 Emby / Jellyfin 媒体库视图
+              </div>
+              <div className="mt-0.5 text-[11.5px] text-zinc-500">
+                点选要对家人隐藏的媒体库（红色高亮代表已隐藏，其下所有影片均不会出现在首页或搜索中）
+              </div>
+            </div>
+            {loadingCatalog && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-400" />
+            )}
+          </div>
+          {catalog && catalog.libraries.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {catalog.libraries.map((lib) => {
+                const hidden = hiddenLibraryIds.includes(lib.Id);
+                return (
+                  <button
+                    key={lib.Id}
+                    type="button"
+                    onClick={() =>
+                      toggleItemInList(
+                        hiddenLibraryIds,
+                        setHiddenLibraryIds,
+                        lib.Id
+                      )
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                      hidden
+                        ? "bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/35"
+                        : "bg-white/[0.05] text-zinc-300 ring-1 ring-white/10 hover:bg-white/[0.1]"
+                    }`}
+                  >
+                    {hidden ? (
+                      <EyeOff className="h-3 w-3 text-rose-300" />
+                    ) : (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    )}
+                    <span>{lib.Name}</span>
+                    <span className="text-[10px] opacity-70">
+                      {hidden ? "已隐藏" : "显示"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="text-[11.5px] text-zinc-500">
+              {activeServerId
+                ? "暂未读取到媒体库列表（请确认服务器在线）"
+                : "连接媒体服务器后可在此勾选需要隐藏的媒体库"}
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-3 px-4 py-3.5">
+          <div>
+            <div className="text-[13px] font-medium text-zinc-100">
+              隐藏 IPTV 电视直播分组
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-zinc-500">
+              过滤父母不需要看到的直播频道分组（如购物台、测试源或特定地区频道）
+            </div>
+          </div>
+          {catalog && catalog.iptvGroups.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {catalog.iptvGroups.map((grp) => {
+                const hidden = hiddenIptvGroups.includes(grp);
+                return (
+                  <button
+                    key={grp}
+                    type="button"
+                    onClick={() =>
+                      toggleItemInList(
+                        hiddenIptvGroups,
+                        setHiddenIptvGroups,
+                        grp
+                      )
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                      hidden
+                        ? "bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/35"
+                        : "bg-white/[0.05] text-zinc-300 ring-1 ring-white/10 hover:bg-white/[0.1]"
+                    }`}
+                  >
+                    {hidden ? (
+                      <EyeOff className="h-3 w-3 text-rose-300" />
+                    ) : (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    )}
+                    <span>{grp}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="text-[11.5px] text-zinc-500">
+              导入 M3U / TXT 直播源后可在此一键勾选需要隐藏的直播分组
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-3 px-4 py-3.5">
+          <div>
+            <div className="text-[13px] font-medium text-zinc-100">
+              隐藏外部 WebDAV / 本地挂载存储源
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-zinc-500">
+              隐藏私人网盘或指定挂载目录，避免出现在外部片源海报墙与全局搜索中
+            </div>
+          </div>
+          {catalog && catalog.externalSources.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {catalog.externalSources.map((src) => {
+                const hidden = hiddenSourceIds.includes(src.id);
+                return (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() =>
+                      toggleItemInList(
+                        hiddenSourceIds,
+                        setHiddenSourceIds,
+                        src.id
+                      )
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                      hidden
+                        ? "bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/35"
+                        : "bg-white/[0.05] text-zinc-300 ring-1 ring-white/10 hover:bg-white/[0.1]"
+                    }`}
+                  >
+                    {hidden ? (
+                      <EyeOff className="h-3 w-3 text-rose-300" />
+                    ) : (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    )}
+                    <span>{src.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="text-[11.5px] text-zinc-500">
+              当前暂无已挂载的 WebDAV 或本地媒体目录
+            </div>
+          )}
+        </div>
+      </SettingsGroup>
+
+      <SettingsGroup title="按流派 / 题材关键词过滤">
+        <div className="space-y-3 px-4 py-3.5">
+          <div>
+            <div className="text-[13px] font-medium text-zinc-100">
+              屏蔽指定分类标签或关键词
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-zinc-500">
+              匹配媒体库名、影片流派 (Genres)、分级、直播分组及外部目录标题；点击下方常用标签或输入自定义词条
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {PRESET_FILTER_CATEGORIES.map((tag) => {
+              const active = blockedCategories.some(
+                (x) => x.toLowerCase() === tag.toLowerCase()
+              );
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => {
+                    if (active) {
+                      setBlockedCategories(
+                        blockedCategories.filter(
+                          (x) => x.toLowerCase() !== tag.toLowerCase()
+                        )
+                      );
+                    } else {
+                      setBlockedCategories([...blockedCategories, tag]);
+                    }
+                  }}
+                  className={`rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                    active
+                      ? "bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/35"
+                      : "bg-white/[0.04] text-zinc-400 ring-1 ring-white/10 hover:text-zinc-200"
+                  }`}
+                >
+                  {active ? `已屏蔽 · ${tag}` : `+ ${tag}`}
+                </button>
+              );
+            })}
+          </div>
+
+          {blockedCategories.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {blockedCategories.map((tag) => (
+                <span
+                  key={tag}
+                  className="inline-flex items-center gap-1 rounded-md bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-200 ring-1 ring-white/10"
+                >
+                  <span>{tag}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBlockedCategories(
+                        blockedCategories.filter((x) => x !== tag)
+                      )
+                    }
+                    className="text-zinc-400 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-center gap-2 pt-1">
+            <input
+              type="text"
+              placeholder="输入自定义屏蔽分类或关键词（回车添加）"
+              value={customTagInput}
+              onChange={(e) => setCustomTagInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addCustomCategory();
+                }
+              }}
+              className="w-72 rounded-lg border border-white/10 bg-black/45 px-3 py-1.5 text-xs text-white placeholder-zinc-600 outline-none focus:border-white/30"
+            />
+            <button
+              type="button"
+              onClick={addCustomCategory}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs text-zinc-200 hover:bg-white/[0.12]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>添加词条</span>
+            </button>
+          </div>
+        </div>
+      </SettingsGroup>
+
+      <SettingsGroup title="分类过滤管理密码（防误触与隐藏分类名称）">
+        <SettingsRow
+          label={hasPin ? "修改管理密码（已启用硬件加密 PIN 锁）" : "设置 4–8 位数字管理密码（推荐）"}
+          desc="启用后进入本页需先验证密码，既可防止父母误关过滤开关，也不会在设置页暴露任何已隐藏的分类名称（密码仅使用本机硬件密钥库加密保存）"
+          right={
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                placeholder={hasPin ? "留空保持原密码" : "选填 4-8 位数字"}
+                value={newPinInput}
+                onChange={(e) => setNewPinInput(e.target.value)}
+                className="w-40 rounded-lg border border-white/10 bg-black/45 px-2.5 py-1.5 font-mono text-xs text-white placeholder-zinc-600 outline-none focus:border-white/30"
+              />
+              {hasPin && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void persistChanges({ clearPin: true })}
+                  className="rounded-lg border border-rose-400/25 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20"
+                >
+                  清除密码
+                </button>
+              )}
+            </div>
+          }
+        />
+
+        <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+          <div className="text-[11px] text-zinc-400">
+            修改后点击右侧保存即可立即刷新首页推荐、媒体库、电视直播与外部存储视图
+          </div>
+          <div className="flex items-center gap-2">
+            {hasPin && unlockedPin && (
+              <button
+                type="button"
+                onClick={() => setUnlockedPin(null)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.1]"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>重新锁定</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void persistChanges()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-50"
+            >
+              {saving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              )}
+              <span>保存并立即生效</span>
+            </button>
+          </div>
+        </div>
+      </SettingsGroup>
+    </>
   );
 };
 

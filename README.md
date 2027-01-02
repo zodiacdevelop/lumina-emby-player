@@ -69,6 +69,7 @@
 - **双语双字幕与 HDR 图形字幕压暗**：内置 `libass` 满帧渲染复杂 ASS / SSA 特效字幕，原生支持**主字幕 + 副字幕 (`secondary-sid`) 双语同显**（独立顶部/底部位置、ASS 定位覆盖与独立时间偏移）；支持在 HDR 直通模式下调节字幕峰值亮度（`80 ~ 300 nits`）及蓝光原盘 **PGS (`.sup`) 图形字幕灰阶柔化**；支持拖入本地字幕、服务端远程字幕、**OpenSubtitles REST API v1** 与 Assrt 在线搜索。
 - **内置超分滤镜、画面微调与自定义 `mpv.conf`**：内置免外链 **Anime4K（轻量 / 高质还原）**、**电影超分（AMD CAS）** 与 **影院去色带** GLSL 着色器预设并支持导入自定义 `.glsl`；播放页「音画与超分」抽屉支持亮度 / 对比度 / 饱和度 / Gamma / 锐度微调、音频偏移（`audio-delay`）与一键无损 PNG 截图（`S`）；设置页提供安全过滤黑名单保护的专家模式自定义 `mpv.conf`。
 - **端到端加密跨设备全量云同步 & 跨服聚合检索**：支持使用 **PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305** 本地口令加密后将**媒体服务器、多线路、IPTV 直播订阅源、WebDAV 外部挂载源、快捷键、跳片头规则与历史**全量同步至 **WebDAV / GitHub 私有 Gist / S3-R2**；`Ctrl/⌘ + K` 支持并发跨所有已连接服务器与外部挂载源聚合搜索；详情页支持可点击演职员作品、合集（BoxSet）与相似影片推荐；外部影库优先解析本地 Kodi/Emby `.nfo` 与本地 `poster.jpg`/`fanart.jpg`，支持多版本归组与手动「修正匹配 (Fix Match)」。
+- **家庭与长辈分类过滤（防误触与硬件加密 PIN 锁）**：支持在 Windows、macOS、iOS / iPadOS、Apple TV tvOS 与 Android / Android TV 全端按需隐藏指定的 **Emby / Jellyfin 媒体库视图**、**IPTV 直播分组**、**WebDAV 外部挂载源**及**自定义流派/题材标签**（内置一键 `18+` / 成人分级与敏感词条拦截），在首页焦点横幅、继续观看、最近添加、侧边栏、全局搜索与相似推荐中实现零泄露过滤；可选设置 4–8 位数字管理密码（经本机硬件钥匙串加密存储）锁定设置面板，并支持在加密云同步至父母的客厅电视或平板时默认自动启用过滤。
 - **下一集后台预缓冲 & Jellyfin Media Segments**：在剧集末尾自动预解析下一集 `PlaybackInfo` 并预热 302 CDN 连接实现秒切；原生兼容 Jellyfin 10.10+ **Media Segments API** 自动识别片头片尾区间。
 - **全场景进度条悬停画面预览与高帧率弹幕引擎**：完整兼容 Emby `.bif`、Jellyfin 网格雪碧图与 `libmpv` 离屏实时关键帧缩略图提取；接入弹弹 Play 弹幕库（元数据 + 前 `16 MB` 哈希精准匹配）；预挂载 `scaletempo` 滤镜实现长按 `→` 静默无顿挫倍速快进。
 
@@ -172,6 +173,7 @@ lumina-emby-player/
 │   ├── lumina-core/            # 零 UI/Tauri 依赖的跨平台纯 Rust 核心库
 │   │   └── src/
 │   │       ├── traits.rs       # 平台抽象 Trait（CoreEventSink / CoreSpawner / SecretVault）
+│   │       ├── content_filter.rs # 家庭与长辈分类过滤引擎（媒体库/分级/流派/直播组/外部源零泄露拦截与常量时间 PIN 校验）
 │   │       ├── media_ext.rs    # 媒体扩展名与图片协议 URL 规范化
 │   │       ├── emby.rs         # Emby / Jellyfin 双协议客户端、Media Segments、演职员/合集/相似推荐
 │   │       ├── proxy.rs        # 系统代理感知、纯 SOCKS5 隧道桥接与 302 HTTP Range 流中继
@@ -236,9 +238,9 @@ lumina-emby-player/
 cd clients/apple && xcodegen generate
 open LuminaApple.xcodeproj   # 选择 LuminaIOS 或 LuminaTV 真机/模拟器签名运行
 
-# 2. Android 手机 / 平板 / Android TV：编译 JNI 动态库并打包通用 APK
+# 2. Android 手机 / 平板 / Android TV：编译 JNI 动态库并打包通用 Release APK
 ./scripts/build-android-jni.sh
-cd clients/android && gradle assembleDebug
+cd clients/android && gradle assembleRelease
 ```
 
 ---

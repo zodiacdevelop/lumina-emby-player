@@ -128,7 +128,19 @@ impl IptvManager {
         }
     }
 
+    pub fn list_all_raw_groups(&self) -> Vec<String> {
+        let guard = self.state.read();
+        let mut groups = Vec::new();
+        for ch in &guard.channels {
+            if !ch.group.trim().is_empty() && !groups.contains(&ch.group) {
+                groups.push(ch.group.clone());
+            }
+        }
+        groups
+    }
+
     pub fn get_state_payload(&self) -> LiveTvStatePayload {
+        let filter = self.storage.config.read().settings.content_filter.clone();
         let guard = self.state.read();
         let epg_map = self.epg_cache.read();
         let favs = &guard.favorite_ids;
@@ -141,6 +153,9 @@ impl IptvManager {
         let mut channels = Vec::with_capacity(guard.channels.len());
 
         for ch in &guard.channels {
+            if filter.is_iptv_channel_hidden(&ch.name, &ch.group) {
+                continue;
+            }
             if !groups.contains(&ch.group) {
                 groups.push(ch.group.clone());
             }

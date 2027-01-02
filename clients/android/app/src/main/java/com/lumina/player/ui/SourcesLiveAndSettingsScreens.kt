@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.lumina.player.core.LuminaUiState
 import com.lumina.player.core.LuminaViewModel
+import uniffi.lumina_ffi.FfiContentFilterUpdate
 import uniffi.lumina_ffi.FfiSyncConfigInput
 
 @Composable
@@ -434,6 +436,11 @@ fun SettingsSyncScreen(
             }
         }
 
+        // Family & Parent Category Filtering Section
+        item {
+            FamilyContentFilterAndroidCard(state = state, vm = vm)
+        }
+
         // E2E Cloud Sync Section
         item {
             Surface(
@@ -641,6 +648,330 @@ fun SettingsSyncScreen(
                             Text("删除", color = Color(0xFFEF4444))
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+private val androidPresetFilterTags = listOf(
+    "恐怖", "惊悚", "血腥", "成人", "情色", "动漫", "二次元", "购物", "测试"
+)
+
+@Composable
+private fun FamilyContentFilterAndroidCard(
+    state: LuminaUiState,
+    vm: LuminaViewModel
+) {
+    val cf = state.contentFilter
+    var unlockedPin by remember { mutableStateOf<String?>(null) }
+    var pinAttempt by remember { mutableStateOf("") }
+
+    var enabled by remember(cf) { mutableStateOf(cf.enabled) }
+    var defaultEnabledOnSync by remember(cf) { mutableStateOf(cf.defaultEnabledOnSync) }
+    var hideAdultContent by remember(cf) { mutableStateOf(cf.hideAdultContent) }
+    var hiddenLibraryIds by remember(cf) { mutableStateOf(cf.hiddenLibraryIds) }
+    var hiddenIptvGroups by remember(cf) { mutableStateOf(cf.hiddenIptvGroups) }
+    var hiddenSourceIds by remember(cf) { mutableStateOf(cf.hiddenSourceIds) }
+    var blockedCategories by remember(cf) { mutableStateOf(cf.blockedCategories) }
+    var customTagInput by remember { mutableStateOf("") }
+    var newPinInput by remember { mutableStateOf("") }
+
+    val isLocked = cf.hasPin && unlockedPin == null
+
+    LaunchedEffect(isLocked, state.activeServerId) {
+        if (!isLocked) {
+            vm.loadFilterCatalog()
+        }
+    }
+
+    Surface(
+        color = LuminaSurface,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "家庭与长辈分类过滤（防误触与默认隐藏）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (cf.hasPin && unlockedPin != null) {
+                    TextButton(onClick = { unlockedPin = null }) {
+                        Text("重新锁定", color = Color.White.copy(alpha = 0.8f))
+                    }
+                }
+            }
+
+            if (isLocked) {
+                Text(
+                    text = "已启用家庭分类过滤管理密码。输入 4–8 位数字密码后方可查看或修改已隐藏的媒体库与分类名称。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = pinAttempt,
+                        onValueChange = { pinAttempt = it },
+                        label = { Text("输入 4-8 位数字密码") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            val clean = pinAttempt.trim()
+                            if (vm.verifyFilterPin(clean)) {
+                                unlockedPin = clean
+                                pinAttempt = ""
+                                vm.loadFilterCatalog()
+                            } else {
+                                vm.showToast("分类过滤管理密码错误", isError = true)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
+                    ) {
+                        Text("解锁配置")
+                    }
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("在本机启用分类与媒体库过滤", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "从首页推荐、媒体库、全局搜索、电视直播与 WebDAV 中彻底隐藏所选分类",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+                    Switch(checked = enabled, onCheckedChange = { enabled = it })
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("自动屏蔽 18+ / 成人分级与敏感标签", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "自动拦截 NC-17 / R-18 / Adult / NSFW / 成人 / 情色 等分级与标签",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+                    Switch(checked = hideAdultContent, onCheckedChange = { hideAdultContent = it })
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("云同步至新设备时默认开启过滤", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "给父母的客厅电视 (Android TV / Apple TV) 拉取云同步配置时自动开启过滤",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+                    Switch(checked = defaultEnabledOnSync, onCheckedChange = { defaultEnabledOnSync = it })
+                }
+
+                if (state.filterCatalog.libraries.isNotEmpty()) {
+                    Text(
+                        "点击隐藏指定的媒体库（选中代表对家人隐藏）：",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.8f)
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(state.filterCatalog.libraries, key = { it.id }) { lib ->
+                            val hidden = hiddenLibraryIds.contains(lib.id)
+                            FilterChip(
+                                selected = hidden,
+                                onClick = {
+                                    hiddenLibraryIds = if (hidden) {
+                                        hiddenLibraryIds - lib.id
+                                    } else {
+                                        hiddenLibraryIds + lib.id
+                                    }
+                                },
+                                label = { Text(if (hidden) "已隐藏 · ${lib.name}" else lib.name) }
+                            )
+                        }
+                    }
+                }
+
+                if (state.filterCatalog.iptvGroups.isNotEmpty()) {
+                    Text(
+                        "点击隐藏指定的电视直播分组：",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.8f)
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(state.filterCatalog.iptvGroups) { grp ->
+                            val hidden = hiddenIptvGroups.contains(grp)
+                            FilterChip(
+                                selected = hidden,
+                                onClick = {
+                                    hiddenIptvGroups = if (hidden) {
+                                        hiddenIptvGroups - grp
+                                    } else {
+                                        hiddenIptvGroups + grp
+                                    }
+                                },
+                                label = { Text(if (hidden) "已隐藏 · $grp" else grp) }
+                            )
+                        }
+                    }
+                }
+
+                if (state.filterCatalog.externalSources.isNotEmpty()) {
+                    Text(
+                        "点击隐藏指定的 WebDAV 存储源：",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.8f)
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(state.filterCatalog.externalSources, key = { it.id }) { src ->
+                            val hidden = hiddenSourceIds.contains(src.id)
+                            FilterChip(
+                                selected = hidden,
+                                onClick = {
+                                    hiddenSourceIds = if (hidden) {
+                                        hiddenSourceIds - src.id
+                                    } else {
+                                        hiddenSourceIds + src.id
+                                    }
+                                },
+                                label = { Text(if (hidden) "已隐藏 · ${src.name}" else src.name) }
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    "按流派 / 分类标签屏蔽：",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.8f)
+                )
+                val allDisplayTags = remember(blockedCategories) {
+                    (androidPresetFilterTags + blockedCategories).distinctBy { it.lowercase() }
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(allDisplayTags) { tag ->
+                        val active = blockedCategories.any { it.equals(tag, ignoreCase = true) }
+                        FilterChip(
+                            selected = active,
+                            onClick = {
+                                blockedCategories = if (active) {
+                                    blockedCategories.filterNot { it.equals(tag, ignoreCase = true) }
+                                } else {
+                                    blockedCategories + tag
+                                }
+                            },
+                            label = { Text(if (active) "已屏蔽 · $tag" else "+ $tag") }
+                        )
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = customTagInput,
+                        onValueChange = { customTagInput = it },
+                        label = { Text("添加自定义屏蔽分类词条") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val clean = customTagInput.trim()
+                            if (clean.isNotEmpty() && blockedCategories.none { it.equals(clean, ignoreCase = true) }) {
+                                blockedCategories = blockedCategories + clean
+                            }
+                            customTagInput = ""
+                        }
+                    ) {
+                        Text("添加", color = Color.White)
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = newPinInput,
+                        onValueChange = { newPinInput = it },
+                        label = {
+                            Text(
+                                if (cf.hasPin) "修改 4-8 位数字密码（留空保持不变）"
+                                else "设置 4-8 位数字管理密码（选填，推荐）"
+                            )
+                        },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (cf.hasPin) {
+                        TextButton(
+                            onClick = {
+                                vm.saveContentFilter(
+                                    FfiContentFilterUpdate(
+                                        enabled = enabled,
+                                        defaultEnabledOnSync = defaultEnabledOnSync,
+                                        hideAdultContent = hideAdultContent,
+                                        hiddenLibraryIds = hiddenLibraryIds,
+                                        hiddenIptvGroups = hiddenIptvGroups,
+                                        hiddenSourceIds = hiddenSourceIds,
+                                        blockedCategories = blockedCategories,
+                                        currentPin = unlockedPin,
+                                        newPin = null,
+                                        clearPin = true
+                                    )
+                                ) {
+                                    unlockedPin = null
+                                    newPinInput = ""
+                                }
+                            }
+                        ) {
+                            Text("清除密码", color = Color(0xFFEF4444))
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        val trimmedNewPin = newPinInput.trim().ifEmpty { null }
+                        vm.saveContentFilter(
+                            FfiContentFilterUpdate(
+                                enabled = enabled,
+                                defaultEnabledOnSync = defaultEnabledOnSync,
+                                hideAdultContent = hideAdultContent,
+                                hiddenLibraryIds = hiddenLibraryIds,
+                                hiddenIptvGroups = hiddenIptvGroups,
+                                hiddenSourceIds = hiddenSourceIds,
+                                blockedCategories = blockedCategories,
+                                currentPin = unlockedPin,
+                                newPin = trimmedNewPin,
+                                clearPin = false
+                            )
+                        ) {
+                            if (trimmedNewPin != null) {
+                                unlockedPin = trimmedNewPin
+                                newPinInput = ""
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("保存家庭分类过滤并立即生效", fontWeight = FontWeight.Bold)
                 }
             }
         }
