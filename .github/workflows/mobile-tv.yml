@@ -178,15 +178,15 @@ jobs:
       - name: Build liblumina_ffi.so (arm64-v8a & x86_64) + Kotlin UniFFI bindings
         run: ./scripts/build-android-jni.sh
 
-      - name: Compile Universal Android & Android TV APK (Jetpack Compose + Media3)
+      - name: Compile Universal Android & Android TV Release APK (Jetpack Compose + Media3)
         working-directory: clients/android
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Stage Universal Android Phone / Tablet / Android TV APK
         run: |
           set -euo pipefail
           mkdir -p artifacts/android
-          cp -f clients/android/app/build/outputs/apk/debug/app-debug.apk \
+          cp -f clients/android/app/build/outputs/apk/release/app-release.apk \
             artifacts/android/Lumina-Android-Mobile-TV-Universal.apk
           ls -lh artifacts/android
 

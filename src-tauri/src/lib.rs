@@ -7,8 +7,8 @@ pub mod thumbnailer;
 pub mod updater;
 
 pub use lumina_core::{
-    danmaku, downloads, emby, fs_utils, iptv, media_ext, proxy, shaders, sources, storage,
-    subtitle, sync, traits, trickplay,
+    content_filter, danmaku, downloads, emby, fs_utils, iptv, media_ext, proxy, shaders, sources,
+    storage, subtitle, sync, traits, trickplay,
 };
 
 struct TauriEventSink(AppHandle);
@@ -138,6 +138,7 @@ pub struct BootstrapPayload {
     pub servers: Vec<PublicServerProfile>,
     pub active_server_id: Option<String>,
     pub settings: PlayerSettings,
+    pub content_filter_has_pin: bool,
     pub proxy_status: ProxyStatusInfo,
     pub series_skip_rules: HashMap<String, SeriesSkipRule>,
     pub local_history: Vec<LocalPlaybackRecord>,
@@ -255,10 +256,72 @@ async fn flush_previous_session_on_switch(state: &AppState) {
     }
 }
 
+fn sanitize_settings_for_frontend(mut settings: PlayerSettings) -> PlayerSettings {
+    settings.content_filter.pin_code = None;
+    settings
+}
+
+fn dedup_trimmed_strings(items: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentFilterCatalogPayload {
+    pub libraries: Vec<EmbyMediaItem>,
+    pub iptv_groups: Vec<String>,
+    pub external_sources: Vec<sources::ExternalStorageSource>,
+    pub has_pin: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentFilterUpdatePayload {
+    pub enabled: bool,
+    #[serde(default)]
+    pub default_enabled_on_sync: bool,
+    #[serde(default = "default_true_flag")]
+    pub hide_adult_content: bool,
+    #[serde(default)]
+    pub hidden_library_ids: Vec<String>,
+    #[serde(default)]
+    pub hidden_iptv_groups: Vec<String>,
+    #[serde(default)]
+    pub hidden_source_ids: Vec<String>,
+    #[serde(default)]
+    pub blocked_categories: Vec<String>,
+    #[serde(default)]
+    pub current_pin: Option<String>,
+    #[serde(default)]
+    pub new_pin: Option<String>,
+    #[serde(default)]
+    pub clear_pin: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentFilterSaveResult {
+    pub settings: PlayerSettings,
+    pub has_pin: bool,
+}
+
 #[tauri::command]
 fn get_bootstrap_state(state: State<'_, AppState>) -> BootstrapPayload {
     let cfg = state.storage.config.read();
     let servers = cfg.servers.iter().map(PublicServerProfile::from).collect();
+    let content_filter_has_pin = cfg.settings.content_filter.has_pin();
+    let clean_settings = sanitize_settings_for_frontend(cfg.settings.clone());
     let mpv_st = state.mpv.state.lock();
 
     let mut startup_video_path = None;
@@ -276,7 +339,8 @@ fn get_bootstrap_state(state: State<'_, AppState>) -> BootstrapPayload {
     BootstrapPayload {
         servers,
         active_server_id: cfg.active_server_id.clone(),
-        settings: cfg.settings.clone(),
+        settings: clean_settings,
+        content_filter_has_pin,
         proxy_status: state.proxy.current_status(),
         series_skip_rules: cfg.series_skip_rules.clone(),
         local_history: cfg.local_history.clone(),
@@ -468,15 +532,21 @@ fn mpv_relevant_settings_changed(a: &PlayerSettings, b: &PlayerSettings) -> bool
 #[tauri::command]
 fn update_player_settings(
     state: State<'_, AppState>,
-    settings: PlayerSettings,
+    mut settings: PlayerSettings,
 ) -> Result<PlayerSettings, String> {
-    let (proxy_changed, mpv_changed) = {
+    let (proxy_changed, mpv_changed, saved_clean) = {
         let mut cfg = state.storage.config.write();
+        if cfg.settings.content_filter.has_pin() {
+            // When PIN lock is active, content_filter mutations must pass through `save_content_filter_settings`
+            settings.content_filter = cfg.settings.content_filter.clone();
+        } else {
+            settings.content_filter.pin_code = cfg.settings.content_filter.pin_code.clone();
+        }
         let p_chg = cfg.settings.proxy_mode != settings.proxy_mode
             || cfg.settings.custom_proxy_url != settings.custom_proxy_url;
         let m_chg = mpv_relevant_settings_changed(&cfg.settings, &settings);
         cfg.settings = settings.clone();
-        (p_chg, m_chg)
+        (p_chg, m_chg, sanitize_settings_for_frontend(cfg.settings.clone()))
     };
     state.storage.save();
     if proxy_changed {
@@ -487,7 +557,94 @@ fn update_player_settings(
     if mpv_changed {
         state.mpv.apply_hdr_and_audio_settings(&settings);
     }
-    Ok(settings)
+    Ok(saved_clean)
+}
+
+#[tauri::command]
+async fn get_content_filter_catalog(
+    state: State<'_, AppState>,
+    server_id: Option<String>,
+) -> Result<ContentFilterCatalogPayload, String> {
+    let resolved_sid = server_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| state.storage.config.read().active_server_id.clone());
+
+    let mut libraries = Vec::new();
+    if let Some(sid) = resolved_sid {
+        if let Some(srv) = state.storage.get_server(&sid) {
+            let dev = state.storage.device_id();
+            if let Ok(views) = state.emby.get_views_raw(&srv, &dev).await {
+                libraries = views;
+            }
+        }
+    }
+
+    let iptv_groups = state.iptv.list_all_raw_groups();
+    let external_sources = state.sources.list_all_raw_sources();
+    let has_pin = state.storage.config.read().settings.content_filter.has_pin();
+
+    Ok(ContentFilterCatalogPayload {
+        libraries,
+        iptv_groups,
+        external_sources,
+        has_pin,
+    })
+}
+
+#[tauri::command]
+fn verify_content_filter_pin(state: State<'_, AppState>, pin: String) -> bool {
+    state
+        .storage
+        .config
+        .read()
+        .settings
+        .content_filter
+        .verify_pin(&pin)
+}
+
+#[tauri::command]
+fn save_content_filter_settings(
+    state: State<'_, AppState>,
+    payload: ContentFilterUpdatePayload,
+) -> Result<ContentFilterSaveResult, String> {
+    let clean_new_pin = payload
+        .new_pin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref np) = clean_new_pin {
+        if np.len() < 4 || np.len() > 8 || !np.chars().all(|c| c.is_ascii_digit()) {
+            return Err("管理密码需为 4 至 8 位数字".to_string());
+        }
+    }
+
+    let (clean_settings, has_pin) = {
+        let mut cfg = state.storage.config.write();
+        let cf = &mut cfg.settings.content_filter;
+        if cf.has_pin() && !cf.verify_pin(payload.current_pin.as_deref().unwrap_or("")) {
+            return Err("分类过滤管理密码错误".to_string());
+        }
+        cf.enabled = payload.enabled;
+        cf.default_enabled_on_sync = payload.default_enabled_on_sync;
+        cf.hide_adult_content = payload.hide_adult_content;
+        cf.hidden_library_ids = dedup_trimmed_strings(payload.hidden_library_ids);
+        cf.hidden_iptv_groups = dedup_trimmed_strings(payload.hidden_iptv_groups);
+        cf.hidden_source_ids = dedup_trimmed_strings(payload.hidden_source_ids);
+        cf.blocked_categories = dedup_trimmed_strings(payload.blocked_categories);
+        if payload.clear_pin {
+            cf.pin_code = None;
+        } else if let Some(np) = clean_new_pin {
+            cf.pin_code = Some(np);
+        }
+        let now_has_pin = cf.has_pin();
+        (sanitize_settings_for_frontend(cfg.settings.clone()), now_has_pin)
+    };
+    state.storage.save();
+    Ok(ContentFilterSaveResult {
+        settings: clean_settings,
+        has_pin,
+    })
 }
 
 #[tauri::command]
@@ -598,14 +755,8 @@ async fn login_emby_server(
         vault_override: Some(VaultHandle(state.storage.vault.clone())),
     };
 
-    let pub_profile = PublicServerProfile::from(&server_profile);
-    {
-        let mut cfg = state.storage.config.write();
-        cfg.active_server_id = Some(server_profile.id.clone());
-        cfg.servers.push(server_profile);
-    }
-    state.storage.save();
-    Ok(pub_profile)
+    let saved_profile = state.storage.upsert_server_profile(server_profile);
+    Ok(PublicServerProfile::from(&saved_profile))
 }
 
 #[tauri::command]
@@ -2199,7 +2350,7 @@ fn hide_to_tray(
         state.storage.save();
     }
     hide_window_to_tray_inner(&app, &state);
-    state.storage.config.read().settings.clone()
+    sanitize_settings_for_frontend(state.storage.config.read().settings.clone())
 }
 
 #[tauri::command]
@@ -2630,7 +2781,7 @@ pub fn run() {
                 initial_settings.custom_proxy_url.clone(),
                 spawner.clone(),
             );
-            let emby = Arc::new(EmbyClient::new(proxy.clone()));
+            let emby = Arc::new(EmbyClient::with_storage(proxy.clone(), storage.clone()));
             let danmaku = Arc::new(DanmakuService::new(proxy.clone()));
             let subtitle = Arc::new(SubtitleService::new(proxy.clone()));
             let trickplay = TrickplayService::new(proxy.clone(), &app_cache_dir);
@@ -2958,6 +3109,9 @@ pub fn run() {
             update_os_now_playing,
             get_mpv_telemetry,
             update_player_settings,
+            get_content_filter_catalog,
+            verify_content_filter_pin,
+            save_content_filter_settings,
             save_series_skip_rule,
             clear_local_cache,
             login_emby_server,

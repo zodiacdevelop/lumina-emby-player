@@ -476,6 +476,10 @@ struct SettingsAndSyncView: View {
                 }
                 .padding(.horizontal, 20)
 
+                // Section 1.5: Family & Parent Category Filtering ("家庭与长辈分类过滤")
+                FamilyContentFilterAppleCard()
+                    .padding(.horizontal, 20)
+
                 // Section 2: E2E Encrypted Cloud Sync (ChaCha20-Poly1305)
                 VStack(alignment: .leading, spacing: 12) {
                     Text("端到端加密全量云同步 (ChaCha20-Poly1305)")
@@ -696,6 +700,299 @@ struct SettingsAndSyncView: View {
             syncGistId = (cs["gistId"] as? String) ?? ""
             syncToken = (cs["secretToken"] as? String) ?? ""
             syncPassphrase = (cs["passphrase"] as? String) ?? ""
+        }
+    }
+}
+
+private let applePresetFilterTags = [
+    "恐怖", "惊悚", "血腥", "成人", "情色", "动漫", "二次元", "购物", "测试",
+]
+
+struct FamilyContentFilterAppleCard: View {
+    @EnvironmentObject private var vm: LuminaAppViewModel
+
+    @State private var unlockedPin: String?
+    @State private var pinAttempt = ""
+    @State private var enabled = false
+    @State private var defaultEnabledOnSync = false
+    @State private var hideAdultContent = true
+    @State private var hiddenLibraryIds: [String] = []
+    @State private var hiddenIptvGroups: [String] = []
+    @State private var hiddenSourceIds: [String] = []
+    @State private var blockedCategories: [String] = []
+    @State private var customTagInput = ""
+    @State private var newPinInput = ""
+    @State private var isSaving = false
+
+    private var isLocked: Bool {
+        vm.contentFilter.hasPin && unlockedPin == nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("家庭与长辈分类过滤（防误触与默认隐藏）", systemImage: "shield.lefthalf.filled")
+                    .font(.title3.bold())
+                Spacer()
+                if vm.contentFilter.hasPin && unlockedPin != nil {
+                    Button("重新锁定") {
+                        unlockedPin = nil
+                    }
+                    .font(.caption.bold())
+                }
+            }
+
+            if isLocked {
+                Text("已启用家庭分类过滤管理密码。输入 4–8 位数字密码后方可查看或修改已隐藏的媒体库与分类标签。")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.7))
+
+                HStack(spacing: 10) {
+                    SecureField("输入 4-8 位数字密码", text: $pinAttempt)
+                        .padding(11)
+                        .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+
+                    Button("解锁") {
+                        let clean = pinAttempt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if vm.verifyFilterPin(clean) {
+                            unlockedPin = clean
+                            pinAttempt = ""
+                            Task { await vm.loadFilterCatalog() }
+                        } else {
+                            vm.errorMessage = "分类过滤管理密码错误"
+                        }
+                    }
+                    .font(.subheadline.bold())
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .background(LuminaPalette.accent, in: RoundedRectangle(cornerRadius: 10))
+                    .foregroundStyle(.white)
+                    .buttonStyle(.plain)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("在本机启用分类与媒体库过滤", isOn: $enabled)
+                    Toggle("自动屏蔽 18+ / 成人分级与敏感标签", isOn: $hideAdultContent)
+                    Toggle("云同步至新设备（如客厅 Apple TV）时默认开启过滤", isOn: $defaultEnabledOnSync)
+
+                    if !vm.filterCatalog.libraries.isEmpty {
+                        Text("点击隐藏指定的媒体库（红色代表对家人隐藏）：")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white.opacity(0.78))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(vm.filterCatalog.libraries, id: \.id) { lib in
+                                    let hidden = hiddenLibraryIds.contains(lib.id)
+                                    Button {
+                                        toggleValue(&hiddenLibraryIds, lib.id)
+                                    } label: {
+                                        Label(
+                                            hidden ? "\(lib.name) · 已隐藏" : lib.name,
+                                            systemImage: hidden ? "eye.slash.fill" : "eye"
+                                        )
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            hidden ? Color.red.opacity(0.32) : Color.white.opacity(0.08),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(.white)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    if !vm.filterCatalog.iptvGroups.isEmpty {
+                        Text("点击隐藏指定的电视直播分组：")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white.opacity(0.78))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(vm.filterCatalog.iptvGroups, id: \.self) { grp in
+                                    let hidden = hiddenIptvGroups.contains(grp)
+                                    Button {
+                                        toggleValue(&hiddenIptvGroups, grp)
+                                    } label: {
+                                        Text(hidden ? "已隐藏 · \(grp)" : grp)
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                hidden ? Color.red.opacity(0.32) : Color.white.opacity(0.08),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(.white)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    if !vm.filterCatalog.externalSources.isEmpty {
+                        Text("点击隐藏指定的 WebDAV 存储源：")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white.opacity(0.78))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(vm.filterCatalog.externalSources, id: \.id) { src in
+                                    let hidden = hiddenSourceIds.contains(src.id)
+                                    Button {
+                                        toggleValue(&hiddenSourceIds, src.id)
+                                    } label: {
+                                        Text(hidden ? "已隐藏 · \(src.name)" : src.name)
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                hidden ? Color.red.opacity(0.32) : Color.white.opacity(0.08),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(.white)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    Text("按流派 / 分类标签屏蔽：")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white.opacity(0.78))
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(applePresetFilterTags, id: \.self) { tag in
+                                let active = blockedCategories.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+                                Button {
+                                    if active {
+                                        blockedCategories.removeAll { $0.caseInsensitiveCompare(tag) == .orderedSame }
+                                    } else {
+                                        blockedCategories.append(tag)
+                                    }
+                                } label: {
+                                    Text(active ? "已屏蔽 · \(tag)" : "+ \(tag)")
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            active ? Color.red.opacity(0.32) : Color.white.opacity(0.08),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("添加自定义屏蔽分类词条", text: $customTagInput)
+                            .padding(10)
+                            .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+                        Button("添加") {
+                            let clean = customTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty && !blockedCategories.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+                                blockedCategories.append(clean)
+                            }
+                            customTagInput = ""
+                        }
+                        .font(.caption.bold())
+                    }
+
+                    HStack(spacing: 8) {
+                        SecureField(
+                            vm.contentFilter.hasPin ? "修改 4-8 位数字密码（留空保持不变）" : "设置 4-8 位数字管理密码（选填，推荐）",
+                            text: $newPinInput
+                        )
+                        .padding(10)
+                        .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+
+                        if vm.contentFilter.hasPin {
+                            Button("清除密码") {
+                                Task { await persistFilter(clearPin: true) }
+                            }
+                            .font(.caption.bold())
+                            .foregroundStyle(.red)
+                        }
+                    }
+
+                    Button {
+                        Task { await persistFilter(clearPin: false) }
+                    } label: {
+                        Text(isSaving ? "正在保存并刷新海报墙…" : "保存家庭分类过滤并立即生效")
+                            .font(.subheadline.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(LuminaPalette.accent, in: RoundedRectangle(cornerRadius: 12))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSaving)
+                }
+                .padding(16)
+                .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+        .onAppear {
+            syncFromViewModel()
+            if !isLocked {
+                Task { await vm.loadFilterCatalog() }
+            }
+        }
+        .onChange(of: vm.contentFilter.enabled) { _, _ in
+            syncFromViewModel()
+        }
+    }
+
+    private func syncFromViewModel() {
+        let cf = vm.contentFilter
+        enabled = cf.enabled
+        defaultEnabledOnSync = cf.defaultEnabledOnSync
+        hideAdultContent = cf.hideAdultContent
+        hiddenLibraryIds = cf.hiddenLibraryIds
+        hiddenIptvGroups = cf.hiddenIptvGroups
+        hiddenSourceIds = cf.hiddenSourceIds
+        blockedCategories = cf.blockedCategories
+    }
+
+    private func toggleValue(_ list: inout [String], _ value: String) {
+        if let idx = list.firstIndex(of: value) {
+            list.remove(at: idx)
+        } else {
+            list.append(value)
+        }
+    }
+
+    private func persistFilter(clearPin: Bool) async {
+        isSaving = true
+        defer { isSaving = false }
+        let trimmedNewPin = newPinInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = await vm.saveContentFilter(
+            FfiContentFilterUpdate(
+                enabled: enabled,
+                defaultEnabledOnSync: defaultEnabledOnSync,
+                hideAdultContent: hideAdultContent,
+                hiddenLibraryIds: hiddenLibraryIds,
+                hiddenIptvGroups: hiddenIptvGroups,
+                hiddenSourceIds: hiddenSourceIds,
+                blockedCategories: blockedCategories,
+                currentPin: unlockedPin,
+                newPin: clearPin || trimmedNewPin.isEmpty ? nil : trimmedNewPin,
+                clearPin: clearPin
+            )
+        )
+        if ok {
+            if clearPin {
+                unlockedPin = nil
+                newPinInput = ""
+            } else if !trimmedNewPin.isEmpty {
+                unlockedPin = trimmedNewPin
+                newPinInput = ""
+            }
         }
     }
 }

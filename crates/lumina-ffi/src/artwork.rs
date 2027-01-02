@@ -12,11 +12,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use url::Url;
+use uuid::Uuid;
 
 const MAX_EXT_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 pub struct ArtworkRelayServer {
     port: u16,
+    token: String,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+impl Drop for ArtworkRelayServer {
+    fn drop(&mut self) {
+        self.abort_handle.abort();
+    }
 }
 
 impl ArtworkRelayServer {
@@ -30,9 +39,11 @@ impl ArtworkRelayServer {
             .expect("Failed to bind 127.0.0.1 mobile/TV artwork relay");
         let _ = std_listener.set_nonblocking(true);
         let port = std_listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let token = Uuid::new_v4().simple().to_string();
+        let token_for_task = token.clone();
         let sem = Arc::new(Semaphore::new(12));
 
-        handle.spawn(async move {
+        let join_handle = handle.spawn(async move {
             let Ok(listener) = TcpListener::from_std(std_listener) else {
                 return;
             };
@@ -40,6 +51,7 @@ impl ArtworkRelayServer {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     continue;
                 };
+                let token_cl = token_for_task.clone();
                 let storage_cl = storage.clone();
                 let proxy_cl = proxy.clone();
                 let emby_cl = emby.clone();
@@ -47,6 +59,7 @@ impl ArtworkRelayServer {
                 tokio::spawn(async move {
                     let _ = handle_artwork_connection(
                         &mut sock,
+                        &token_cl,
                         &storage_cl,
                         &proxy_cl,
                         &emby_cl,
@@ -57,23 +70,32 @@ impl ArtworkRelayServer {
             }
         });
 
-        Self { port }
+        Self {
+            port,
+            token,
+            abort_handle: join_handle.abort_handle(),
+        }
     }
 
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
 }
 
 pub fn build_emby_item_image_url(
     port: u16,
+    token: &str,
     server_id: &str,
     item_id: &str,
     image_type: &str,
     tag: Option<&str>,
     max_width: Option<u32>,
 ) -> String {
-    let mut url = format!("http://127.0.0.1:{port}/{server_id}/{item_id}/{image_type}");
+    let mut url = format!("http://127.0.0.1:{port}/__art_{token}/{server_id}/{item_id}/{image_type}");
     let mut params = Vec::new();
     if let Some(w) = max_width.filter(|&w| w > 0) {
         params.push(format!("maxWidth={w}"));
@@ -88,7 +110,7 @@ pub fn build_emby_item_image_url(
     url
 }
 
-pub fn rewrite_artwork_url(port: u16, raw_url: &str) -> Option<String> {
+pub fn rewrite_artwork_url(port: u16, token: &str, raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return None;
@@ -101,17 +123,18 @@ pub fn rewrite_artwork_url(port: u16, raw_url: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("http://embyimg.localhost/"))
         .or_else(|| trimmed.strip_prefix("https://embyimg.localhost/"))
     {
-        return Some(format!("http://127.0.0.1:{port}/{rest}"));
+        return Some(format!("http://127.0.0.1:{port}/__art_{token}/{rest}"));
     }
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
         let encoded = URL_SAFE_NO_PAD.encode(trimmed.as_bytes());
-        return Some(format!("http://127.0.0.1:{port}/__extimg/{encoded}"));
+        return Some(format!("http://127.0.0.1:{port}/__art_{token}/__extimg/{encoded}"));
     }
     None
 }
 
 async fn handle_artwork_connection(
     sock: &mut TcpStream,
+    expected_token: &str,
     storage: &StorageManager,
     proxy: &ProxyManager,
     emby: &EmbyClient,
@@ -119,21 +142,40 @@ async fn handle_artwork_connection(
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 4096];
     let mut filled = 0usize;
-    loop {
-        if filled >= buf.len() {
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if filled >= buf.len() {
+                return Ok::<bool, String>(false);
+            }
+            let n = sock
+                .read(&mut buf[filled..])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(true);
+            }
+            filled += n;
+            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(true);
+            }
+        }
+    })
+    .await;
+
+    match read_res {
+        Err(_) => {
+            write_empty_status(sock, 408, "Request Timeout").await;
+            return Ok(());
+        }
+        Ok(Ok(false)) => {
             write_empty_status(sock, 400, "Bad Request").await;
             return Ok(());
         }
-        let n = sock
-            .read(&mut buf[filled..])
-            .await
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Ok(());
-        }
-        filled += n;
-        if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(true)) => {
+            if filled == 0 {
+                return Ok(());
+            }
         }
     }
 
@@ -152,12 +194,18 @@ async fn handle_artwork_connection(
         Some((p, q)) => (p, Some(q)),
         None => (raw_target, None),
     };
-    let segs: Vec<&str> = path_part
+    let all_segs: Vec<&str> = path_part
         .trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
 
+    let expected_prefix = format!("__art_{expected_token}");
+    if all_segs.first().copied() != Some(expected_prefix.as_str()) {
+        write_empty_status(sock, 403, "Forbidden").await;
+        return Ok(());
+    }
+    let segs = &all_segs[1..];
     if segs.is_empty() {
         write_empty_status(sock, 400, "Bad Request").await;
         return Ok(());

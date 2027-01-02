@@ -326,9 +326,20 @@ struct LibraryBrowserView: View {
                                 MediaPosterCard(card: item)
                             }
                             .buttonStyle(.plain)
+                            .onAppear {
+                                if item.id == vm.libraryItems.last?.id {
+                                    Task { await vm.loadMoreLibraryItems() }
+                                }
+                            }
                         }
                     }
                     .padding(.horizontal, 20)
+
+                    if vm.isLoadingMoreLibrary {
+                        ProgressView("正在加载更多影片…")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
+                    }
                 }
             }
             .padding(.vertical, 16)

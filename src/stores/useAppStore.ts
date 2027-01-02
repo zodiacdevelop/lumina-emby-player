@@ -4,6 +4,8 @@ import type {
   BootstrapPayload,
   ClientIdentityConfig,
   CloudSyncOutcome,
+  ContentFilterSaveResult,
+  ContentFilterUpdatePayload,
   DanmakuComment,
   DanmakuEpisodeCandidate,
   DanmakuLoadResult,
@@ -35,6 +37,7 @@ import { useMpvStore } from "./useMpvStore";
 
 export type SettingsTabId =
   | "general"
+  | "family"
   | "playback"
   | "network"
   | "subtitles"
@@ -128,6 +131,7 @@ interface AppStoreState {
   servers: PublicServerProfile[];
   activeServerId: string | null;
   settings: PlayerSettings;
+  contentFilterHasPin: boolean;
   proxyStatus: ProxyStatusInfo;
   seriesSkipRules: Record<string, SeriesSkipRule>;
   localHistory: LocalPlaybackRecord[];
@@ -220,6 +224,7 @@ interface AppStoreState {
   // Dashboard & Settings
   loadDashboard: (forceRefresh?: boolean) => Promise<void>;
   updateSettings: (patch: Partial<PlayerSettings>) => Promise<void>;
+  saveContentFilter: (payload: ContentFilterUpdatePayload) => Promise<void>;
   refreshProxyStatus: () => Promise<void>;
   saveSeriesSkip: (
     seriesId: string,
@@ -430,6 +435,15 @@ const DEFAULT_SETTINGS: PlayerSettings = {
     secretToken: null,
     passphrase: null,
   },
+  contentFilter: {
+    enabled: false,
+    defaultEnabledOnSync: false,
+    hideAdultContent: true,
+    hiddenLibraryIds: [],
+    hiddenIptvGroups: [],
+    hiddenSourceIds: [],
+    blockedCategories: [],
+  },
 };
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
@@ -437,6 +451,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   servers: [],
   activeServerId: null,
   settings: DEFAULT_SETTINGS,
+  contentFilterHasPin: false,
   proxyStatus: {
     mode: "system",
     effectiveProxyUrl: null,
@@ -529,6 +544,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         servers: data.servers,
         activeServerId: data.activeServerId ?? data.servers[0]?.id ?? null,
         settings: normalizedSettings,
+        contentFilterHasPin: Boolean(data.contentFilterHasPin),
         proxyStatus: data.proxyStatus,
         seriesSkipRules: data.seriesSkipRules,
         localHistory: data.localHistory ?? [],
@@ -733,13 +749,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const profile = await invoke<PublicServerProfile>("login_emby_server", {
       payload,
     });
-    set((s) => ({
-      servers: [...s.servers, profile],
-      activeServerId: profile.id,
-      showAddServerModal: false,
-      currentRoute: { kind: "home" },
-      historyStack: [],
-    }));
+    set((s) => {
+      const exists = s.servers.some((srv) => srv.id === profile.id);
+      return {
+        servers: exists
+          ? s.servers.map((srv) => (srv.id === profile.id ? profile : srv))
+          : [...s.servers, profile],
+        activeServerId: profile.id,
+        showAddServerModal: false,
+        currentRoute: { kind: "home" },
+        historyStack: [],
+      };
+    });
     const kindLabel =
       profile.serverType === "jellyfin" ? "Jellyfin" : "Emby";
     get().showToast(`已连接 ${kindLabel} 服务器：${profile.name}`);
@@ -932,6 +953,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } else {
       await persistNow();
     }
+  },
+
+  saveContentFilter: async (payload) => {
+    await flushPendingSettings();
+    const res = await invoke<ContentFilterSaveResult>(
+      "save_content_filter_settings",
+      { payload }
+    );
+    const currRoute = get().currentRoute;
+    const shouldRedirectHome =
+      payload.enabled &&
+      currRoute.kind === "library" &&
+      payload.hiddenLibraryIds.includes(currRoute.libraryId);
+
+    set({
+      settings: { ...DEFAULT_SETTINGS, ...res.settings },
+      contentFilterHasPin: res.hasPin,
+      dashboardByServer: {},
+      ...(shouldRedirectHome ? { currentRoute: { kind: "home" } } : {}),
+    });
+
+    await Promise.all([
+      get().loadDashboard(true),
+      get().loadIptvState(),
+      get().loadExternalSources(),
+    ]);
   },
 
   refreshProxyStatus: async () => {
@@ -1749,6 +1796,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         servers: fresh.servers,
         activeServerId: fresh.activeServerId ?? fresh.servers[0]?.id ?? null,
         settings: { ...DEFAULT_SETTINGS, ...fresh.settings },
+        contentFilterHasPin: Boolean(fresh.contentFilterHasPin),
+        dashboardByServer: {},
         seriesSkipRules: fresh.seriesSkipRules,
         localHistory: fresh.localHistory ?? [],
         liveSubscriptions: iptvData.subscriptions,
@@ -1761,7 +1810,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         get().showToast(outcome.message);
       }
       if (fresh.activeServerId || fresh.servers[0]?.id) {
-        void get().loadDashboard(false);
+        void get().loadDashboard(true);
       }
     } catch (err) {
       if (!silent) {

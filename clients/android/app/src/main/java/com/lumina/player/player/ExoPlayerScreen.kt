@@ -26,10 +26,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -54,10 +56,8 @@ import com.lumina.player.ui.LuminaAccent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.lumina_ffi.FfiDanmakuItem
-import uniffi.lumina_ffi.FfiProgressReport
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -68,12 +68,19 @@ fun ExoPlayerScreen(
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     var danmakuEnabled by remember { mutableStateOf(true) }
     var danmakuComments by remember { mutableStateOf<List<FfiDanmakuItem>>(emptyList()) }
     var currentSec by remember { mutableDoubleStateOf(ticket.startPositionSec) }
     var frameClockMs by remember { mutableLongStateOf(0L) }
+
+    val liveUrls = remember(ticket) {
+        when (val orig = ticket.origin) {
+            is PlaybackOrigin.LiveTv -> listOf(ticket.playbackUri) + orig.backupUrls
+            else -> listOf(ticket.playbackUri)
+        }
+    }
+    var activeLiveSourceIdx by remember(ticket) { mutableIntStateOf(0) }
 
     val exoPlayer = remember(ticket.playbackUri) {
         ExoPlayer.Builder(context).build().apply {
@@ -92,6 +99,38 @@ fun ExoPlayerScreen(
             }
             prepare()
             playWhenReady = true
+        }
+    }
+
+    val switchLiveSource: (Int) -> Unit = { targetIdx ->
+        if (targetIdx in liveUrls.indices) {
+            activeLiveSourceIdx = targetIdx
+            val metaBuilder = MediaMetadata.Builder().setTitle(ticket.title)
+            ticket.subtitle?.let { metaBuilder.setSubtitle(it) }
+            val nextItem = MediaItem.Builder()
+                .setUri(liveUrls[targetIdx])
+                .setMediaMetadata(metaBuilder.build())
+                .build()
+            exoPlayer.setMediaItem(nextItem)
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
+        }
+    }
+
+    // Automatic multi-source IPTV live stream failover on network / stream errors
+    DisposableEffect(exoPlayer, liveUrls) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                val nextIdx = activeLiveSourceIdx + 1
+                if (liveUrls.size > 1 && nextIdx < liveUrls.size) {
+                    switchLiveSource(nextIdx)
+                    vm.showToast("当前直播源不可用，已自动切换至备用源 #${nextIdx + 1}")
+                }
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            exoPlayer.removeListener(listener)
         }
     }
 
@@ -127,7 +166,6 @@ fun ExoPlayerScreen(
         }
     }
 
-    // Periodic 10-second Emby / Jellyfin / WebDAV progress heartbeat
     LaunchedEffect(exoPlayer) {
         while (isActive) {
             delay(2000L)
@@ -136,16 +174,17 @@ fun ExoPlayerScreen(
         }
     }
 
+    // Periodic 10-second Emby / Jellyfin / WebDAV progress heartbeat
     LaunchedEffect(exoPlayer) {
         while (isActive) {
             delay(10_000L)
             val posSec = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
             val paused = !exoPlayer.isPlaying
-            reportProgressAsync(vm, ticket, posSec, paused = paused, stopped = false)
+            vm.reportPlaybackProgress(ticket, posSec, paused = paused, stopped = false)
         }
     }
 
-    // Release ExoPlayer hardware decoder & report final Stopped position
+    // Release ExoPlayer hardware decoder & dispatch NonCancellable final Stopped report via ViewModel
     DisposableEffect(exoPlayer) {
         onDispose {
             val finalPosSec = (exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0)
@@ -153,9 +192,7 @@ fun ExoPlayerScreen(
             exoPlayer.stop()
             exoPlayer.release()
             if (finalPosSec > 0.5) {
-                scope.launch {
-                    reportProgressSyncOrIo(vm, ticket, finalPosSec, paused = true, stopped = true)
-                }
+                vm.reportPlaybackProgress(ticket, finalPosSec, paused = true, stopped = true)
             }
         }
     }
@@ -236,6 +273,17 @@ fun ExoPlayerScreen(
                 Text("← 返回")
             }
             Spacer(modifier = Modifier.weight(1f))
+            if (liveUrls.size > 1) {
+                FilledTonalButton(
+                    onClick = {
+                        val next = (activeLiveSourceIdx + 1) % liveUrls.size
+                        switchLiveSource(next)
+                        vm.showToast("已切换至直播线路 #${next + 1}")
+                    }
+                ) {
+                    Text("线路 ${activeLiveSourceIdx + 1}/${liveUrls.size}")
+                }
+            }
             if (danmakuComments.isNotEmpty()) {
                 FilledTonalButton(onClick = { danmakuEnabled = !danmakuEnabled }) {
                     Text(if (danmakuEnabled) "弹幕开 (${danmakuComments.size})" else "弹幕关")
@@ -285,80 +333,59 @@ private fun DanmakuCanvasLayer(
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val w = size.width
-        if (w < 60f || currentTimeSec < 0.0) return@Canvas
+        val h = size.height
+        if (w < 60f || currentTimeSec < 0.0 || comments.isEmpty()) return@Canvas
         val topOffset = 128f
         val laneStep = 56f
+        val minTime = currentTimeSec - windowSec
+
+        // Binary search (`O(log N)`) over time-sorted comments for `[currentTimeSec - windowSec, currentTimeSec]`
+        var lo = 0
+        var hi = comments.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (comments[mid].timeSec < minTime) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
 
         drawIntoCanvas { canvas ->
             val native = canvas.nativeCanvas
-            comments.forEachIndexed { idx, dm ->
+            for (idx in lo until comments.size) {
+                val dm = comments[idx]
+                if (dm.timeSec > currentTimeSec) break
                 val elapsed = currentTimeSec - dm.timeSec
-                if (elapsed < 0.0 || elapsed > windowSec) return@forEachIndexed
+                if (elapsed < 0.0 || elapsed > windowSec) continue
 
                 val rgb = dm.colorRgb.toInt() and 0x00FFFFFF
                 fillPaint.color = (0xE8 shl 24) or rgb
 
                 val textWidth = fillPaint.measureText(dm.text)
-                val y = topOffset + (idx % lanes) * laneStep
-
-                val x = if (dm.mode == 4u || dm.mode == 5u) {
-                    if (elapsed > 4.2) return@forEachIndexed
-                    (w - textWidth) / 2f
-                } else {
-                    val progress = (elapsed / windowSec).toFloat()
-                    w - progress * (w + textWidth + 60f)
+                val x: Float
+                val y: Float
+                when (dm.mode) {
+                    4u -> {
+                        if (elapsed > 4.2) continue
+                        x = (w - textWidth) / 2f
+                        y = (h - 96f - (idx % 5) * laneStep).coerceAtLeast(topOffset)
+                    }
+                    5u -> {
+                        if (elapsed > 4.2) continue
+                        x = (w - textWidth) / 2f
+                        y = topOffset + (idx % 5) * laneStep
+                    }
+                    else -> {
+                        val progress = (elapsed / windowSec).toFloat()
+                        x = w - progress * (w + textWidth + 60f)
+                        y = topOffset + (idx % lanes) * laneStep
+                    }
                 }
 
                 native.drawText(dm.text, x, y, strokePaint)
                 native.drawText(dm.text, x, y, fillPaint)
             }
         }
-    }
-}
-
-private suspend fun reportProgressAsync(
-    vm: LuminaViewModel,
-    ticket: AndroidPlaybackTicket,
-    positionSec: Double,
-    paused: Boolean,
-    stopped: Boolean
-) {
-    reportProgressSyncOrIo(vm, ticket, positionSec, paused, stopped)
-}
-
-private suspend fun reportProgressSyncOrIo(
-    vm: LuminaViewModel,
-    ticket: AndroidPlaybackTicket,
-    positionSec: Double,
-    paused: Boolean,
-    stopped: Boolean
-) {
-    val rt = vm.runtime ?: return
-    when (val origin = ticket.origin) {
-        is PlaybackOrigin.EmbyServer -> {
-            val s = origin.stream
-            try {
-                withContext(Dispatchers.IO) {
-                    rt.reportPlaybackProgress(
-                        FfiProgressReport(
-                            serverId = s.serverId,
-                            itemId = s.itemId,
-                            mediaSourceId = s.mediaSourceId,
-                            playSessionId = s.playSessionId,
-                            positionSec = positionSec,
-                            isPaused = paused,
-                            stopped = stopped
-                        )
-                    )
-                }
-            } catch (_: Exception) {
-            }
-        }
-        is PlaybackOrigin.ExternalWebDav -> {
-            val ext = origin.stream
-            val dur = if (ticket.durationSec > 0.0) ticket.durationSec else positionSec
-            rt.reportExternalWatchProgress(ext.groupId, ext.episodeId, positionSec, dur)
-        }
-        is PlaybackOrigin.LiveTv -> Unit
     }
 }

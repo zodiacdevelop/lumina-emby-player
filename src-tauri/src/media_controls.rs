@@ -222,13 +222,25 @@ fn handle_os_media_event(app: &AppHandle, event: MediaControlEvent) {
         MediaControlEvent::Play => {
             let is_playing = st.mpv.state.lock().playing;
             if is_playing && st.mpv.set_prop_flag("pause", false).is_ok() {
-                st.mpv.state.lock().paused = false;
+                let (playing, paused, pos, dur) = {
+                    let mut g = st.mpv.state.lock();
+                    g.paused = false;
+                    (g.playing, g.paused, g.time_pos, g.duration)
+                };
+                st.media_controls
+                    .sync_playback_progress(playing, paused, pos, dur);
             }
         }
         MediaControlEvent::Pause => {
             let is_playing = st.mpv.state.lock().playing;
             if is_playing && st.mpv.set_prop_flag("pause", true).is_ok() {
-                st.mpv.state.lock().paused = true;
+                let (playing, paused, pos, dur) = {
+                    let mut g = st.mpv.state.lock();
+                    g.paused = true;
+                    (g.playing, g.paused, g.time_pos, g.duration)
+                };
+                st.media_controls
+                    .sync_playback_progress(playing, paused, pos, dur);
             }
         }
         MediaControlEvent::Toggle => {
@@ -239,7 +251,13 @@ fn handle_os_media_event(app: &AppHandle, event: MediaControlEvent) {
             if playing {
                 let next = !curr_paused;
                 if st.mpv.set_prop_flag("pause", next).is_ok() {
-                    st.mpv.state.lock().paused = next;
+                    let (now_playing, now_paused, pos, dur) = {
+                        let mut g = st.mpv.state.lock();
+                        g.paused = next;
+                        (g.playing, g.paused, g.time_pos, g.duration)
+                    };
+                    st.media_controls
+                        .sync_playback_progress(now_playing, now_paused, pos, dur);
                 }
             }
         }

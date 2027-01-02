@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,12 +12,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import uniffi.lumina_ffi.FfiContentFilterState
+import uniffi.lumina_ffi.FfiContentFilterUpdate
 import uniffi.lumina_ffi.FfiDanmakuMatchQuery
 import uniffi.lumina_ffi.FfiDownloadItem
 import uniffi.lumina_ffi.FfiExternalEpisode
 import uniffi.lumina_ffi.FfiExternalMediaGroup
 import uniffi.lumina_ffi.FfiExternalPlaybackStream
 import uniffi.lumina_ffi.FfiExternalSourcesState
+import uniffi.lumina_ffi.FfiFilterCatalog
 import uniffi.lumina_ffi.FfiGlobalSearchResults
 import uniffi.lumina_ffi.FfiHomeDashboard
 import uniffi.lumina_ffi.FfiLibraryQuery
@@ -25,6 +29,7 @@ import uniffi.lumina_ffi.FfiLiveTvState
 import uniffi.lumina_ffi.FfiLoginRequest
 import uniffi.lumina_ffi.FfiMediaCard
 import uniffi.lumina_ffi.FfiPlaybackStream
+import uniffi.lumina_ffi.FfiProgressReport
 import uniffi.lumina_ffi.FfiProxyStatus
 import uniffi.lumina_ffi.FfiRoutePing
 import uniffi.lumina_ffi.FfiServerSummary
@@ -69,6 +74,7 @@ data class LuminaUiState(
     val libraryItems: List<FfiMediaCard> = emptyList(),
     val libraryTotalCount: UInt = 0u,
     val isLoadingLibrary: Boolean = false,
+    val isLoadingMoreLibrary: Boolean = false,
     val favoritesOnly: Boolean = false,
     val searchKeyword: String = "",
     val searchResults: FfiGlobalSearchResults? = null,
@@ -77,6 +83,21 @@ data class LuminaUiState(
     val liveTvState: FfiLiveTvState = FfiLiveTvState(emptyList(), emptyList(), emptyList()),
     val downloads: List<FfiDownloadItem> = emptyList(),
     val proxyStatus: FfiProxyStatus = FfiProxyStatus("system", null, "系统代理"),
+    val contentFilter: FfiContentFilterState = FfiContentFilterState(
+        enabled = false,
+        defaultEnabledOnSync = false,
+        hideAdultContent = true,
+        hiddenLibraryIds = emptyList(),
+        hiddenIptvGroups = emptyList(),
+        hiddenSourceIds = emptyList(),
+        blockedCategories = emptyList(),
+        hasPin = false
+    ),
+    val filterCatalog: FfiFilterCatalog = FfiFilterCatalog(
+        libraries = emptyList(),
+        iptvGroups = emptyList(),
+        externalSources = emptyList()
+    ),
     val detailRoute: SelectedDetailRoute? = null,
     val activePlayback: AndroidPlaybackTicket? = null,
     val toastMessage: String? = null,
@@ -149,7 +170,8 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                 proxyStatus = rt.getProxyStatus(),
                 externalState = rt.getExternalSources(),
                 liveTvState = rt.getIptvState(),
-                downloads = rt.listDownloads()
+                downloads = rt.listDownloads(),
+                contentFilter = rt.getContentFilterState()
             )
         }
     }
@@ -252,7 +274,13 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
             _uiState.update { it.copy(isLoadingDashboard = true) }
             try {
                 val dash = withContext(Dispatchers.IO) { rt.fetchHomeDashboard(sid) }
-                val defaultLibId = _uiState.value.selectedLibraryId ?: dash.libraries.firstOrNull()?.id
+                val validIds = dash.libraries.map { it.id }.toSet()
+                val currLib = _uiState.value.selectedLibraryId
+                val defaultLibId = if (currLib != null && validIds.contains(currLib)) {
+                    currLib
+                } else {
+                    dash.libraries.firstOrNull()?.id
+                }
                 _uiState.update {
                     it.copy(
                         dashboard = dash,
@@ -262,6 +290,8 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                 }
                 if (defaultLibId != null) {
                     loadLibraryItems(defaultLibId, _uiState.value.favoritesOnly)
+                } else {
+                    _uiState.update { it.copy(libraryItems = emptyList(), libraryTotalCount = 0u) }
                 }
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoadingDashboard = false) }
@@ -309,6 +339,60 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoadingLibrary = false) }
                 showToast("加载媒体库失败：${e.message}", isError = true)
+            }
+        }
+    }
+
+    fun loadMoreLibraryItems() {
+        val rt = runtime ?: return
+        val snapshot = _uiState.value
+        val sid = snapshot.activeServerId ?: return
+        if (snapshot.isLoadingLibrary ||
+            snapshot.isLoadingMoreLibrary ||
+            snapshot.libraryItems.size.toUInt() >= snapshot.libraryTotalCount
+        ) {
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMoreLibrary = true) }
+            try {
+                val paged = withContext(Dispatchers.IO) {
+                    rt.queryLibraryItems(
+                        FfiLibraryQuery(
+                            serverId = sid,
+                            parentId = snapshot.selectedLibraryId,
+                            includeItemTypes = "Movie,Series",
+                            searchTerm = null,
+                            genre = null,
+                            isFavorite = if (snapshot.favoritesOnly) true else null,
+                            isPlayed = null,
+                            sortBy = "DateCreated,SortName",
+                            sortOrder = "Descending",
+                            startIndex = snapshot.libraryItems.size.toUInt(),
+                            limit = 120u
+                        )
+                    )
+                }
+                _uiState.update { curr ->
+                    if (paged.items.isEmpty()) {
+                        curr.copy(
+                            libraryTotalCount = curr.libraryItems.size.toUInt(),
+                            isLoadingMoreLibrary = false
+                        )
+                    } else {
+                        val existing = curr.libraryItems.map { it.id }.toHashSet()
+                        val appended = paged.items.filter { !existing.contains(it.id) }
+                        val merged = curr.libraryItems + appended
+                        curr.copy(
+                            libraryItems = merged,
+                            libraryTotalCount = if (appended.isEmpty()) merged.size.toUInt() else paged.totalCount,
+                            isLoadingMoreLibrary = false
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isLoadingMoreLibrary = false) }
+                showToast("加载更多影片失败：${e.message}", isError = true)
             }
         }
     }
@@ -528,6 +612,72 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
             } catch (e: Exception) {
                 showToast("云同步拉取失败：${e.message}", isError = true)
             }
+        }
+    }
+
+    fun reportPlaybackProgress(
+        ticket: AndroidPlaybackTicket,
+        positionSec: Double,
+        paused: Boolean,
+        stopped: Boolean
+    ) {
+        val rt = runtime ?: return
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+            when (val origin = ticket.origin) {
+                is PlaybackOrigin.EmbyServer -> {
+                    val s = origin.stream
+                    try {
+                        rt.reportPlaybackProgress(
+                            FfiProgressReport(
+                                serverId = s.serverId,
+                                itemId = s.itemId,
+                                mediaSourceId = s.mediaSourceId,
+                                playSessionId = s.playSessionId,
+                                positionSec = positionSec,
+                                isPaused = paused,
+                                stopped = stopped
+                            )
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+                is PlaybackOrigin.ExternalWebDav -> {
+                    val ext = origin.stream
+                    val dur = if (ticket.durationSec > 0.0) ticket.durationSec else positionSec
+                    rt.reportExternalWatchProgress(ext.groupId, ext.episodeId, positionSec, dur)
+                }
+                is PlaybackOrigin.LiveTv -> Unit
+            }
+        }
+    }
+
+    fun loadFilterCatalog() {
+        val rt = runtime ?: return
+        val sid = _uiState.value.activeServerId
+        viewModelScope.launch {
+            try {
+                val cat = withContext(Dispatchers.IO) { rt.fetchContentFilterCatalog(sid) }
+                _uiState.update { it.copy(filterCatalog = cat) }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun verifyFilterPin(pin: String): Boolean =
+        runtime?.verifyContentFilterPin(pin) ?: false
+
+    fun saveContentFilter(update: FfiContentFilterUpdate, onSuccess: () -> Unit = {}) {
+        val rt = runtime ?: return
+        try {
+            val next = rt.updateContentFilter(update)
+            refreshLocalSnapshots()
+            _uiState.value.activeServerId?.let { loadHomeDashboard(it) }
+            showToast(
+                if (next.enabled) "已启用并更新家庭与长辈分类过滤" else "分类过滤配置已保存"
+            )
+            onSuccess()
+        } catch (e: Exception) {
+            showToast(e.message ?: "保存分类过滤失败", isError = true)
         }
     }
 
