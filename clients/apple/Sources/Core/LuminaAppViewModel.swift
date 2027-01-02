@@ -1,0 +1,461 @@
+import Foundation
+import SwiftUI
+
+struct ActivePlaybackTicket: Identifiable {
+    enum SourceKind {
+        case embyServer(FfiPlaybackStream)
+        case externalWebDav(FfiExternalPlaybackStream)
+        case liveTv(channelName: String, groupName: String, streamUrl: String, backupUrls: [String])
+    }
+
+    let id = UUID()
+    let title: String
+    let subtitle: String?
+    let posterUrl: String?
+    let playbackUrl: URL
+    let startPositionSec: Double
+    let durationSec: Double
+    let introStartSec: Double?
+    let introEndSec: Double?
+    let creditsStartSec: Double?
+    let danmakuQuery: FfiDanmakuMatchQuery?
+    let sourceKind: SourceKind
+}
+
+@MainActor
+final class LuminaAppViewModel: ObservableObject {
+    let runtime: LuminaCoreRuntime?
+    private let eventBridge = CoreEventBridge()
+
+    @Published var servers: [FfiServerSummary] = []
+    @Published var activeServerId: String?
+    @Published var routePings: [String: FfiRoutePing] = [:]
+
+    @Published var dashboard: FfiHomeDashboard?
+    @Published var isLoadingDashboard = false
+
+    @Published var selectedLibraryId: String?
+    @Published var libraryItems: [FfiMediaCard] = []
+    @Published var libraryTotalCount: UInt32 = 0
+    @Published var isLoadingLibrary = false
+
+    @Published var searchKeyword = ""
+    @Published var searchResults: FfiGlobalSearchResults?
+    @Published var isSearching = false
+
+    @Published var externalState = FfiExternalSourcesState(sources: [], groups: [], scanNotice: nil)
+    @Published var liveTvState = FfiLiveTvState(subscriptions: [], groups: [], channels: [])
+    @Published var downloads: [FfiDownloadItem] = []
+    @Published var proxyStatus = FfiProxyStatus(mode: "system", effectiveProxyUrl: nil, summaryLabel: "系统代理")
+
+    @Published var activePlayback: ActivePlaybackTicket?
+    @Published var bannerMessage: String?
+    @Published var errorMessage: String?
+
+    init() {
+        let fm = FileManager.default
+        #if os(tvOS)
+        let baseDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("LuminaTVStore", isDirectory: true)
+        #else
+        let baseDir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("Lumina", isDirectory: true)
+        #endif
+        let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("LuminaMediaCache", isDirectory: true)
+
+        try? fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        let vault = KeychainSecretVault()
+        do {
+            let rt = try LuminaCoreRuntime(
+                appDataDir: baseDir.path,
+                appCacheDir: cacheDir.path,
+                secretVault: vault,
+                eventListener: eventBridge
+            )
+            self.runtime = rt
+            eventBridge.onDownloadsUpdated = { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.refreshLocalSnapshots()
+                }
+            }
+            refreshLocalSnapshots()
+            if let sid = activeServerId {
+                Task { await loadHomeDashboard(serverId: sid) }
+            }
+        } catch {
+            self.runtime = nil
+            self.errorMessage = "初始化 Lumina Rust 核心失败：\(error.localizedDescription)"
+        }
+    }
+
+    func refreshLocalSnapshots() {
+        guard let rt = runtime else { return }
+        servers = rt.listServers()
+        activeServerId = rt.activeServerId() ?? servers.first?.id
+        proxyStatus = rt.getProxyStatus()
+        externalState = rt.getExternalSources()
+        liveTvState = rt.getIptvState()
+        downloads = rt.listDownloads()
+    }
+
+    func loginServer(
+        name: String,
+        url: String,
+        serverType: String,
+        username: String,
+        password: String,
+        preset: String
+    ) async {
+        guard let rt = runtime else { return }
+        errorMessage = nil
+        do {
+            let summary = try await rt.loginServer(
+                req: FfiLoginRequest(
+                    name: name,
+                    primaryUrl: url,
+                    serverType: serverType == "auto" ? nil : serverType,
+                    username: username,
+                    password: password,
+                    clientPreset: preset
+                )
+            )
+            refreshLocalSnapshots()
+            bannerMessage = "已连接媒体服务器：\(summary.name)"
+            await loadHomeDashboard(serverId: summary.id)
+        } catch {
+            errorMessage = "登录失败：\(describeError(error))"
+        }
+    }
+
+    func switchServer(_ serverId: String) async {
+        guard let rt = runtime else { return }
+        do {
+            _ = try rt.switchActiveServer(serverId: serverId)
+            refreshLocalSnapshots()
+            await loadHomeDashboard(serverId: serverId)
+        } catch {
+            errorMessage = describeError(error)
+        }
+    }
+
+    func removeServer(_ serverId: String) async {
+        guard let rt = runtime else { return }
+        let next = rt.removeServer(serverId: serverId)
+        refreshLocalSnapshots()
+        if let sid = next {
+            await loadHomeDashboard(serverId: sid)
+        } else {
+            dashboard = nil
+            libraryItems = []
+        }
+    }
+
+    func pingRoutes(serverId: String) async {
+        guard let rt = runtime else { return }
+        do {
+            let pings = try await rt.pingServerRoutes(serverId: serverId)
+            var nextMap = routePings
+            for p in pings {
+                nextMap[p.routeId] = p
+            }
+            routePings = nextMap
+            refreshLocalSnapshots()
+        } catch {
+            errorMessage = describeError(error)
+        }
+    }
+
+    func addRoute(serverId: String, label: String, url: String) {
+        guard let rt = runtime else { return }
+        do {
+            _ = try rt.addServerRoute(serverId: serverId, label: label, url: url)
+            refreshLocalSnapshots()
+        } catch {
+            errorMessage = describeError(error)
+        }
+    }
+
+    func switchRoute(serverId: String, routeId: String) async {
+        guard let rt = runtime else { return }
+        do {
+            _ = try rt.switchServerRoute(serverId: serverId, routeId: routeId)
+            refreshLocalSnapshots()
+            await loadHomeDashboard(serverId: serverId)
+        } catch {
+            errorMessage = describeError(error)
+        }
+    }
+
+    func loadHomeDashboard(serverId: String? = nil) async {
+        guard let rt = runtime, let sid = serverId ?? activeServerId else { return }
+        isLoadingDashboard = true
+        defer { isLoadingDashboard = false }
+        do {
+            let data = try await rt.fetchHomeDashboard(serverId: sid)
+            dashboard = data
+            if selectedLibraryId == nil {
+                selectedLibraryId = data.libraries.first?.id
+            }
+            if let libId = selectedLibraryId {
+                await loadLibraryItems(libraryId: libId)
+            }
+        } catch {
+            errorMessage = "加载首页失败：\(describeError(error))"
+        }
+    }
+
+    func loadLibraryItems(libraryId: String?, genre: String? = nil, favoritesOnly: Bool = false) async {
+        guard let rt = runtime, let sid = activeServerId else { return }
+        isLoadingLibrary = true
+        defer { isLoadingLibrary = false }
+        selectedLibraryId = libraryId
+        do {
+            let paged = try await rt.queryLibraryItems(
+                query: FfiLibraryQuery(
+                    serverId: sid,
+                    parentId: libraryId,
+                    includeItemTypes: "Movie,Series",
+                    searchTerm: nil,
+                    genre: genre,
+                    isFavorite: favoritesOnly ? true : nil,
+                    isPlayed: nil,
+                    sortBy: "DateCreated,SortName",
+                    sortOrder: "Descending",
+                    startIndex: 0,
+                    limit: 120
+                )
+            )
+            libraryItems = paged.items
+            libraryTotalCount = paged.totalCount
+        } catch {
+            errorMessage = "加载媒体库失败：\(describeError(error))"
+        }
+    }
+
+    func performGlobalSearch() async {
+        guard let rt = runtime else { return }
+        let kw = searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else {
+            searchResults = nil
+            return
+        }
+        isSearching = true
+        defer { isSearching = false }
+        do {
+            searchResults = try await rt.globalSearch(keyword: kw, limitPerSource: 30)
+        } catch {
+            errorMessage = "搜索失败：\(describeError(error))"
+        }
+    }
+
+    func launchEmbyPlayback(
+        serverId: String,
+        itemId: String,
+        mediaSourceId: String? = nil,
+        resumePosition: Bool = true,
+        seasonNumber: UInt32? = nil,
+        episodeNumber: UInt32? = nil
+    ) async {
+        guard let rt = runtime else { return }
+        do {
+            let stream = try await rt.resolvePlaybackStream(
+                serverId: serverId,
+                itemId: itemId,
+                mediaSourceId: mediaSourceId,
+                resumePosition: resumePosition
+            )
+            let playURL: URL
+            if let localPath = stream.offlineLocalPath, FileManager.default.fileExists(atPath: localPath) {
+                playURL = URL(fileURLWithPath: localPath)
+            } else if let relay = URL(string: stream.localRelayUrl) {
+                playURL = relay
+            } else {
+                throw NSError(
+                    domain: "com.lumina.player",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "无效的流媒体中继地址"]
+                )
+            }
+
+            let dmQuery = FfiDanmakuMatchQuery(
+                title: stream.title,
+                seasonNumber: seasonNumber,
+                episodeNumber: episodeNumber,
+                fileName: stream.fileName,
+                fileSize: stream.fileSize
+            )
+
+            activePlayback = ActivePlaybackTicket(
+                title: stream.title,
+                subtitle: stream.subtitle,
+                posterUrl: stream.posterUrl,
+                playbackUrl: playURL,
+                startPositionSec: stream.startPositionSec,
+                durationSec: stream.durationSec,
+                introStartSec: stream.introStartSec,
+                introEndSec: stream.introEndSec,
+                creditsStartSec: stream.creditsStartSec,
+                danmakuQuery: dmQuery,
+                sourceKind: .embyServer(stream)
+            )
+        } catch {
+            errorMessage = "启动播放失败：\(describeError(error))"
+        }
+    }
+
+    func launchExternalPlayback(group: FfiExternalMediaGroup, episode: FfiExternalEpisode?, resume: Bool = true) {
+        guard let rt = runtime else { return }
+        do {
+            let resolved = try rt.resolveExternalPlaybackStream(
+                groupId: group.id,
+                episodeId: episode?.id,
+                resumePosition: resume
+            )
+            let url: URL
+            if resolved.localRelayOrFileUrl.hasPrefix("http://") || resolved.localRelayOrFileUrl.hasPrefix("https://") {
+                guard let parsed = URL(string: resolved.localRelayOrFileUrl) else { return }
+                url = parsed
+            } else {
+                url = URL(fileURLWithPath: resolved.localRelayOrFileUrl)
+            }
+            let dmQuery = FfiDanmakuMatchQuery(
+                title: group.title,
+                seasonNumber: episode?.seasonNumber,
+                episodeNumber: episode?.episodeNumber,
+                fileName: episode?.fileName,
+                fileSize: episode?.fileSize
+            )
+            activePlayback = ActivePlaybackTicket(
+                title: resolved.title,
+                subtitle: resolved.subtitle,
+                posterUrl: resolved.posterUrl,
+                playbackUrl: url,
+                startPositionSec: resolved.startPositionSec,
+                durationSec: resolved.durationSec,
+                introStartSec: nil,
+                introEndSec: nil,
+                creditsStartSec: nil,
+                danmakuQuery: dmQuery,
+                sourceKind: .externalWebDav(resolved)
+            )
+        } catch {
+            errorMessage = "启动外部片源失败：\(describeError(error))"
+        }
+    }
+
+    func launchLiveChannel(_ ch: FfiLiveChannelItem) {
+        guard let url = URL(string: ch.primaryStreamUrl) else {
+            errorMessage = "无效的直播流地址"
+            return
+        }
+        activePlayback = ActivePlaybackTicket(
+            title: ch.name,
+            subtitle: ch.nowTitle ?? ch.group,
+            posterUrl: ch.logoUrl,
+            playbackUrl: url,
+            startPositionSec: 0,
+            durationSec: 0,
+            introStartSec: nil,
+            introEndSec: nil,
+            creditsStartSec: nil,
+            danmakuQuery: nil,
+            sourceKind: .liveTv(
+                channelName: ch.name,
+                groupName: ch.group,
+                streamUrl: ch.primaryStreamUrl,
+                backupUrls: ch.backupStreamUrls
+            )
+        )
+    }
+
+    func enqueueOfflineDownload(serverId: String, itemId: String, mediaSourceId: String?) async {
+        guard let rt = runtime else { return }
+        do {
+            let item = try await rt.enqueueDownload(
+                serverId: serverId,
+                itemId: itemId,
+                mediaSourceId: mediaSourceId
+            )
+            downloads = rt.listDownloads()
+            bannerMessage = "已加入离线缓存队列：\(item.title)"
+        } catch {
+            errorMessage = "离线缓存失败：\(describeError(error))"
+        }
+    }
+
+    func addWebDavSource(name: String, endpoint: String, username: String, password: String) async {
+        guard let rt = runtime else { return }
+        do {
+            externalState = try await rt.addWebdavSource(
+                input: FfiWebDavSourceInput(
+                    name: name,
+                    endpoint: endpoint,
+                    username: username.isEmpty ? nil : username,
+                    password: password.isEmpty ? nil : password
+                )
+            )
+            bannerMessage = "WebDAV 挂载扫描完成"
+        } catch {
+            errorMessage = "挂载 WebDAV 失败：\(describeError(error))"
+        }
+    }
+
+    func rescrapeTmdb() async {
+        guard let rt = runtime else { return }
+        do {
+            externalState = try await rt.rescrapeExternalTmdb()
+            bannerMessage = "TMDB 海报墙刮削完成"
+        } catch {
+            errorMessage = "TMDB 刮削失败：\(describeError(error))"
+        }
+    }
+
+    func addIptv(name: String, url: String, epgUrl: String) async {
+        guard let rt = runtime else { return }
+        do {
+            liveTvState = try await rt.addIptvSubscription(
+                name: name,
+                url: url,
+                epgUrl: epgUrl.isEmpty ? nil : epgUrl
+            )
+            bannerMessage = "直播源导入成功（共 \(liveTvState.channels.count) 个频道）"
+        } catch {
+            errorMessage = "导入直播源失败：\(describeError(error))"
+        }
+    }
+
+    func syncPush() async {
+        guard let rt = runtime else { return }
+        do {
+            let res = try await rt.cloudSyncPush()
+            bannerMessage = res.message
+        } catch {
+            errorMessage = "云同步上传失败：\(describeError(error))"
+        }
+    }
+
+    func syncPull() async {
+        guard let rt = runtime else { return }
+        do {
+            let res = try await rt.cloudSyncPull()
+            refreshLocalSnapshots()
+            if let sid = activeServerId {
+                await loadHomeDashboard(serverId: sid)
+            }
+            bannerMessage = res.message
+        } catch {
+            errorMessage = "云同步拉取失败：\(describeError(error))"
+        }
+    }
+
+    func describeError(_ error: Error) -> String {
+        let desc = error.localizedDescription
+        if !desc.isEmpty {
+            return desc
+        }
+        return String(describing: error)
+    }
+}

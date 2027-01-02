@@ -16,7 +16,13 @@ path = "src/bin/lumina-bindgen.rs"
 lumina-core = { path = "../lumina-core" }
 uniffi = { version = "0.28", features = ["tokio", "cli"] }
 thiserror = "1.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip"] }
+futures-util = "0.3"
+base64 = "0.22"
+md-5 = "0.10"
+hex = "0.4"
+url = "2.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.11", features = ["v4"] }
