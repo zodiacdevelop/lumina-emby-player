@@ -1,13 +1,16 @@
 <div align="center">
   <img src="public/app-icon.png" width="96" height="96" alt="Lumina Icon" />
   <h1>Lumina</h1>
-  <p>面向 Windows 10 / 11 与 macOS (Apple Silicon / Intel) 的跨平台原生 HDR / XDR 桌面媒体播放器（Emby · Jellyfin · WebDAV / SMB · 电视直播）</p>
+  <p>面向 Windows · macOS · iOS / iPadOS · tvOS · Android / Android TV 的全平台原生 HDR / XDR 媒体播放器（Emby · Jellyfin · WebDAV / SMB · 电视直播）</p>
 
   <p>
     <a href="https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/build.yml">
       <img src="https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/build.yml/badge.svg" alt="Build Windows & macOS Release" />
     </a>
-    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%2012%2B%20(arm64%20%26%20x64)-27272a" alt="Platform" />
+    <a href="https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/mobile-tv.yml">
+      <img src="https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/mobile-tv.yml/badge.svg" alt="Build Mobile & TV Clients" />
+    </a>
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20tvOS%20%7C%20Android%20%26%20TV-27272a" alt="Platform" />
     <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20libmpv-27272a" alt="Tech Stack" />
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-Apache--2.0-27272a" alt="License: Apache-2.0" />
@@ -30,7 +33,7 @@
 
 在 macOS 与 Apple TV 上，Infuse 提供了流畅的 Emby 免转码直连与 HDR 观影体验；而在 Windows 桌面端，基于浏览器内核的播放器受限于解码与色彩管线，传统播放器外挂脚本又往往难以兼顾海报墙浏览、`302` 网盘直链代理分流、原生 HDR 输出与字幕弹幕交互。
 
-**Lumina** 基于 **Cargo Workspace（纯 Rust `lumina-core` 核心库 + `lumina-ffi` Mozilla UniFFI 跨端桥接库 + Tauri v2 桌面壳）+ React 19 + `libmpv`** 构建，针对 **Windows** 与 **macOS** 分别定制底层原生图形与系统管线，并将媒体协议、代理中继、弹幕、字幕、刮削与端到端加密云同步抽离为零 UI 依赖的 `crates/lumina-core`，通过 `crates/lumina-ffi` 一键导出面向 **iOS / tvOS (Swift)** 与 **Android / Android TV (Kotlin)** 的原生类型安全绑定。
+**Lumina** 基于 **Cargo Workspace（纯 Rust `lumina-core` 核心库 + `lumina-ffi` Mozilla UniFFI 跨端桥接库 + Tauri v2 桌面壳 + 原生 SwiftUI / Jetpack Compose 移动与电视端）** 构建：桌面端（**Windows** 与 **macOS**）定制底层 Direct3D 11 / Apple EDR / `libmpv` 原生音画管线，移动与客厅大屏端（**iOS / iPadOS / Apple TV tvOS** 与 **Android / Android TV**）共享同一套零 UI 依赖的 Rust `lumina-core` 引擎（`302` HTTP Range 流中继、纯 SOCKS5 桥接、本地回环防 SSRF 封面缓存、弹幕匹配、TMDB 刮削与 ChaCha20-Poly1305 端到端全量云同步），并分别对接系统硬件解码与原生安全钥匙串（Apple Keychain / Android Keystore）。
 
 ---
 
@@ -85,6 +88,8 @@
 - **macOS Intel (`Lumina-macOS-x64.dmg`)**：适用于 Intel x86_64 处理器 Mac，同样内置完整 `libmpv` 运行库。
 - **Windows 安装版 (`Lumina_*_x64-setup.exe`)**：Windows 10 / 11 NSIS 安装包，已内置 `libmpv-2.dll`。
 - **Windows 便携版 (`Lumina-Windows-x64-Portable.zip`)**：免安装绿色版，解压至任意目录后运行 `Lumina.exe`。
+- **Android 手机 / 平板 / Android TV 通用安装包 (`Lumina-Android-Mobile-TV-Universal.apk`)**：单 APK 同时适配触屏手机平板与 Android TV / Google TV 电视盒子遥控器焦点导航（内置 `arm64-v8a` 与 `x86_64` 原生 Rust 核心、Media3 ExoPlayer 硬件 HDR/杜比视界渲染与高帧率 Canvas 弹幕）。
+- **iOS / iPadOS & Apple TV tvOS 框架与模拟器包 (`LuminaCoreFFI-iOS-tvOS.xcframework.zip` / `Lumina-iOS-Simulator-arm64.app.zip` / `LuminaTV-tvOS-Simulator-arm64.app.zip`)**：包含四架构切片 `XCFramework` 与原生 SwiftUI + AVKit 客户端，可使用个人 Apple ID 在 Xcode 中签名安装至真机。
 
 ### 运行环境要求
 - **macOS**：macOS 12.0 Monterey 及以上（原生支持 Apple Silicon `arm64` 与 Intel `x64`，在配备 Liquid Retina XDR 或外接 HDR 显示器的 Mac 上自动启用 Apple EDR 扩展动态范围输出）
@@ -155,7 +160,14 @@ flowchart TB
 lumina-emby-player/
 ├── Cargo.toml                  # Rust Cargo Workspace 根配置
 ├── .github/workflows/
-│   └── build.yml               # Windows x64 + macOS arm64/x64 自动化 CI、公证钩子与统一发版
+│   ├── build.yml               # Windows x64 + macOS arm64/x64 桌面端 CI、公证钩子与发版
+│   └── mobile-tv.yml           # iOS / iPadOS / tvOS (Xcode) + Android / Android TV (NDK/Gradle) 自动化构建与发版
+├── scripts/
+│   ├── build-apple-xcframework.sh # 四切片 LuminaCoreFFI.xcframework 与 Swift UniFFI 绑定一键构建脚本
+│   └── build-android-jni.sh    # cargo-ndk 双架构 liblumina_ffi.so 与 Kotlin UniFFI 绑定一键构建脚本
+├── clients/
+│   ├── apple/                  # iOS 17+ / iPadOS 17+ / tvOS 17+ 原生 SwiftUI + AVKit + Keychain + Canvas 弹幕客户端
+│   └── android/                # Android 8.0+ 手机/平板 & Android TV Leanback 原生 Jetpack Compose + Media3 + Keystore 客户端
 ├── crates/
 │   ├── lumina-core/            # 零 UI/Tauri 依赖的跨平台纯 Rust 核心库
 │   │   └── src/
@@ -175,7 +187,8 @@ lumina-emby-player/
 │   │       └── fs_utils.rs     # 原子 JSON 写盘与磁盘缓存 LRU 淘汰
 │   └── lumina-ffi/             # Mozilla UniFFI 0.28 跨端桥接层（导出 iOS/tvOS Swift 与 Android/TV Kotlin）
 │       └── src/
-│           ├── lib.rs          # LuminaCoreRuntime、FfiSecretVault 与异步 Tokio 运行时桥接
+│           ├── lib.rs          # LuminaCoreRuntime 强类型接口、FfiSecretVault 与异步 Tokio 运行时桥接
+│           ├── artwork.rs      # 127.0.0.1 本地防 SSRF 磁盘缓存封面中继服务（支持 SOCKS5/HTTP 代理）
 │           └── bin/lumina-bindgen.rs # Swift / Kotlin 原生绑定代码生成 CLI
 ├── src/                        # 桌面端 React 19 + TypeScript + Tailwind CSS v4 界面层
 └── src-tauri/                  # 桌面端原生壳（Tauri v2 + Win32/macOS 合成器 + libmpv FFI）
@@ -216,14 +229,16 @@ lumina-emby-player/
    npm run tauri build
    ```
 
-### 生成移动端 / TV 端 UniFFI 原生绑定（iOS / tvOS Swift & Android / Android TV Kotlin）
+### 构建 iOS / iPadOS / tvOS 与 Android / Android TV 原生客户端
 ```bash
-# 编译 lumina-ffi 动态库并导出 Swift 绑定（供 iOS / iPadOS / tvOS XCFramework 使用）
-cargo build -p lumina-ffi --release
-cargo run -p lumina-ffi --bin lumina-bindgen -- generate --library target/release/liblumina_ffi.dylib --language swift --out-dir target/bindings/swift
+# 1. Apple 生态（iOS / iPadOS / Apple TV tvOS）：生成四切片 XCFramework 与 Xcode 工程
+./scripts/build-apple-xcframework.sh
+cd clients/apple && xcodegen generate
+open LuminaApple.xcodeproj   # 选择 LuminaIOS 或 LuminaTV 真机/模拟器签名运行
 
-# 导出 Kotlin JNI 绑定（供 Android / Android TV Compose 客户端使用）
-cargo run -p lumina-ffi --bin lumina-bindgen -- generate --library target/release/liblumina_ffi.dylib --language kotlin --out-dir target/bindings/kotlin
+# 2. Android 手机 / 平板 / Android TV：编译 JNI 动态库并打包通用 APK
+./scripts/build-android-jni.sh
+cd clients/android && gradle assembleDebug
 ```
 
 ---

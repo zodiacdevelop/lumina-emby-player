@@ -112,7 +112,7 @@ impl ClientIdentityConfig {
                 self.custom_version
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "0.3.1".to_string()),
+                    .unwrap_or_else(|| "0.4.0".to_string()),
                 self.custom_user_agent
                     .clone()
                     .filter(|s| !s.trim().is_empty())
@@ -121,7 +121,7 @@ impl ClientIdentityConfig {
             _ => (
                 "Lumina".to_string(),
                 default_platform_device_name().to_string(),
-                "0.3.1".to_string(),
+                "0.4.0".to_string(),
                 default_platform_lumina_ua(),
             ),
         }
@@ -133,6 +133,12 @@ fn default_platform_device_name() -> &'static str {
         "Mac"
     } else if cfg!(windows) {
         "Windows 11 PC"
+    } else if cfg!(target_os = "tvos") {
+        "Apple TV"
+    } else if cfg!(target_os = "ios") {
+        "iPhone / iPad"
+    } else if cfg!(target_os = "android") {
+        "Android / Android TV"
     } else {
         "Linux Desktop"
     }
@@ -140,11 +146,17 @@ fn default_platform_device_name() -> &'static str {
 
 fn default_platform_lumina_ua() -> String {
     if cfg!(target_os = "macos") {
-        "LuminaPlayer/0.3.1 (Macintosh; Mac OS X 15_2)".to_string()
+        "LuminaPlayer/0.4.0 (Macintosh; Mac OS X 15_2)".to_string()
     } else if cfg!(windows) {
-        "LuminaPlayer/0.3.1 (Windows NT 10.0; Win64; x64)".to_string()
+        "LuminaPlayer/0.4.0 (Windows NT 10.0; Win64; x64)".to_string()
+    } else if cfg!(target_os = "tvos") {
+        "LuminaPlayer/0.4.0 (Apple TV; tvOS 18_0)".to_string()
+    } else if cfg!(target_os = "ios") {
+        "LuminaPlayer/0.4.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)".to_string()
+    } else if cfg!(target_os = "android") {
+        "LuminaPlayer/0.4.0 (Linux; Android 15; Lumina Mobile & TV)".to_string()
     } else {
-        "LuminaPlayer/0.3.1 (X11; Linux x86_64)".to_string()
+        "LuminaPlayer/0.4.0 (X11; Linux x86_64)".to_string()
     }
 }
 

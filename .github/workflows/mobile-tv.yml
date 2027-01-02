@@ -105,7 +105,6 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent \
             clients/apple/Frameworks/LuminaCoreFFI.xcframework \
             artifacts/apple/LuminaCoreFFI-iOS-tvOS.xcframework.zip
-          cp -f clients/apple/Sources/Generated/lumina_ffi.swift artifacts/apple/lumina_ffi.swift
           ditto -c -k --sequesterRsrc --keepParent \
             clients/apple/DerivedDataIOS/Build/Products/Release-iphonesimulator/Lumina.app \
             artifacts/apple/Lumina-iOS-Simulator-arm64.app.zip
@@ -121,3 +120,117 @@ jobs:
           path: artifacts/apple/*
           if-no-files-found: error
           retention-days: 14
+
+  build-android-mobile-tv:
+    name: Android & Android TV (UniFFI JNI + Jetpack Compose + Media3 APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Setup Rust stable & Android NDK targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Rust Android build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: android-jni-arm64-x64
+
+      - name: Resolve Android SDK & NDK paths
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          NDK_DIR="${ANDROID_NDK_HOME:-}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d "$SDK_DIR/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Resolved ANDROID_HOME     : $SDK_DIR"
+          echo "Resolved ANDROID_NDK_HOME : $NDK_DIR"
+
+      - name: Build liblumina_ffi.so (arm64-v8a & x86_64) + Kotlin UniFFI bindings
+        run: ./scripts/build-android-jni.sh
+
+      - name: Compile Universal Android & Android TV APK (Jetpack Compose + Media3)
+        working-directory: clients/android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Stage Universal Android Phone / Tablet / Android TV APK
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/android
+          cp -f clients/android/app/build/outputs/apk/debug/app-debug.apk \
+            artifacts/android/Lumina-Android-Mobile-TV-Universal.apk
+          ls -lh artifacts/android
+
+      - name: Upload Android & Android TV APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-android-apk
+          path: artifacts/android/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-mobile-tv-release:
+    name: Attach Mobile & TV Packages to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build-apple-ios-tvos
+      - build-android-mobile-tv
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Apple & Android release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mobile-*
+          path: mobile-release-staging
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS-Mobile-TV.txt
+        working-directory: mobile-release-staging
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -f SHA256SUMS-Mobile-TV.txt
+          export LC_ALL=C
+          FILES=(*)
+          sha256sum -- "${FILES[@]}" > /tmp/SHA256SUMS-Mobile-TV.txt
+          mv /tmp/SHA256SUMS-Mobile-TV.txt SHA256SUMS-Mobile-TV.txt
+          cat SHA256SUMS-Mobile-TV.txt
+
+      - name: Attach Mobile & TV Assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: mobile-release-staging/*
+          generate_release_notes: true
