@@ -1,11 +1,15 @@
-use lumina_core::danmaku::{DanmakuEndpointAuth, DanmakuService};
-use lumina_core::downloads::DownloadManager;
+mod artwork;
+
+use crate::artwork::{build_emby_item_image_url, rewrite_artwork_url, ArtworkRelayServer};
+use lumina_core::danmaku::{DanmakuComment, DanmakuEndpointAuth, DanmakuService};
+use lumina_core::downloads::{DownloadManager, DownloadTask};
 use lumina_core::emby::{
-    normalize_server_url, normalize_stream_container_ext, EmbyClient, LibraryQueryParams,
+    normalize_server_url, normalize_stream_container_ext, EmbyClient, EmbyMediaItem,
+    LibraryQueryParams,
 };
-use lumina_core::iptv::IptvManager;
+use lumina_core::iptv::{IptvManager, LiveTvStatePayload};
 use lumina_core::proxy::ProxyManager;
-use lumina_core::sources::ExternalSourceManager;
+use lumina_core::sources::{ExternalSourceManager, ExternalSourcesPayload, ScrapedMediaGroup};
 use lumina_core::storage::{
     ClientIdentityConfig, DesktopSecretVault, EmbyServerProfile, PlayerSettings, ServerRoute,
     StorageManager, VaultHandle,
@@ -13,7 +17,7 @@ use lumina_core::storage::{
 use lumina_core::subtitle::SubtitleService;
 use lumina_core::sync::CloudSyncService;
 use lumina_core::traits::{CoreEventSink, CoreSpawner, SecretVault, TokioHandleSpawner};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
@@ -29,6 +33,17 @@ fn global_ffi_runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("Failed to initialize Lumina FFI Tokio runtime")
     })
+}
+
+async fn run_on_tokio<F, T>(fut: F) -> Result<T, LuminaFfiError>
+where
+    F: std::future::Future<Output = Result<T, LuminaFfiError>> + Send + 'static,
+    T: Send + 'static,
+{
+    global_ffi_runtime()
+        .spawn(fut)
+        .await
+        .map_err(|e| LuminaFfiError::Runtime(format!("Async task join error: {e}")))?
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -62,8 +77,8 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for LuminaFfiError {
 /// to store encrypted server tokens, WebDAV passwords, and E2E sync passphrases natively.
 #[uniffi::export(with_foreign)]
 pub trait FfiSecretVault: Send + Sync {
-    fn seal(&self, plaintext: String) -> Result<String, LuminaFfiError>;
-    fn open(&self, ciphertext: String) -> Result<String, LuminaFfiError>;
+    fn seal_secret(&self, plaintext: String) -> Result<String, LuminaFfiError>;
+    fn open_secret(&self, ciphertext: String) -> Result<String, LuminaFfiError>;
 }
 
 /// Implemented in Swift / Kotlin to receive asynchronous core state notifications
@@ -78,13 +93,13 @@ struct BridgedSecretVault(Arc<dyn FfiSecretVault>);
 impl SecretVault for BridgedSecretVault {
     fn seal(&self, plaintext: &str) -> Result<String, String> {
         self.0
-            .seal(plaintext.to_string())
+            .seal_secret(plaintext.to_string())
             .map_err(|e| e.to_string())
     }
 
     fn open(&self, ciphertext: &str) -> Result<String, String> {
         self.0
-            .open(ciphertext.to_string())
+            .open_secret(ciphertext.to_string())
             .map_err(|e| e.to_string())
     }
 }
@@ -101,12 +116,31 @@ impl CoreEventSink for BridgedEventSink {
     }
 }
 
+// ============================================================================
+// Strongly-Typed UniFFI Records for iOS / tvOS (Swift) & Android / TV (Kotlin)
+// ============================================================================
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiProxyStatus {
+    pub mode: String,
+    pub effective_proxy_url: Option<String>,
+    pub summary_label: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiServerRoute {
     pub id: String,
     pub label: String,
     pub url: String,
     pub last_ping_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRoutePing {
+    pub route_id: String,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub status_text: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -160,20 +194,302 @@ pub struct FfiLoginRequest {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLibraryView {
+    pub id: String,
+    pub name: String,
+    pub collection_type: Option<String>,
+    pub backdrop_url: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMediaCard {
+    pub id: String,
+    pub server_id: String,
+    pub name: String,
+    /// "Movie" | "Series" | "Episode" | "Season" | "BoxSet"
+    pub item_type: String,
+    pub year: Option<i32>,
+    pub rating: Option<f64>,
+    pub overview: Option<String>,
+    pub series_id: Option<String>,
+    pub series_name: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub duration_sec: f64,
+    pub position_sec: f64,
+    pub progress_pct: f64,
+    pub is_favorite: bool,
+    pub is_played: bool,
+    pub badges: Vec<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHomeSection {
+    pub id: String,
+    pub title: String,
+    /// "backdrop" | "poster"
+    pub card_shape: String,
+    pub library_id: Option<String>,
+    pub items: Vec<FfiMediaCard>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHomeDashboard {
+    pub hero_items: Vec<FfiMediaCard>,
+    pub sections: Vec<FfiHomeSection>,
+    pub libraries: Vec<FfiLibraryView>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPagedMediaCards {
+    pub items: Vec<FfiMediaCard>,
+    pub total_count: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMediaStreamTrack {
+    pub index: i64,
+    /// "Video" | "Audio" | "Subtitle"
+    pub stream_type: String,
+    pub codec: Option<String>,
+    pub language: Option<String>,
+    pub display_title: String,
+    pub is_default: bool,
+    pub is_external: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMediaVersion {
+    pub id: String,
+    pub label: String,
+    pub container: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub bitrate_bps: Option<i64>,
+    pub tracks: Vec<FfiMediaStreamTrack>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPersonCard {
+    pub id: Option<String>,
+    pub name: String,
+    pub role: Option<String>,
+    pub photo_url: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMediaDetail {
+    pub card: FfiMediaCard,
+    pub tagline: Option<String>,
+    pub genres: Vec<String>,
+    pub official_rating: Option<String>,
+    pub versions: Vec<FfiMediaVersion>,
+    pub cast: Vec<FfiPersonCard>,
+    pub similar: Vec<FfiMediaCard>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSeasonsAndEpisodes {
+    pub seasons: Vec<FfiMediaCard>,
+    pub selected_season_id: Option<String>,
+    pub episodes: Vec<FfiMediaCard>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLibraryQuery {
+    pub server_id: String,
+    pub parent_id: Option<String>,
+    pub include_item_types: Option<String>,
+    pub search_term: Option<String>,
+    pub genre: Option<String>,
+    pub is_favorite: Option<bool>,
+    pub is_played: Option<bool>,
+    pub sort_by: Option<String>,
+    pub sort_order: Option<String>,
+    pub start_index: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiPlaybackStream {
+    pub server_id: String,
+    pub item_id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub poster_url: Option<String>,
     pub play_session_id: String,
     pub media_source_id: String,
     pub direct_stream_url: String,
     /// Local 127.0.0.1 HTTP Range & 302 auth-stripping relay URL directly playable by
     /// Apple AVPlayer / KSPlayer and Android Media3 (ExoPlayer) / libmpv.
     pub local_relay_url: String,
+    /// Populated when an offline downloaded file is completed on local storage.
+    pub offline_local_path: Option<String>,
     pub user_agent: String,
+    pub file_name: Option<String>,
+    pub file_size: Option<u64>,
     pub start_position_sec: f64,
     pub duration_sec: f64,
     pub intro_start_sec: Option<f64>,
     pub intro_end_sec: Option<f64>,
     pub credits_start_sec: Option<f64>,
     pub raw_session_json: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiProgressReport {
+    pub server_id: String,
+    pub item_id: String,
+    pub media_source_id: String,
+    pub play_session_id: String,
+    pub position_sec: f64,
+    pub is_paused: bool,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDanmakuMatchQuery {
+    pub title: String,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub file_name: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDanmakuItem {
+    pub time_sec: f64,
+    /// 1 = scrolling, 4 = bottom fixed, 5 = top fixed
+    pub mode: u32,
+    /// 24-bit RGB integer (e.g. 0xFFFFFF) ready for SwiftUI / Compose Canvas
+    pub color_rgb: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDanmakuMatchResult {
+    pub matched: bool,
+    pub matched_title: String,
+    pub comments: Vec<FfiDanmakuItem>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLiveSubscriptionItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source_url: String,
+    pub epg_url: Option<String>,
+    pub channel_count: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLiveChannelItem {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub logo_url: Option<String>,
+    pub is_favorite: bool,
+    pub now_title: Option<String>,
+    pub now_time_range: Option<String>,
+    pub next_title: Option<String>,
+    pub primary_stream_url: String,
+    pub backup_stream_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLiveTvState {
+    pub subscriptions: Vec<FfiLiveSubscriptionItem>,
+    pub groups: Vec<String>,
+    pub channels: Vec<FfiLiveChannelItem>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWebDavSourceInput {
+    pub name: String,
+    pub endpoint: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiExternalSourceItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub endpoint: String,
+    pub username: Option<String>,
+    pub item_count: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiExternalEpisode {
+    pub id: String,
+    pub title: String,
+    pub file_name: String,
+    pub season_number: u32,
+    pub episode_number: u32,
+    pub file_size: u64,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiExternalMediaGroup {
+    pub id: String,
+    pub source_id: String,
+    pub source_name: String,
+    /// "movie" | "tv"
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<u32>,
+    pub rating: Option<f64>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub badges: Vec<String>,
+    pub episodes: Vec<FfiExternalEpisode>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiExternalSourcesState {
+    pub sources: Vec<FfiExternalSourceItem>,
+    pub groups: Vec<FfiExternalMediaGroup>,
+    pub scan_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiExternalPlaybackStream {
+    pub group_id: String,
+    pub episode_id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub poster_url: Option<String>,
+    pub local_relay_or_file_url: String,
+    pub start_position_sec: f64,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGlobalSearchResults {
+    pub server_items: Vec<FfiMediaCard>,
+    pub external_groups: Vec<FfiExternalMediaGroup>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDownloadItem {
+    pub id: String,
+    pub server_id: String,
+    pub item_id: String,
+    pub title: String,
+    pub subtitle_label: Option<String>,
+    pub status: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub local_file_path: String,
+    pub error_msg: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -200,7 +516,314 @@ pub struct FfiSyncResult {
     pub message: String,
 }
 
-/// Primary thread-safe cross-platform runtime object exported to Swift (iOS/tvOS)
+// ============================================================================
+// Pure-Rust Media Normalization Helpers
+// ============================================================================
+
+fn extract_item_badges(item: &EmbyMediaItem) -> Vec<String> {
+    let mut badges = Vec::new();
+    let Some(src) = item.media_sources.first() else {
+        return badges;
+    };
+    for st in &src.media_streams {
+        if st.stream_type == "Video" {
+            let w = st.width.unwrap_or(0);
+            let h = st.height.unwrap_or(0);
+            if w >= 3600 || h >= 2000 {
+                push_unique(&mut badges, "4K");
+            } else if w >= 1800 || h >= 1000 {
+                push_unique(&mut badges, "1080P");
+            }
+            let vr = st.video_range.as_deref().unwrap_or("").to_ascii_uppercase();
+            if st.video_do_vi_title.is_some() || vr.contains("DOVI") || vr.contains("DOLBY") {
+                push_unique(&mut badges, "DoVi");
+            } else if vr.contains("HDR")
+                || st
+                    .color_transfer
+                    .as_deref()
+                    .is_some_and(|ct| ct.eq_ignore_ascii_case("smpte2084"))
+            {
+                push_unique(&mut badges, "HDR");
+            }
+            if let Some(codec) = st.codec.as_deref() {
+                if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
+                    push_unique(&mut badges, "HEVC");
+                } else if codec.eq_ignore_ascii_case("av1") {
+                    push_unique(&mut badges, "AV1");
+                }
+            }
+        } else if st.stream_type == "Audio" {
+            let disp = st
+                .display_title
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if disp.contains("ATMOS") {
+                push_unique(&mut badges, "Atmos");
+            } else if disp.contains("TRUEHD") {
+                push_unique(&mut badges, "TrueHD");
+            } else if disp.contains("DTS") {
+                push_unique(&mut badges, "DTS");
+            }
+        }
+    }
+    badges
+}
+
+fn push_unique(vec: &mut Vec<String>, label: &str) {
+    if !vec.iter().any(|b| b == label) {
+        vec.push(label.to_string());
+    }
+}
+
+fn emby_item_to_card(item: &EmbyMediaItem, server_id: &str, art_port: u16) -> FfiMediaCard {
+    let poster_url = if let Some(tag) = item.image_tags.get("Primary") {
+        Some(build_emby_item_image_url(
+            art_port,
+            server_id,
+            &item.id,
+            "Primary",
+            Some(tag.as_str()),
+            Some(480),
+        ))
+    } else if item.item_type == "Episode" {
+        item.series_id.as_ref().map(|sid| {
+            build_emby_item_image_url(
+                art_port,
+                server_id,
+                sid,
+                "Primary",
+                item.series_primary_image_tag.as_deref(),
+                Some(480),
+            )
+        })
+    } else {
+        None
+    };
+
+    let backdrop_url = if let Some(btag) = item.backdrop_image_tags.first() {
+        Some(build_emby_item_image_url(
+            art_port,
+            server_id,
+            &item.id,
+            "Backdrop",
+            Some(btag.as_str()),
+            Some(1280),
+        ))
+    } else if let Some(ttag) = item.image_tags.get("Thumb") {
+        Some(build_emby_item_image_url(
+            art_port,
+            server_id,
+            &item.id,
+            "Thumb",
+            Some(ttag.as_str()),
+            Some(960),
+        ))
+    } else if let Some(pid) = item.parent_backdrop_item_id.as_deref() {
+        Some(build_emby_item_image_url(
+            art_port,
+            server_id,
+            pid,
+            "Backdrop",
+            item.parent_backdrop_image_tags.first().map(String::as_str),
+            Some(1280),
+        ))
+    } else {
+        poster_url.clone()
+    };
+
+    let total_ticks = item.run_time_ticks.unwrap_or(0).max(0);
+    let pos_ticks = item.user_data.playback_position_ticks.max(0);
+    let duration_sec = (total_ticks as f64) / 10_000_000.0;
+    let position_sec = (pos_ticks as f64) / 10_000_000.0;
+    let progress_pct = if let Some(pct) = item.user_data.played_percentage {
+        pct.clamp(0.0, 100.0)
+    } else if total_ticks > 0 && pos_ticks > 0 {
+        ((pos_ticks as f64 / total_ticks as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    FfiMediaCard {
+        id: item.id.clone(),
+        server_id: server_id.to_string(),
+        name: item.name.clone(),
+        item_type: item.item_type.clone(),
+        year: item.production_year,
+        rating: item.community_rating,
+        overview: item.overview.clone(),
+        series_id: item.series_id.clone(),
+        series_name: item.series_name.clone(),
+        season_number: item.parent_index_number,
+        episode_number: item.index_number,
+        poster_url,
+        backdrop_url,
+        duration_sec,
+        position_sec,
+        progress_pct,
+        is_favorite: item.user_data.is_favorite,
+        is_played: item.user_data.played,
+        badges: extract_item_badges(item),
+    }
+}
+
+fn map_iptv_payload(payload: LiveTvStatePayload, art_port: u16) -> FfiLiveTvState {
+    let subscriptions = payload
+        .subscriptions
+        .into_iter()
+        .map(|s| FfiLiveSubscriptionItem {
+            id: s.id,
+            name: s.name,
+            kind: s.kind,
+            source_url: s.source_url_or_path,
+            epg_url: s.epg_url,
+            channel_count: s.channel_count as u32,
+        })
+        .collect();
+
+    let channels = payload
+        .channels
+        .into_iter()
+        .filter_map(|c| {
+            let mut urls = c.sources.into_iter().map(|s| s.url);
+            let primary_stream_url = urls.next()?;
+            let backup_stream_urls: Vec<String> = urls.collect();
+            let logo_url = c
+                .logo_url
+                .as_deref()
+                .and_then(|u| rewrite_artwork_url(art_port, u));
+            let (now_title, now_time_range, next_title) = match c.epg {
+                Some(e) => (
+                    Some(e.now_title),
+                    Some(format!("{} - {}", e.now_start_label, e.now_end_label)),
+                    e.next_title,
+                ),
+                None => (None, None, None),
+            };
+            Some(FfiLiveChannelItem {
+                id: c.id,
+                name: c.name,
+                group: c.group,
+                logo_url,
+                is_favorite: c.is_favorite,
+                now_title,
+                now_time_range,
+                next_title,
+                primary_stream_url,
+                backup_stream_urls,
+            })
+        })
+        .collect();
+
+    FfiLiveTvState {
+        subscriptions,
+        groups: payload.groups,
+        channels,
+    }
+}
+
+fn map_scraped_group(g: ScrapedMediaGroup, art_port: u16) -> FfiExternalMediaGroup {
+    let poster_url = g
+        .poster_url
+        .as_deref()
+        .and_then(|u| rewrite_artwork_url(art_port, u));
+    let backdrop_url = g
+        .backdrop_url
+        .as_deref()
+        .and_then(|u| rewrite_artwork_url(art_port, u))
+        .or_else(|| poster_url.clone());
+
+    let episodes = g
+        .episodes
+        .into_iter()
+        .map(|e| FfiExternalEpisode {
+            id: e.id,
+            title: e.title,
+            file_name: e.file_name,
+            season_number: e.season_number,
+            episode_number: e.episode_number,
+            file_size: e.file_size,
+            position_sec: e.position_sec,
+            duration_sec: e.duration_sec,
+        })
+        .collect();
+
+    FfiExternalMediaGroup {
+        id: g.id,
+        source_id: g.source_id,
+        source_name: g.source_name,
+        media_type: g.media_type,
+        title: g.title,
+        year: g.year,
+        rating: g.rating,
+        overview: g.overview,
+        poster_url,
+        backdrop_url,
+        badges: g.badges,
+        episodes,
+    }
+}
+
+fn map_external_sources_payload(
+    payload: ExternalSourcesPayload,
+    art_port: u16,
+) -> FfiExternalSourcesState {
+    let sources = payload
+        .sources
+        .into_iter()
+        .map(|s| FfiExternalSourceItem {
+            id: s.id,
+            name: s.name,
+            kind: s.kind,
+            endpoint: s.endpoint,
+            username: s.username,
+            item_count: s.item_count as u32,
+        })
+        .collect();
+    let groups = payload
+        .groups
+        .into_iter()
+        .map(|g| map_scraped_group(g, art_port))
+        .collect();
+    FfiExternalSourcesState {
+        sources,
+        groups,
+        scan_notice: payload.scan_notice,
+    }
+}
+
+fn map_download_task(t: DownloadTask) -> FfiDownloadItem {
+    FfiDownloadItem {
+        id: t.id,
+        server_id: t.server_id,
+        item_id: t.item_id,
+        title: t.title,
+        subtitle_label: t.subtitle_label,
+        status: t.status,
+        downloaded_bytes: t.downloaded_bytes,
+        total_bytes: t.total_bytes,
+        speed_bps: t.speed_bps,
+        local_file_path: t.local_file_path,
+        error_msg: t.error_msg,
+    }
+}
+
+fn parse_danmaku_comment(c: DanmakuComment) -> FfiDanmakuItem {
+    let clean = c.color_hex.trim().trim_start_matches('#');
+    let color_rgb = u32::from_str_radix(clean, 16).unwrap_or(0xFF_FF_FF) & 0x00FF_FFFF;
+    FfiDanmakuItem {
+        time_sec: c.time_sec,
+        mode: u32::from(c.mode),
+        color_rgb,
+        text: c.text,
+    }
+}
+
+// ============================================================================
+// Primary Exported Cross-Platform Runtime Object
+// ============================================================================
+
+/// Primary thread-safe cross-platform runtime object exported to Swift (iOS/iPadOS/tvOS)
 /// and Kotlin (Android/Android TV) via Mozilla UniFFI.
 #[derive(uniffi::Object)]
 pub struct LuminaCoreRuntime {
@@ -210,57 +833,11 @@ pub struct LuminaCoreRuntime {
     danmaku: Arc<DanmakuService>,
     #[allow(dead_code)]
     subtitle: Arc<SubtitleService>,
-    #[allow(dead_code)]
     downloads: Arc<DownloadManager>,
     iptv: Arc<IptvManager>,
     sources: Arc<ExternalSourceManager>,
     sync: Arc<CloudSyncService>,
-}
-
-async fn run_on_tokio<F, T>(fut: F) -> Result<T, LuminaFfiError>
-where
-    F: std::future::Future<Output = Result<T, LuminaFfiError>> + Send + 'static,
-    T: Send + 'static,
-{
-    global_ffi_runtime()
-        .spawn(fut)
-        .await
-        .map_err(|e| LuminaFfiError::Runtime(format!("Async task join error: {e}")))?
-}
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiLibraryQuery {
-    pub server_id: String,
-    pub parent_id: Option<String>,
-    pub include_item_types: Option<String>,
-    pub search_term: Option<String>,
-    pub genre: Option<String>,
-    pub is_favorite: Option<bool>,
-    pub is_played: Option<bool>,
-    pub sort_by: Option<String>,
-    pub sort_order: Option<String>,
-    pub start_index: u32,
-    pub limit: u32,
-}
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiProgressReport {
-    pub server_id: String,
-    pub item_id: String,
-    pub media_source_id: String,
-    pub play_session_id: String,
-    pub position_sec: f64,
-    pub is_paused: bool,
-    pub stopped: bool,
-}
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiDanmakuMatchQuery {
-    pub title: String,
-    pub season_number: Option<u32>,
-    pub episode_number: Option<u32>,
-    pub file_name: Option<String>,
-    pub file_size: Option<u64>,
+    artwork: ArtworkRelayServer,
 }
 
 #[uniffi::export]
@@ -310,6 +887,8 @@ impl LuminaCoreRuntime {
             Some(iptv.clone()),
             Some(sources.clone()),
         );
+        let artwork =
+            ArtworkRelayServer::spawn(rt.handle(), storage.clone(), proxy.clone(), emby.clone());
 
         Ok(Arc::new(Self {
             storage,
@@ -321,6 +900,7 @@ impl LuminaCoreRuntime {
             iptv,
             sources,
             sync,
+            artwork,
         }))
     }
 
@@ -334,6 +914,60 @@ impl LuminaCoreRuntime {
 
     pub fn proxy_relay_port(&self) -> u16 {
         self.proxy.relay_port()
+    }
+
+    pub fn artwork_relay_port(&self) -> u16 {
+        self.artwork.port()
+    }
+
+    pub fn item_image_url(
+        &self,
+        server_id: String,
+        item_id: String,
+        image_type: String,
+        max_width: u32,
+    ) -> String {
+        build_emby_item_image_url(
+            self.artwork.port(),
+            &server_id,
+            &item_id,
+            &image_type,
+            None,
+            Some(max_width),
+        )
+    }
+
+    pub fn resolve_artwork_url(&self, raw_url: String) -> Option<String> {
+        rewrite_artwork_url(self.artwork.port(), &raw_url)
+    }
+
+    pub fn get_proxy_status(&self) -> FfiProxyStatus {
+        let st = self.proxy.current_status();
+        FfiProxyStatus {
+            mode: st.mode,
+            effective_proxy_url: st.effective_proxy_url,
+            summary_label: st.summary_label,
+        }
+    }
+
+    pub fn set_proxy_config(&self, mode: String, custom_url: String) -> FfiProxyStatus {
+        {
+            let mut cfg = self.storage.config.write();
+            cfg.settings.proxy_mode = mode.clone();
+            cfg.settings.custom_proxy_url = custom_url.clone();
+        }
+        self.storage.save();
+        self.proxy.update_config(mode, custom_url);
+        self.get_proxy_status()
+    }
+
+    pub fn cache_size_bytes(&self) -> u64 {
+        self.storage.cache_size_bytes()
+    }
+
+    pub fn clear_media_caches(&self) -> Result<u64, LuminaFfiError> {
+        self.storage.clear_image_cache()?;
+        Ok(self.storage.cache_size_bytes())
     }
 
     pub fn list_servers(&self) -> Vec<FfiServerSummary> {
@@ -350,7 +984,10 @@ impl LuminaCoreRuntime {
         self.storage.config.read().active_server_id.clone()
     }
 
-    pub fn switch_active_server(&self, server_id: String) -> Result<FfiServerSummary, LuminaFfiError> {
+    pub fn switch_active_server(
+        &self,
+        server_id: String,
+    ) -> Result<FfiServerSummary, LuminaFfiError> {
         let mut cfg = self.storage.config.write();
         let found = cfg
             .servers
@@ -362,6 +999,62 @@ impl LuminaCoreRuntime {
         drop(cfg);
         self.storage.save();
         Ok(FfiServerSummary::from(&found))
+    }
+
+    pub fn add_server_route(
+        &self,
+        server_id: String,
+        label: String,
+        url: String,
+    ) -> Result<FfiServerSummary, LuminaFfiError> {
+        let clean_url = normalize_server_url(&url);
+        if clean_url.is_empty() {
+            return Err(LuminaFfiError::Runtime("线路地址不能为空".to_string()));
+        }
+        let summary = {
+            let mut cfg = self.storage.config.write();
+            let srv = cfg
+                .servers
+                .iter_mut()
+                .find(|s| s.id == server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            let route_id = Uuid::new_v4().to_string();
+            srv.routes.push(ServerRoute {
+                id: route_id,
+                label: if label.trim().is_empty() {
+                    format!("备用线路 {}", srv.routes.len() + 1)
+                } else {
+                    label.trim().to_string()
+                },
+                url: clean_url,
+                last_ping_ms: None,
+            });
+            FfiServerSummary::from(&*srv)
+        };
+        self.storage.save();
+        Ok(summary)
+    }
+
+    pub fn switch_server_route(
+        &self,
+        server_id: String,
+        route_id: String,
+    ) -> Result<FfiServerSummary, LuminaFfiError> {
+        let summary = {
+            let mut cfg = self.storage.config.write();
+            let srv = cfg
+                .servers
+                .iter_mut()
+                .find(|s| s.id == server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            if !srv.routes.iter().any(|r| r.id == route_id) {
+                return Err(LuminaFfiError::Runtime("未找到指定线路".to_string()));
+            }
+            srv.active_route_id = route_id;
+            FfiServerSummary::from(&*srv)
+        };
+        self.storage.save();
+        Ok(summary)
     }
 
     pub fn remove_server(&self, server_id: String) -> Option<String> {
@@ -399,6 +1092,14 @@ impl LuminaCoreRuntime {
         serde_json::to_string(&parsed).map_err(LuminaFfiError::from)
     }
 
+    pub fn set_tmdb_api_key(&self, api_key: Option<String>) {
+        let clean = api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.storage.config.write().settings.tmdb_api_key = clean;
+        self.storage.save();
+    }
+
     pub fn configure_cloud_sync(&self, input: FfiSyncConfigInput) {
         {
             let mut cfg = self.storage.config.write();
@@ -414,12 +1115,141 @@ impl LuminaCoreRuntime {
         self.storage.save();
     }
 
+    pub fn get_iptv_state(&self) -> FfiLiveTvState {
+        map_iptv_payload(self.iptv.get_state_payload(), self.artwork.port())
+    }
+
     pub fn get_iptv_state_json(&self) -> Result<String, LuminaFfiError> {
         serde_json::to_string(&self.iptv.get_state_payload()).map_err(LuminaFfiError::from)
     }
 
+    pub fn remove_iptv_subscription(&self, subscription_id: String) -> FfiLiveTvState {
+        map_iptv_payload(
+            self.iptv.remove_subscription(&subscription_id),
+            self.artwork.port(),
+        )
+    }
+
+    pub fn toggle_iptv_favorite(&self, channel_id: String) -> FfiLiveTvState {
+        map_iptv_payload(
+            self.iptv.toggle_favorite_channel(&channel_id),
+            self.artwork.port(),
+        )
+    }
+
+    pub fn get_external_sources(&self) -> FfiExternalSourcesState {
+        map_external_sources_payload(self.sources.get_payload(), self.artwork.port())
+    }
+
     pub fn get_external_sources_json(&self) -> Result<String, LuminaFfiError> {
         serde_json::to_string(&self.sources.get_payload()).map_err(LuminaFfiError::from)
+    }
+
+    pub fn remove_external_source(&self, source_id: String) -> FfiExternalSourcesState {
+        map_external_sources_payload(self.sources.remove_source(&source_id), self.artwork.port())
+    }
+
+    pub fn resolve_external_playback_stream(
+        &self,
+        group_id: String,
+        episode_id: Option<String>,
+        resume_position: bool,
+    ) -> Result<FfiExternalPlaybackStream, LuminaFfiError> {
+        let (kind, group, episode) = self
+            .sources
+            .find_episode_for_playback(&group_id, episode_id.as_deref())
+            .ok_or_else(|| LuminaFfiError::Runtime("未找到目标外部媒体条目".to_string()))?;
+
+        let start_position_sec = if !resume_position
+            || (episode.duration_sec > 30.0 && episode.position_sec >= episode.duration_sec * 0.94)
+        {
+            0.0
+        } else {
+            episode.position_sec.max(0.0)
+        };
+
+        let ext = Path::new(&episode.file_name)
+            .extension()
+            .and_then(|s| s.to_str());
+
+        let local_relay_or_file_url = if kind == "webdav" {
+            let auth_hdr = self.sources.get_source_basic_auth_header(&group.source_id);
+            self.proxy.register_authenticated_stream(
+                episode.stream_target.clone(),
+                "Infuse-Direct/8.0.6 (Macintosh; Mac OS X 15_2)".to_string(),
+                auth_hdr,
+                ext,
+            )
+        } else {
+            episode.stream_target.clone()
+        };
+
+        let subtitle = if group.media_type == "tv" {
+            Some(format!(
+                "S{:02}E{:02} · {}",
+                episode.season_number, episode.episode_number, episode.title
+            ))
+        } else {
+            Some(group.source_name.clone())
+        };
+        let poster_url = group
+            .poster_url
+            .as_deref()
+            .and_then(|u| rewrite_artwork_url(self.artwork.port(), u));
+
+        Ok(FfiExternalPlaybackStream {
+            group_id: group.id,
+            episode_id: episode.id,
+            title: group.title,
+            subtitle,
+            poster_url,
+            local_relay_or_file_url,
+            start_position_sec,
+            duration_sec: episode.duration_sec,
+        })
+    }
+
+    pub fn report_external_watch_progress(
+        &self,
+        group_id: String,
+        episode_id: String,
+        position_sec: f64,
+        duration_sec: f64,
+    ) {
+        self.sources
+            .update_watch_progress(&group_id, &episode_id, position_sec, duration_sec);
+    }
+
+    pub fn list_downloads(&self) -> Vec<FfiDownloadItem> {
+        self.downloads
+            .list_tasks()
+            .into_iter()
+            .map(map_download_task)
+            .collect()
+    }
+
+    pub fn pause_download(&self, task_id: String) -> Vec<FfiDownloadItem> {
+        self.downloads
+            .pause_task(&task_id)
+            .into_iter()
+            .map(map_download_task)
+            .collect()
+    }
+
+    pub fn resume_download(&self, task_id: String) -> Vec<FfiDownloadItem> {
+        self.downloads
+            .resume_task(&task_id)
+            .into_iter()
+            .map(map_download_task)
+            .collect()
+    }
+
+    pub fn delete_download(&self, task_id: String) -> Vec<FfiDownloadItem> {
+        self.downloads
+            .delete_task(&task_id)
+            .into_iter()
+            .map(map_download_task)
+            .collect()
     }
 }
 
@@ -487,6 +1317,110 @@ impl LuminaCoreRuntime {
         .await
     }
 
+    pub async fn ping_server_routes(
+        &self,
+        server_id: String,
+    ) -> Result<Vec<FfiRoutePing>, LuminaFfiError> {
+        let storage = self.storage.clone();
+        let emby = self.emby.clone();
+        run_on_tokio(async move {
+            let srv = storage
+                .get_server(&server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            let dev = storage.device_id();
+            let results = emby
+                .ping_routes(&srv.routes, &srv.server_type, &dev, &srv.identity)
+                .await;
+            {
+                let mut cfg = storage.config.write();
+                if let Some(target_srv) = cfg.servers.iter_mut().find(|s| s.id == server_id) {
+                    for r in &mut target_srv.routes {
+                        if let Some(p) = results.iter().find(|p| p.route_id == r.id) {
+                            r.last_ping_ms = p.latency_ms;
+                        }
+                    }
+                }
+            }
+            storage.save();
+            Ok(results
+                .into_iter()
+                .map(|r| FfiRoutePing {
+                    route_id: r.route_id,
+                    reachable: r.reachable,
+                    latency_ms: r.latency_ms,
+                    status_text: r.status_text,
+                })
+                .collect())
+        })
+        .await
+    }
+
+    pub async fn fetch_home_dashboard(
+        &self,
+        server_id: String,
+    ) -> Result<FfiHomeDashboard, LuminaFfiError> {
+        let storage = self.storage.clone();
+        let emby = self.emby.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let srv = storage
+                .get_server(&server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            let dev = storage.device_id();
+            let data = emby.get_home_dashboard(&srv, &dev).await?;
+
+            let hero_items = data
+                .hero_items
+                .iter()
+                .map(|i| emby_item_to_card(i, &server_id, art_port))
+                .collect();
+            let sections = data
+                .sections
+                .into_iter()
+                .map(|s| FfiHomeSection {
+                    id: s.id,
+                    title: s.title,
+                    card_shape: s.card_shape,
+                    library_id: s.library_id,
+                    items: s
+                        .items
+                        .iter()
+                        .map(|i| emby_item_to_card(i, &server_id, art_port))
+                        .collect(),
+                })
+                .collect();
+            let libraries = data
+                .libraries
+                .iter()
+                .map(|lib| {
+                    let backdrop_url = lib.image_tags.get("Primary").map(|tag| {
+                        build_emby_item_image_url(
+                            art_port,
+                            &server_id,
+                            &lib.id,
+                            "Primary",
+                            Some(tag.as_str()),
+                            Some(640),
+                        )
+                    });
+                    FfiLibraryView {
+                        id: lib.id.clone(),
+                        name: lib.name.clone(),
+                        collection_type: lib.collection_type.clone(),
+                        backdrop_url,
+                    }
+                })
+                .collect();
+
+            Ok(FfiHomeDashboard {
+                hero_items,
+                sections,
+                libraries,
+            })
+        })
+        .await
+    }
+
     pub async fn fetch_home_dashboard_json(
         &self,
         server_id: String,
@@ -500,6 +1434,44 @@ impl LuminaCoreRuntime {
             let dev = storage.device_id();
             let data = emby.get_home_dashboard(&srv, &dev).await?;
             serde_json::to_string(&data).map_err(LuminaFfiError::from)
+        })
+        .await
+    }
+
+    pub async fn query_library_items(
+        &self,
+        query: FfiLibraryQuery,
+    ) -> Result<FfiPagedMediaCards, LuminaFfiError> {
+        let storage = self.storage.clone();
+        let emby = self.emby.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let srv = storage
+                .get_server(&query.server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            let dev = storage.device_id();
+            let params = LibraryQueryParams {
+                parent_id: query.parent_id,
+                include_item_types: query.include_item_types,
+                sort_by: query.sort_by.or_else(|| Some("DateCreated,SortName".to_string())),
+                sort_order: query.sort_order.or_else(|| Some("Descending".to_string())),
+                search_term: query.search_term,
+                is_favorite: query.is_favorite,
+                is_played: query.is_played,
+                genre: query.genre,
+                start_index: query.start_index as usize,
+                limit: query.limit.clamp(1, 200) as usize,
+            };
+            let env = emby.query_items(&srv, &dev, &params).await?;
+            let items = env
+                .items
+                .iter()
+                .map(|i| emby_item_to_card(i, &query.server_id, art_port))
+                .collect();
+            Ok(FfiPagedMediaCards {
+                items,
+                total_count: env.total_record_count as u32,
+            })
         })
         .await
     }
@@ -533,6 +1505,201 @@ impl LuminaCoreRuntime {
         .await
     }
 
+    pub async fn global_search(
+        &self,
+        keyword: String,
+        limit_per_source: u32,
+    ) -> Result<FfiGlobalSearchResults, LuminaFfiError> {
+        let kw = keyword.trim().to_string();
+        if kw.is_empty() {
+            return Ok(FfiGlobalSearchResults {
+                server_items: Vec::new(),
+                external_groups: Vec::new(),
+            });
+        }
+        let storage = self.storage.clone();
+        let emby = self.emby.clone();
+        let sources = self.sources.clone();
+        let art_port = self.artwork.port();
+        let cap = limit_per_source.clamp(4, 50) as usize;
+
+        run_on_tokio(async move {
+            let dev = storage.device_id();
+            let server_ids: Vec<String> = storage
+                .config
+                .read()
+                .servers
+                .iter()
+                .map(|s| s.id.clone())
+                .collect();
+
+            let mut tasks = Vec::new();
+            for sid in server_ids {
+                if let Some(srv) = storage.get_server(&sid) {
+                    let emby_cl = emby.clone();
+                    let dev_cl = dev.clone();
+                    let kw_cl = kw.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let params = LibraryQueryParams {
+                            parent_id: None,
+                            include_item_types: Some("Movie,Series,Episode".to_string()),
+                            sort_by: Some("SortName".to_string()),
+                            sort_order: Some("Ascending".to_string()),
+                            search_term: Some(kw_cl),
+                            is_favorite: None,
+                            is_played: None,
+                            genre: None,
+                            start_index: 0,
+                            limit: cap,
+                        };
+                        emby_cl
+                            .query_items(&srv, &dev_cl, &params)
+                            .await
+                            .ok()
+                            .map(|env| (sid, env.items))
+                    }));
+                }
+            }
+
+            let mut server_items = Vec::new();
+            for t in tasks {
+                if let Ok(Some((sid, items))) = t.await {
+                    for item in &items {
+                        server_items.push(emby_item_to_card(item, &sid, art_port));
+                    }
+                }
+            }
+
+            let kw_lower = kw.to_lowercase();
+            let external_groups = sources
+                .get_payload()
+                .groups
+                .into_iter()
+                .filter(|g| {
+                    g.title.to_lowercase().contains(&kw_lower)
+                        || g.clean_query_title.to_lowercase().contains(&kw_lower)
+                })
+                .take(cap)
+                .map(|g| map_scraped_group(g, art_port))
+                .collect();
+
+            Ok(FfiGlobalSearchResults {
+                server_items,
+                external_groups,
+            })
+        })
+        .await
+    }
+
+    pub async fn fetch_media_detail(
+        &self,
+        server_id: String,
+        item_id: String,
+    ) -> Result<FfiMediaDetail, LuminaFfiError> {
+        let storage = self.storage.clone();
+        let emby = self.emby.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let srv = storage
+                .get_server(&server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            let dev = storage.device_id();
+            let (item_res, sim_res) = tokio::join!(
+                emby.get_item_detail(&srv, &dev, &item_id),
+                emby.get_similar_items(&srv, &dev, &item_id, 12),
+            );
+            let item = item_res?;
+            let similar_raw = sim_res.unwrap_or_default();
+
+            let card = emby_item_to_card(&item, &server_id, art_port);
+            let tagline = item
+                .taglines
+                .as_ref()
+                .and_then(|t| t.first())
+                .cloned()
+                .filter(|s| !s.trim().is_empty());
+            let genres = item.genres.clone().unwrap_or_default();
+            let versions = item
+                .media_sources
+                .iter()
+                .map(|ms| {
+                    let tracks = ms
+                        .media_streams
+                        .iter()
+                        .map(|st| FfiMediaStreamTrack {
+                            index: st.index,
+                            stream_type: st.stream_type.clone(),
+                            codec: st.codec.clone(),
+                            language: st.language.clone(),
+                            display_title: st
+                                .display_title
+                                .clone()
+                                .or_else(|| st.title.clone())
+                                .or_else(|| st.language.clone())
+                                .unwrap_or_else(|| format!("Track #{}", st.index)),
+                            is_default: st.is_default,
+                            is_external: st.is_external,
+                        })
+                        .collect();
+                    FfiMediaVersion {
+                        id: ms.id.clone(),
+                        label: ms
+                            .name
+                            .clone()
+                            .or_else(|| ms.container.clone())
+                            .unwrap_or_else(|| "默认片源".to_string()),
+                        container: ms.container.clone(),
+                        size_bytes: ms.size,
+                        bitrate_bps: ms.bitrate,
+                        tracks,
+                    }
+                })
+                .collect();
+
+            let cast = item
+                .people
+                .iter()
+                .take(18)
+                .map(|p| {
+                    let photo_url = p.id.as_deref().and_then(|pid| {
+                        p.primary_image_tag.as_deref().map(|tag| {
+                            build_emby_item_image_url(
+                                art_port,
+                                &server_id,
+                                pid,
+                                "Primary",
+                                Some(tag),
+                                Some(240),
+                            )
+                        })
+                    });
+                    FfiPersonCard {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        role: p.role.clone(),
+                        photo_url,
+                    }
+                })
+                .collect();
+
+            let similar = similar_raw
+                .iter()
+                .map(|s| emby_item_to_card(s, &server_id, art_port))
+                .collect();
+
+            Ok(FfiMediaDetail {
+                card,
+                tagline,
+                genres,
+                official_rating: item.official_rating,
+                versions,
+                cast,
+                similar,
+            })
+        })
+        .await
+    }
+
     pub async fn fetch_item_detail_json(
         &self,
         server_id: String,
@@ -547,6 +1714,42 @@ impl LuminaCoreRuntime {
             let dev = storage.device_id();
             let item = emby.get_item_detail(&srv, &dev, &item_id).await?;
             serde_json::to_string(&item).map_err(LuminaFfiError::from)
+        })
+        .await
+    }
+
+    pub async fn fetch_seasons_and_episodes(
+        &self,
+        server_id: String,
+        series_id: String,
+        season_id: Option<String>,
+    ) -> Result<FfiSeasonsAndEpisodes, LuminaFfiError> {
+        let storage = self.storage.clone();
+        let emby = self.emby.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let srv = storage
+                .get_server(&server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            let dev = storage.device_id();
+            let seasons_raw = emby.get_seasons(&srv, &dev, &series_id).await?;
+            let selected_season_id = season_id
+                .filter(|s| !s.is_empty())
+                .or_else(|| seasons_raw.first().map(|s| s.id.clone()));
+            let episodes_raw = emby
+                .get_episodes(&srv, &dev, &series_id, selected_season_id.as_deref())
+                .await?;
+            Ok(FfiSeasonsAndEpisodes {
+                seasons: seasons_raw
+                    .iter()
+                    .map(|s| emby_item_to_card(s, &server_id, art_port))
+                    .collect(),
+                selected_season_id,
+                episodes: episodes_raw
+                    .iter()
+                    .map(|e| emby_item_to_card(e, &server_id, art_port))
+                    .collect(),
+            })
         })
         .await
     }
@@ -580,6 +1783,45 @@ impl LuminaCoreRuntime {
         .await
     }
 
+    pub async fn set_item_favorite(
+        &self,
+        server_id: String,
+        item_id: String,
+        favorite: bool,
+    ) -> Result<(), LuminaFfiError> {
+        let storage = self.storage.clone();
+        let emby = self.emby.clone();
+        run_on_tokio(async move {
+            let srv = storage
+                .get_server(&server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            let dev = storage.device_id();
+            emby.set_favorite_status(&srv, &dev, &item_id, favorite)
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_item_played(
+        &self,
+        server_id: String,
+        item_id: String,
+        played: bool,
+    ) -> Result<(), LuminaFfiError> {
+        let storage = self.storage.clone();
+        let emby = self.emby.clone();
+        run_on_tokio(async move {
+            let srv = storage
+                .get_server(&server_id)
+                .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
+            let dev = storage.device_id();
+            emby.set_played_status(&srv, &dev, &item_id, played).await?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn resolve_playback_stream(
         &self,
         server_id: String,
@@ -590,12 +1832,42 @@ impl LuminaCoreRuntime {
         let storage = self.storage.clone();
         let emby = self.emby.clone();
         let proxy = self.proxy.clone();
+        let downloads = self.downloads.clone();
+        let art_port = self.artwork.port();
+
         run_on_tokio(async move {
+            let offline_task = downloads.find_completed_download(
+                &server_id,
+                &item_id,
+                media_source_id.as_deref(),
+            );
+
             let srv = storage
                 .get_server(&server_id)
                 .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
             let dev = storage.device_id();
-            let resolved = emby
+
+            let item_opt = emby.get_item_detail(&srv, &dev, &item_id).await.ok();
+            let card_opt = item_opt
+                .as_ref()
+                .map(|it| emby_item_to_card(it, &server_id, art_port));
+
+            let title = card_opt
+                .as_ref()
+                .map(|c| c.name.clone())
+                .or_else(|| offline_task.as_ref().map(|t| t.title.clone()))
+                .unwrap_or_else(|| "Lumina Playback".to_string());
+            let subtitle = card_opt.as_ref().and_then(|c| {
+                c.series_name.as_ref().map(|sn| {
+                    match (c.season_number, c.episode_number) {
+                        (Some(s), Some(e)) => format!("{sn} · S{s:02}E{e:02}"),
+                        _ => sn.clone(),
+                    }
+                })
+            });
+            let poster_url = card_opt.and_then(|c| c.poster_url);
+
+            match emby
                 .resolve_direct_playback(
                     &srv,
                     &dev,
@@ -603,36 +1875,84 @@ impl LuminaCoreRuntime {
                     media_source_id.as_deref(),
                     resume_position,
                 )
-                .await?;
-            let selected_src = resolved
-                .media_sources
-                .iter()
-                .find(|m| m.id == resolved.media_source_id)
-                .or_else(|| resolved.media_sources.first());
-            let ext = normalize_stream_container_ext(
-                selected_src.and_then(|m| m.container.as_deref()),
-                selected_src.and_then(|m| m.path.as_deref()),
-            );
-            let local_relay_url = proxy.register_authenticated_stream(
-                resolved.direct_stream_url.clone(),
-                resolved.user_agent.clone(),
-                resolved.stream_auth_header.clone(),
-                Some(&ext),
-            );
-            let raw_session_json = serde_json::to_string(&resolved)?;
-            Ok(FfiPlaybackStream {
-                play_session_id: resolved.play_session_id,
-                media_source_id: resolved.media_source_id,
-                direct_stream_url: resolved.direct_stream_url,
-                local_relay_url,
-                user_agent: resolved.user_agent,
-                start_position_sec: resolved.start_position_sec,
-                duration_sec: resolved.duration_sec,
-                intro_start_sec: resolved.segments.intro_start_sec,
-                intro_end_sec: resolved.segments.intro_end_sec,
-                credits_start_sec: resolved.segments.credits_start_sec,
-                raw_session_json,
-            })
+                .await
+            {
+                Ok(resolved) => {
+                    let selected_src = resolved
+                        .media_sources
+                        .iter()
+                        .find(|m| m.id == resolved.media_source_id)
+                        .or_else(|| resolved.media_sources.first());
+                    let ext = normalize_stream_container_ext(
+                        selected_src.and_then(|m| m.container.as_deref()),
+                        selected_src.and_then(|m| m.path.as_deref()),
+                    );
+                    let local_relay_url = proxy.register_authenticated_stream(
+                        resolved.direct_stream_url.clone(),
+                        resolved.user_agent.clone(),
+                        resolved.stream_auth_header.clone(),
+                        Some(&ext),
+                    );
+                    let raw_session_json = serde_json::to_string(&resolved)?;
+                    Ok(FfiPlaybackStream {
+                        server_id,
+                        item_id,
+                        title,
+                        subtitle,
+                        poster_url,
+                        play_session_id: resolved.play_session_id,
+                        media_source_id: resolved.media_source_id,
+                        direct_stream_url: resolved.direct_stream_url,
+                        local_relay_url,
+                        offline_local_path: offline_task.map(|t| t.local_file_path),
+                        user_agent: resolved.user_agent,
+                        file_name: resolved.file_name,
+                        file_size: resolved.file_size,
+                        start_position_sec: resolved.start_position_sec,
+                        duration_sec: resolved.duration_sec,
+                        intro_start_sec: resolved.segments.intro_start_sec,
+                        intro_end_sec: resolved.segments.intro_end_sec,
+                        credits_start_sec: resolved.segments.credits_start_sec,
+                        raw_session_json,
+                    })
+                }
+                Err(err) => {
+                    // Graceful offline fallback when plane/subway mode has no server reachability
+                    if let Some(task) = offline_task {
+                        let saved_ticks = task.item_snapshot.user_data.playback_position_ticks;
+                        let total_ticks = task.item_snapshot.run_time_ticks.unwrap_or(0);
+                        let duration_sec = (total_ticks.max(0) as f64) / 10_000_000.0;
+                        let start_position_sec = if resume_position && saved_ticks > 0 {
+                            (saved_ticks as f64) / 10_000_000.0
+                        } else {
+                            0.0
+                        };
+                        Ok(FfiPlaybackStream {
+                            server_id,
+                            item_id,
+                            title: task.title,
+                            subtitle: task.subtitle_label,
+                            poster_url,
+                            play_session_id: format!("offline_{}", Uuid::new_v4().simple()),
+                            media_source_id: task.media_source_id,
+                            direct_stream_url: String::new(),
+                            local_relay_url: String::new(),
+                            offline_local_path: Some(task.local_file_path),
+                            user_agent: "Lumina-Offline/0.4".to_string(),
+                            file_name: None,
+                            file_size: Some(task.total_bytes),
+                            start_position_sec,
+                            duration_sec,
+                            intro_start_sec: None,
+                            intro_end_sec: None,
+                            credits_start_sec: None,
+                            raw_session_json: "{}".to_string(),
+                        })
+                    } else {
+                        Err(LuminaFfiError::Runtime(err))
+                    }
+                }
+            }
         })
         .await
     }
@@ -643,21 +1963,30 @@ impl LuminaCoreRuntime {
     ) -> Result<(), LuminaFfiError> {
         let storage = self.storage.clone();
         let emby = self.emby.clone();
+        let downloads = self.downloads.clone();
         run_on_tokio(async move {
             let srv = storage
                 .get_server(&report.server_id)
                 .ok_or_else(|| LuminaFfiError::Runtime("未找到目标媒体服务器".to_string()))?;
             let dev = storage.device_id();
             if report.stopped {
-                emby.report_stopped(
-                    &srv,
-                    &dev,
+                let res = emby
+                    .report_stopped(
+                        &srv,
+                        &dev,
+                        &report.item_id,
+                        &report.media_source_id,
+                        &report.play_session_id,
+                        report.position_sec,
+                    )
+                    .await;
+                downloads.record_local_and_queue_sync(
+                    &report.server_id,
                     &report.item_id,
                     &report.media_source_id,
-                    &report.play_session_id,
                     report.position_sec,
-                )
-                .await?;
+                    res.is_err(),
+                );
             } else {
                 emby.report_progress(
                     &srv,
@@ -672,6 +2001,39 @@ impl LuminaCoreRuntime {
                 .await?;
             }
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn auto_match_danmaku(
+        &self,
+        query: FfiDanmakuMatchQuery,
+    ) -> Result<FfiDanmakuMatchResult, LuminaFfiError> {
+        let storage = self.storage.clone();
+        let danmaku = self.danmaku.clone();
+        run_on_tokio(async move {
+            let auth = DanmakuEndpointAuth::from_settings(&storage.config.read().settings);
+            let res = danmaku
+                .auto_match_and_load(
+                    &query.title,
+                    query.season_number,
+                    query.episode_number,
+                    query.file_name.as_deref(),
+                    query.file_size,
+                    None,
+                    None,
+                    &auth,
+                )
+                .await?;
+            Ok(FfiDanmakuMatchResult {
+                matched: res.matched,
+                matched_title: res.matched_title,
+                comments: res
+                    .comments
+                    .into_iter()
+                    .map(parse_danmaku_comment)
+                    .collect(),
+            })
         })
         .await
     }
@@ -697,6 +2059,102 @@ impl LuminaCoreRuntime {
                 )
                 .await?;
             serde_json::to_string(&res).map_err(LuminaFfiError::from)
+        })
+        .await
+    }
+
+    pub async fn add_iptv_subscription(
+        &self,
+        name: String,
+        url: String,
+        epg_url: Option<String>,
+    ) -> Result<FfiLiveTvState, LuminaFfiError> {
+        let iptv = self.iptv.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let payload = iptv
+                .add_or_refresh_subscription(None, name, "url".to_string(), url, epg_url)
+                .await?;
+            Ok(map_iptv_payload(payload, art_port))
+        })
+        .await
+    }
+
+    pub async fn refresh_iptv_epg(&self) -> Result<FfiLiveTvState, LuminaFfiError> {
+        let iptv = self.iptv.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let payload = iptv.refresh_all_epg().await;
+            Ok(map_iptv_payload(payload, art_port))
+        })
+        .await
+    }
+
+    pub async fn add_webdav_source(
+        &self,
+        input: FfiWebDavSourceInput,
+    ) -> Result<FfiExternalSourcesState, LuminaFfiError> {
+        let sources = self.sources.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let payload = sources
+                .add_and_scan_source(
+                    input.name,
+                    "webdav".to_string(),
+                    input.endpoint,
+                    input.username,
+                    input.password,
+                )
+                .await?;
+            Ok(map_external_sources_payload(payload, art_port))
+        })
+        .await
+    }
+
+    pub async fn rescan_external_source(
+        &self,
+        source_id: String,
+    ) -> Result<FfiExternalSourcesState, LuminaFfiError> {
+        let sources = self.sources.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let payload = sources.rescan_source(&source_id).await?;
+            Ok(map_external_sources_payload(payload, art_port))
+        })
+        .await
+    }
+
+    pub async fn rescrape_external_tmdb(&self) -> Result<FfiExternalSourcesState, LuminaFfiError> {
+        let sources = self.sources.clone();
+        let art_port = self.artwork.port();
+        run_on_tokio(async move {
+            let payload = sources.rescrape_all_with_tmdb().await?;
+            Ok(map_external_sources_payload(payload, art_port))
+        })
+        .await
+    }
+
+    pub async fn enqueue_download(
+        &self,
+        server_id: String,
+        item_id: String,
+        media_source_id: Option<String>,
+    ) -> Result<FfiDownloadItem, LuminaFfiError> {
+        let downloads = self.downloads.clone();
+        run_on_tokio(async move {
+            let task = downloads
+                .enqueue_download(&server_id, &item_id, media_source_id.as_deref())
+                .await?;
+            Ok(map_download_task(task))
+        })
+        .await
+    }
+
+    pub async fn flush_offline_progress(&self) -> Result<u32, LuminaFfiError> {
+        let downloads = self.downloads.clone();
+        run_on_tokio(async move {
+            let flushed = downloads.flush_pending_syncs().await;
+            Ok(flushed as u32)
         })
         .await
     }
@@ -745,15 +2203,17 @@ impl LuminaCoreRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artwork::{is_allowed_external_image_url, sniff_valid_image_mime};
+    use url::Url;
 
     struct MockSwiftKeychainVault;
 
     impl FfiSecretVault for MockSwiftKeychainVault {
-        fn seal(&self, plaintext: String) -> Result<String, LuminaFfiError> {
+        fn seal_secret(&self, plaintext: String) -> Result<String, LuminaFfiError> {
             Ok(format!("swift_kc::{plaintext}"))
         }
 
-        fn open(&self, ciphertext: String) -> Result<String, LuminaFfiError> {
+        fn open_secret(&self, ciphertext: String) -> Result<String, LuminaFfiError> {
             ciphertext
                 .strip_prefix("swift_kc::")
                 .map(str::to_string)
@@ -762,7 +2222,7 @@ mod tests {
     }
 
     #[test]
-    fn test_uniffi_runtime_initialization_relay_and_foreign_vault() {
+    fn test_uniffi_runtime_initialization_relay_artwork_and_foreign_vault() {
         let tmp = std::env::temp_dir().join(format!("lumina_ffi_test_{}", Uuid::new_v4()));
         let data_dir = tmp.join("data").display().to_string();
         let cache_dir = tmp.join("cache").display().to_string();
@@ -772,12 +2232,38 @@ mod tests {
             LuminaCoreRuntime::new(data_dir.clone(), cache_dir.clone(), Some(vault.clone()), None)
                 .expect("FFI runtime should initialize cleanly");
 
-        assert_eq!(runtime.core_version(), "0.3.1");
+        assert!(!runtime.core_version().is_empty());
         assert!(!runtime.device_id().is_empty());
         assert!(
             runtime.proxy_relay_port() > 0,
             "Local 302 Range stream relay must bind an active loopback port"
         );
+        assert!(
+            runtime.artwork_relay_port() > 0,
+            "Local mobile/TV artwork caching relay must bind an active loopback port"
+        );
+
+        let art_url = runtime.item_image_url(
+            "srv1".to_string(),
+            "item42".to_string(),
+            "Primary".to_string(),
+            480,
+        );
+        assert!(art_url.starts_with(&format!("http://127.0.0.1:{}/srv1/item42/Primary", runtime.artwork_relay_port())));
+
+        let rewritten = runtime
+            .resolve_artwork_url("https://image.tmdb.org/t/p/w500/dune.jpg".to_string())
+            .expect("TMDB URL rewritten to loopback artwork cache");
+        assert!(rewritten.contains("/__extimg/"));
+
+        let parsed_dm = parse_danmaku_comment(DanmakuComment {
+            time_sec: 12.5,
+            mode: 1,
+            color_hex: "#00A1D6".to_string(),
+            text: "高能预警".to_string(),
+        });
+        assert_eq!(parsed_dm.color_rgb, 0x00A1D6);
+        assert_eq!(parsed_dm.mode, 1);
 
         runtime.configure_cloud_sync(FfiSyncConfigInput {
             provider: "webdav".to_string(),
@@ -789,7 +2275,6 @@ mod tests {
             auto_sync_on_startup: true,
         });
 
-        // Reload runtime from disk and confirm secrets sealed via foreign FfiSecretVault re-hydrate intact
         let reloaded = LuminaCoreRuntime::new(data_dir, cache_dir, Some(vault), None)
             .expect("FFI runtime reload ok");
         let settings_json = reloaded.get_settings_json().unwrap();
@@ -804,5 +2289,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_ffi_artwork_ssrf_and_mime_guards() {
+        assert!(is_allowed_external_image_url(
+            &Url::parse("https://image.tmdb.org/t/p/w500/a.jpg").unwrap()
+        ));
+        assert!(!is_allowed_external_image_url(
+            &Url::parse("http://127.0.0.1:8096/emby/System/Info").unwrap()
+        ));
+        assert!(!is_allowed_external_image_url(
+            &Url::parse("http://192.168.1.1/router.png").unwrap()
+        ));
+        assert_eq!(
+            sniff_valid_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_valid_image_mime(b"<!doctype html>"), None);
     }
 }

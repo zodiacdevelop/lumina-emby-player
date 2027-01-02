@@ -1,0 +1,123 @@
+name: Build Mobile & TV Clients (iOS · tvOS · Android)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-tv-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-apple-ios-tvos:
+    name: Apple iOS / iPadOS & tvOS (UniFFI XCFramework + SwiftUI)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable & Apple mobile/TV targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-tvos,aarch64-apple-tvos-sim
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: apple-ios-tvos-xcframework
+
+      - name: Ensure Xcode iOS & tvOS SDKs and XcodeGen are installed
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+            xcodebuild -downloadPlatform iOS
+          fi
+          if ! xcrun --sdk appletvsimulator --show-sdk-path >/dev/null 2>&1; then
+            xcodebuild -downloadPlatform tvOS
+          fi
+          echo "iOS SDK    : $(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "tvOS SDK   : $(xcrun --sdk appletvos --show-sdk-path)"
+
+      - name: Build 4-slice LuminaCoreFFI.xcframework & Swift UniFFI bindings
+        run: ./scripts/build-apple-xcframework.sh
+
+      - name: Generate LuminaApple.xcodeproj via XcodeGen
+        working-directory: clients/apple
+        run: xcodegen generate
+
+      - name: Compile LuminaIOS (Universal iPhone & iPad SwiftUI + AVKit)
+        run: |
+          set -euo pipefail
+          xcodebuild -project clients/apple/LuminaApple.xcodeproj \
+            -scheme LuminaIOS \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath clients/apple/DerivedDataIOS \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Compile LuminaTV (Apple TV tvOS SwiftUI + AVKit)
+        run: |
+          set -euo pipefail
+          xcodebuild -project clients/apple/LuminaApple.xcodeproj \
+            -scheme LuminaTV \
+            -configuration Release \
+            -sdk appletvsimulator \
+            -destination "generic/platform=tvOS Simulator" \
+            -derivedDataPath clients/apple/DerivedDataTV \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Stage Apple XCFramework & Simulator app bundles
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/apple
+          ditto -c -k --sequesterRsrc --keepParent \
+            clients/apple/Frameworks/LuminaCoreFFI.xcframework \
+            artifacts/apple/LuminaCoreFFI-iOS-tvOS.xcframework.zip
+          cp -f clients/apple/Sources/Generated/lumina_ffi.swift artifacts/apple/lumina_ffi.swift
+          ditto -c -k --sequesterRsrc --keepParent \
+            clients/apple/DerivedDataIOS/Build/Products/Release-iphonesimulator/Lumina.app \
+            artifacts/apple/Lumina-iOS-Simulator-arm64.app.zip
+          ditto -c -k --sequesterRsrc --keepParent \
+            clients/apple/DerivedDataTV/Build/Products/Release-appletvsimulator/LuminaTV.app \
+            artifacts/apple/LuminaTV-tvOS-Simulator-arm64.app.zip
+          ls -lh artifacts/apple
+
+      - name: Upload Apple iOS & tvOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-apple-ios-tvos
+          path: artifacts/apple/*
+          if-no-files-found: error
+          retention-days: 14
