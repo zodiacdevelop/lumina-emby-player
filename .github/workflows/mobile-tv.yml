@@ -66,7 +66,14 @@ jobs:
         working-directory: clients/apple
         run: xcodegen generate
 
-      - name: Compile LuminaIOS (Universal iPhone & iPad SwiftUI + AVKit)
+      - name: Resolve Swift Package dependencies (MPVKit Metal / VideoToolbox)
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project clients/apple/LuminaApple.xcodeproj \
+            -scheme LuminaIOS
+
+      - name: Compile LuminaIOS Simulator & Real-Device (Dual Engine AVKit + MPVKit Metal)
         run: |
           set -euo pipefail
           xcodebuild -project clients/apple/LuminaApple.xcodeproj \
@@ -82,7 +89,21 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Compile LuminaTV (Apple TV tvOS SwiftUI + AVKit)
+          xcodebuild -project clients/apple/LuminaApple.xcodeproj \
+            -scheme LuminaIOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath clients/apple/DerivedDataIOSDevice \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Compile LuminaTV Simulator & Real-Device (Apple TV tvOS AFR + MPVKit Metal)
         run: |
           set -euo pipefail
           xcodebuild -project clients/apple/LuminaApple.xcodeproj \
@@ -98,10 +119,25 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Stage Apple XCFramework & Simulator app bundles
+          xcodebuild -project clients/apple/LuminaApple.xcodeproj \
+            -scheme LuminaTV \
+            -configuration Release \
+            -sdk appletvos \
+            -destination "generic/platform=tvOS" \
+            -derivedDataPath clients/apple/DerivedDataTVDevice \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Stage Apple XCFramework, Sideloadable Unsigned IPAs & Simulator Bundles
         run: |
           set -euo pipefail
-          mkdir -p artifacts/apple
+          mkdir -p artifacts/apple "$RUNNER_TEMP/ipa_ios/Payload" "$RUNNER_TEMP/ipa_tv/Payload"
+
           ditto -c -k --sequesterRsrc --keepParent \
             clients/apple/Frameworks/LuminaCoreFFI.xcframework \
             artifacts/apple/LuminaCoreFFI-iOS-tvOS.xcframework.zip
@@ -111,6 +147,23 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent \
             clients/apple/DerivedDataTV/Build/Products/Release-appletvsimulator/LuminaTV.app \
             artifacts/apple/LuminaTV-tvOS-Simulator-arm64.app.zip
+
+          # Package ad-hoc signed sideloadable iOS / iPadOS .ipa (AltStore / SideStore / TrollStore / Sideloadly)
+          cp -R clients/apple/DerivedDataIOSDevice/Build/Products/Release-iphoneos/Lumina.app "$RUNNER_TEMP/ipa_ios/Payload/Lumina.app"
+          if [ -d "$RUNNER_TEMP/ipa_ios/Payload/Lumina.app/Frameworks" ]; then
+            find "$RUNNER_TEMP/ipa_ios/Payload/Lumina.app/Frameworks" -maxdepth 1 -name "*.framework" -exec codesign --force --sign - {} \;
+          fi
+          codesign --force --sign - "$RUNNER_TEMP/ipa_ios/Payload/Lumina.app"
+          (cd "$RUNNER_TEMP/ipa_ios" && zip -qry "$GITHUB_WORKSPACE/artifacts/apple/Lumina-iOS-arm64-unsigned.ipa" Payload)
+
+          # Package ad-hoc signed sideloadable Apple TV tvOS .ipa
+          cp -R clients/apple/DerivedDataTVDevice/Build/Products/Release-appletvos/LuminaTV.app "$RUNNER_TEMP/ipa_tv/Payload/LuminaTV.app"
+          if [ -d "$RUNNER_TEMP/ipa_tv/Payload/LuminaTV.app/Frameworks" ]; then
+            find "$RUNNER_TEMP/ipa_tv/Payload/LuminaTV.app/Frameworks" -maxdepth 1 -name "*.framework" -exec codesign --force --sign - {} \;
+          fi
+          codesign --force --sign - "$RUNNER_TEMP/ipa_tv/Payload/LuminaTV.app"
+          (cd "$RUNNER_TEMP/ipa_tv" && zip -qry "$GITHUB_WORKSPACE/artifacts/apple/LuminaTV-tvOS-arm64-unsigned.ipa" Payload)
+
           ls -lh artifacts/apple
 
       - name: Upload Apple iOS & tvOS build artifacts

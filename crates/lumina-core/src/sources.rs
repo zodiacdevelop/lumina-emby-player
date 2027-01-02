@@ -1,6 +1,6 @@
 use crate::media_ext::is_supported_video_path;
 use crate::fs_utils::AtomicJsonStore;
-use crate::proxy::ProxyManager;
+use crate::proxy::{ProxyManager, SmbStreamTarget};
 use crate::storage::StorageManager;
 use crate::traits::SecretVault;
 use base64::{engine::general_purpose::STANDARD as BASE64, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -24,7 +24,7 @@ use uuid::Uuid;
 pub struct ExternalStorageSource {
     pub id: String,
     pub name: String,
-    /// "webdav" | "local_or_smb"
+    /// "webdav" | "openlist" | "smb" | "local_or_smb"
     pub kind: String,
     pub endpoint: String,
     pub username: Option<String>,
@@ -85,6 +85,16 @@ pub struct ExternalSourcesPayload {
     pub groups: Vec<ScrapedMediaGroup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedExternalPlayback {
+    pub kind: String,
+    pub group: ScrapedMediaGroup,
+    pub episode: ScrapedEpisodeItem,
+    pub playback_url_or_path: String,
+    pub start_position_sec: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -264,7 +274,7 @@ impl ExternalSourceManager {
             return false;
         };
         let guard = self.state.read();
-        for src in guard.sources.iter().filter(|s| s.kind != "webdav") {
+        for src in guard.sources.iter().filter(|s| s.kind == "local_or_smb") {
             let root = Path::new(&src.endpoint);
             let root_dir = if root.is_file() {
                 root.parent().unwrap_or(root)
@@ -312,14 +322,14 @@ impl ExternalSourceManager {
         )
     }
 
-    /// Exports portable WebDAV sources (decrypting passwords via this device's `SecretVault`
-    /// solely for sealing inside the E2E ChaCha20-Poly1305 sync snapshot).
+    /// Exports portable network storage sources (`webdav`, `openlist`, `smb`)
+    /// solely for sealing inside the E2E ChaCha20-Poly1305 sync snapshot.
     pub fn export_syncable_sources(&self) -> Vec<SyncableExternalSource> {
         let guard = self.state.read();
         guard
             .sources
             .iter()
-            .filter(|s| s.kind == "webdav")
+            .filter(|s| is_portable_network_source_kind(&s.kind))
             .map(|s| SyncableExternalSource {
                 id: s.id.clone(),
                 name: s.name.clone(),
@@ -334,14 +344,14 @@ impl ExternalSourceManager {
             .collect()
     }
 
-    /// Merges remote synced WebDAV sources, re-encrypting passwords with this device's `SecretVault`
-    /// and performing a bounded best-effort directory scan for newly added sources.
+    /// Merges remote synced portable network sources (`webdav`, `openlist`, `smb`), re-encrypting
+    /// passwords with this device's `SecretVault` and performing a bounded directory scan.
     pub async fn merge_synced_sources(&self, incoming: Vec<SyncableExternalSource>) -> usize {
         let mut new_ids_to_scan = Vec::new();
         {
             let mut guard = self.state.write();
             for rs in incoming {
-                if rs.kind != "webdav" {
+                if !is_portable_network_source_kind(&rs.kind) {
                     continue;
                 }
                 let norm_ep = rs.endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
@@ -362,7 +372,7 @@ impl ExternalSourceManager {
 
                 let existing = guard.sources.iter_mut().find(|ls| {
                     ls.id == rs.id
-                        || (ls.kind == "webdav"
+                        || (ls.kind == rs.kind
                             && ls.endpoint.trim().trim_end_matches('/').to_ascii_lowercase()
                                 == norm_ep
                             && ls.username.as_deref().unwrap_or("")
@@ -383,7 +393,7 @@ impl ExternalSourceManager {
                     guard.sources.push(PersistedSourceRecord {
                         id: sid.clone(),
                         name: rs.name,
-                        kind: "webdav".to_string(),
+                        kind: rs.kind,
                         endpoint: rs.endpoint.trim().to_string(),
                         username: norm_user,
                         encrypted_password: enc_pw,
@@ -438,6 +448,114 @@ impl ExternalSourceManager {
         Some((kind, group, ep))
     }
 
+    /// Resolves any external storage source (`webdav`, `openlist`, `smb`, or `local_or_smb`)
+    /// into a ready-to-play local file path or authenticated local HTTP Range relay URL.
+    pub async fn resolve_external_playback(
+        &self,
+        group_id: &str,
+        episode_id: Option<&str>,
+    ) -> Result<ResolvedExternalPlayback, String> {
+        let (kind, group, ep) = self
+            .find_episode_for_playback(group_id, episode_id)
+            .ok_or_else(|| "未找到指定的外部媒体条目".to_string())?;
+
+        let start_position_sec =
+            if ep.duration_sec > 30.0 && ep.position_sec >= ep.duration_sec * 0.95 {
+                0.0
+            } else {
+                ep.position_sec
+            };
+        let ext = Path::new(&ep.file_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mkv")
+            .to_string();
+
+        let src_record = self
+            .state
+            .read()
+            .sources
+            .iter()
+            .find(|s| s.id == group.source_id)
+            .cloned();
+
+        let playback_url_or_path = match kind.as_str() {
+            "webdav" => {
+                let auth = self.get_source_basic_auth_header(&group.source_id);
+                self.proxy.register_authenticated_stream(
+                    ep.stream_target.clone(),
+                    "LuminaPlayer/0.5.0".to_string(),
+                    auth,
+                    Some(&ext),
+                )
+            }
+            "openlist" => {
+                let src = src_record
+                    .ok_or_else(|| "未找到所属 OpenList / Alist 存储源".to_string())?;
+                let plain_pw = src
+                    .encrypted_password
+                    .as_deref()
+                    .and_then(|enc| self.storage.open_secret(enc).ok());
+                let (raw_url, extra_headers, custom_ua) = resolve_openlist_file_stream(
+                    self.proxy.api_client(),
+                    &src.endpoint,
+                    src.username.as_deref(),
+                    plain_pw.as_deref(),
+                    &ep.stream_target,
+                )
+                .await?;
+                self.proxy.register_stream_with_headers(
+                    raw_url,
+                    custom_ua.unwrap_or_else(|| "LuminaPlayer/0.5.0".to_string()),
+                    None,
+                    extra_headers,
+                    Some(&ext),
+                )
+            }
+            "smb" => {
+                let src = src_record.ok_or_else(|| "未找到所属 SMB 网络共享源".to_string())?;
+                let plain_pw = src
+                    .encrypted_password
+                    .as_deref()
+                    .and_then(|enc| self.storage.open_secret(enc).ok())
+                    .unwrap_or_default();
+                let smb_ep = parse_smb_endpoint(&src.endpoint)?;
+                let effective_user = src
+                    .username
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .or(smb_ep.embedded_user)
+                    .unwrap_or_else(|| "guest".to_string());
+                let effective_pass = if !plain_pw.is_empty() {
+                    plain_pw
+                } else {
+                    smb_ep.embedded_pass.unwrap_or_default()
+                };
+                let rel_path = extract_smb_target_path(&ep.stream_target, &src.id);
+                self.proxy.register_smb_stream(
+                    SmbStreamTarget {
+                        host_port: smb_ep.host_port,
+                        share: smb_ep.share,
+                        path: rel_path,
+                        username: effective_user,
+                        password: effective_pass,
+                    },
+                    Some(&ext),
+                )
+            }
+            _ => ep.stream_target.clone(),
+        };
+
+        Ok(ResolvedExternalPlayback {
+            kind,
+            group,
+            episode: ep,
+            playback_url_or_path,
+            start_position_sec,
+        })
+    }
+
     pub fn update_watch_progress(
         &self,
         group_id: &str,
@@ -487,6 +605,10 @@ impl ExternalSourceManager {
             name.trim().to_string()
         } else if kind == "webdav" {
             "WebDAV 挂载源".to_string()
+        } else if kind == "openlist" {
+            "OpenList / Alist 直连源".to_string()
+        } else if kind == "smb" {
+            "SMB 局域网共享".to_string()
         } else {
             Path::new(&trimmed_ep)
                 .file_name()
@@ -539,18 +661,49 @@ impl ExternalSourceManager {
             .cloned()
             .ok_or_else(|| "未找到指定的存储源".to_string())?;
 
-        let (raw_videos, scan_notice) = if src.kind == "webdav" {
-            let auth = build_basic_auth(
-                src.username.as_deref(),
-                src.encrypted_password.as_deref(),
-                self.storage.vault.as_ref(),
-            );
-            scan_webdav_directory(self.proxy.api_client(), &src.endpoint, auth.as_deref()).await?
-        } else {
-            let ep_clone = src.endpoint.clone();
-            tokio::task::spawn_blocking(move || scan_local_or_smb_directory(&ep_clone))
-                .await
-                .map_err(|e| e.to_string())??
+        let (raw_videos, scan_notice) = match src.kind.as_str() {
+            "webdav" => {
+                let auth = build_basic_auth(
+                    src.username.as_deref(),
+                    src.encrypted_password.as_deref(),
+                    self.storage.vault.as_ref(),
+                );
+                scan_webdav_directory(self.proxy.api_client(), &src.endpoint, auth.as_deref())
+                    .await?
+            }
+            "openlist" => {
+                let plain_pw = src
+                    .encrypted_password
+                    .as_deref()
+                    .and_then(|enc| self.storage.open_secret(enc).ok());
+                scan_openlist_directory(
+                    self.proxy.api_client(),
+                    &src.id,
+                    &src.endpoint,
+                    src.username.as_deref(),
+                    plain_pw.as_deref(),
+                )
+                .await?
+            }
+            "smb" => {
+                let plain_pw = src
+                    .encrypted_password
+                    .as_deref()
+                    .and_then(|enc| self.storage.open_secret(enc).ok());
+                scan_smb_directory(
+                    &src.id,
+                    &src.endpoint,
+                    src.username.as_deref(),
+                    plain_pw.as_deref(),
+                )
+                .await?
+            }
+            _ => {
+                let ep_clone = src.endpoint.clone();
+                tokio::task::spawn_blocking(move || scan_local_or_smb_directory(&ep_clone))
+                    .await
+                    .map_err(|e| e.to_string())??
+            }
         };
 
         // Preserve watch progress AND previously scraped TMDB metadata across rescans
@@ -1762,6 +1915,10 @@ fn parse_kodi_nfo_xml(xml: &str) -> Option<LocalNfoMeta> {
 }
 
 pub fn wrap_local_image_url(local_path: &str) -> String {
+    if local_path.starts_with("http://") || local_path.starts_with("https://") {
+        let encoded = URL_SAFE_NO_PAD.encode(local_path.as_bytes());
+        return crate::media_ext::embyimg_url(&format!("__extimg/{encoded}"));
+    }
     let encoded = URL_SAFE_NO_PAD.encode(local_path.as_bytes());
     crate::media_ext::embyimg_url(&format!("__localimg/{encoded}"))
 }
@@ -2297,6 +2454,645 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_portable_network_source_kind(kind: &str) -> bool {
+    matches!(kind, "webdav" | "openlist" | "smb")
+}
+
+// ============================================================================
+// Native OpenList / Alist API v3 Driver (Fast JSON Tree + Direct 302 Cloud CDN)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct OpenListEnvelope<T> {
+    code: i32,
+    #[serde(default)]
+    message: String,
+    data: Option<T>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenListTokenData {
+    token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenListFsListData {
+    content: Option<Vec<OpenListFsEntry>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenListFsEntry {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    is_dir: bool,
+    #[serde(default)]
+    thumb: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenListFsGetData {
+    #[serde(default)]
+    raw_url: String,
+    #[serde(default)]
+    sign: String,
+    #[serde(default)]
+    header: Option<HashMap<String, serde_json::Value>>,
+}
+
+pub fn parse_openlist_endpoint(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| format!("无效的 OpenList / Alist 地址 (需以 http:// 或 https:// 开头): {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("OpenList / Alist 地址仅支持 http:// 或 https://".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "OpenList / Alist 地址缺少主机名".to_string())?;
+    let origin = match parsed.port() {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let mut path = percent_decode_utf8(parsed.path())
+        .trim_end_matches('/')
+        .to_string();
+    if path == "/dav" {
+        path.clear();
+    } else if let Some(rest) = path.strip_prefix("/dav/") {
+        path = format!("/{rest}");
+    }
+    if path.is_empty() {
+        path = "/".to_string();
+    }
+    Ok((origin, path))
+}
+
+async fn resolve_openlist_token(
+    client: &reqwest::Client,
+    origin: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<Option<String>, String> {
+    let user = username.map(str::trim).unwrap_or("");
+    let pass = password.map(str::trim).unwrap_or("");
+    if (user.is_empty() || user.eq_ignore_ascii_case("token")) && !pass.is_empty() {
+        return Ok(Some(pass.to_string()));
+    }
+    if user.is_empty() && pass.is_empty() {
+        return Ok(None);
+    }
+    let login_url = format!("{origin}/api/auth/login");
+    let resp = client
+        .post(&login_url)
+        .json(&serde_json::json!({
+            "username": user,
+            "password": pass,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("连接 OpenList / Alist 登录接口失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("OpenList 登录返回 HTTP {}", resp.status()));
+    }
+    let env: OpenListEnvelope<OpenListTokenData> = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 OpenList 登录响应失败: {e}"))?;
+    if env.code != 200 {
+        return Err(format!("OpenList 鉴权失败: {}", env.message));
+    }
+    let tok = env
+        .data
+        .map(|d| d.token)
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| "OpenList 未返回有效 token".to_string())?;
+    Ok(Some(tok))
+}
+
+async fn scan_openlist_directory(
+    client: &reqwest::Client,
+    source_id: &str,
+    endpoint_raw: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(Vec<RawDiscoveredVideo>, Option<String>), String> {
+    const MAX_OPENLIST_DIRS: usize = 120;
+    const MAX_OPENLIST_FILES: usize = 2000;
+    const MAX_OPENLIST_DEPTH: usize = 5;
+
+    let (origin, root_path) = parse_openlist_endpoint(endpoint_raw)?;
+    let token = resolve_openlist_token(client, &origin, username, password).await?;
+    let list_url = format!("{origin}/api/fs/list");
+
+    let mut discovered = Vec::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    queue.push_back((root_path, 0));
+
+    let mut scanned_dirs = 0usize;
+    let mut truncated = false;
+
+    while let Some((dir_path, depth)) = queue.pop_front() {
+        if scanned_dirs >= MAX_OPENLIST_DIRS || discovered.len() >= MAX_OPENLIST_FILES {
+            truncated = true;
+            break;
+        }
+        if depth > MAX_OPENLIST_DEPTH {
+            truncated = true;
+            continue;
+        }
+        if !visited.insert(dir_path.clone()) {
+            continue;
+        }
+        scanned_dirs += 1;
+
+        let mut req = client.post(&list_url).json(&serde_json::json!({
+            "path": dir_path,
+            "password": "",
+            "page": 1,
+            "per_page": 0,
+            "refresh": false,
+        }));
+        if let Some(ref tok) = token {
+            req = req.header(AUTHORIZATION, tok);
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if depth == 0 {
+                    return Err(format!("请求 OpenList /api/fs/list 失败: {e}"));
+                }
+                continue;
+            }
+        };
+        let Ok(env) = resp.json::<OpenListEnvelope<OpenListFsListData>>().await else {
+            if depth == 0 {
+                return Err("解析 OpenList 目录列表失败，请确认地址指向 Alist / OpenList v3 服务".to_string());
+            }
+            continue;
+        };
+        if env.code != 200 {
+            if depth == 0 {
+                return Err(format!("OpenList 读取目录失败 ({}): {}", env.code, env.message));
+            }
+            continue;
+        }
+
+        let entries = env
+            .data
+            .and_then(|d| d.content)
+            .unwrap_or_default();
+        let folder_label = dir_path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+
+        let mut dir_videos: Vec<(String, String, u64, Option<String>)> = Vec::new();
+        let mut dir_subs: Vec<(String, String)> = Vec::new();
+
+        for item in entries {
+            let name = item.name.trim().to_string();
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let child_path = if dir_path == "/" {
+                format!("/{name}")
+            } else {
+                format!("{}/{name}", dir_path.trim_end_matches('/'))
+            };
+
+            if item.is_dir {
+                queue.push_back((child_path, depth + 1));
+            } else if is_supported_video_path(&name) {
+                let thumb = if item.thumb.starts_with("http://") || item.thumb.starts_with("https://") {
+                    Some(item.thumb)
+                } else {
+                    None
+                };
+                dir_videos.push((
+                    name,
+                    format!("openlist://{source_id}{child_path}"),
+                    item.size,
+                    thumb,
+                ));
+            } else if is_subtitle_filename(&name) {
+                dir_subs.push((
+                    name.to_ascii_lowercase(),
+                    format!("openlist://{source_id}{child_path}"),
+                ));
+            }
+        }
+
+        for (vname, vtarget, vsize, vthumb) in dir_videos {
+            if discovered.len() >= MAX_OPENLIST_FILES {
+                truncated = true;
+                break;
+            }
+            let stem_lower = Path::new(&vname)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let matched_subs: Vec<String> = dir_subs
+                .iter()
+                .filter(|(sl, _)| subtitle_matches_video_stem(sl, &stem_lower))
+                .map(|(_, u)| u.clone())
+                .collect();
+
+            discovered.push(RawDiscoveredVideo {
+                file_name: vname,
+                parent_folder: folder_label.clone(),
+                stream_target: vtarget,
+                file_size: vsize,
+                sibling_subtitles: matched_subs,
+                local_nfo: None,
+                local_poster_path: vthumb,
+                local_fanart_path: None,
+            });
+        }
+    }
+
+    if discovered.is_empty() {
+        return Err("连接 OpenList 成功，但未在该路径下扫描到视频文件".to_string());
+    }
+
+    let notice = if truncated {
+        Some(format!(
+            "OpenList 目录较大（已扫描 {scanned_dirs} 个目录、加载前 {} 个视频），建议指定具体的影视子路径",
+            discovered.len()
+        ))
+    } else {
+        None
+    };
+    Ok((discovered, notice))
+}
+
+async fn resolve_openlist_file_stream(
+    client: &reqwest::Client,
+    endpoint_raw: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+    stream_target: &str,
+) -> Result<(String, Vec<(String, String)>, Option<String>), String> {
+    if stream_target.starts_with("http://") || stream_target.starts_with("https://") {
+        return Ok((stream_target.to_string(), Vec::new(), None));
+    }
+    let (origin, _) = parse_openlist_endpoint(endpoint_raw)?;
+    let virtual_path = stream_target
+        .strip_prefix("openlist://")
+        .and_then(|rest| rest.find('/').map(|idx| &rest[idx..]))
+        .unwrap_or(stream_target);
+
+    let token = resolve_openlist_token(client, &origin, username, password).await?;
+    let get_url = format!("{origin}/api/fs/get");
+    let mut req = client.post(&get_url).json(&serde_json::json!({
+        "path": virtual_path,
+        "password": "",
+    }));
+    if let Some(ref tok) = token {
+        req = req.header(AUTHORIZATION, tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求 OpenList /api/fs/get 失败: {e}"))?;
+    let env: OpenListEnvelope<OpenListFsGetData> = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 OpenList 直链响应失败: {e}"))?;
+    if env.code != 200 {
+        return Err(format!("OpenList 获取文件直链失败 ({}): {}", env.code, env.message));
+    }
+    let data = env
+        .data
+        .ok_or_else(|| "OpenList 未返回文件直链数据".to_string())?;
+
+    let mut extra_headers = Vec::new();
+    let mut custom_ua = None;
+    if let Some(hdr_map) = data.header {
+        for (k, val) in hdr_map {
+            let v_str = if let Some(s) = val.as_str() {
+                Some(s.to_string())
+            } else if let Some(arr) = val.as_array() {
+                let joined: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+                if joined.is_empty() {
+                    None
+                } else {
+                    Some(joined.join("; "))
+                }
+            } else {
+                None
+            };
+            if let Some(vs) = v_str {
+                if k.eq_ignore_ascii_case("user-agent") {
+                    custom_ua = Some(vs);
+                } else {
+                    extra_headers.push((k, vs));
+                }
+            }
+        }
+    }
+
+    let raw_url = if !data.raw_url.trim().is_empty() {
+        data.raw_url
+    } else {
+        let encoded_segs: Vec<String> = virtual_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(percent_encode_path_segment)
+            .collect();
+        if data.sign.is_empty() {
+            format!("{origin}/d/{}", encoded_segs.join("/"))
+        } else {
+            format!("{origin}/d/{}?sign={}", encoded_segs.join("/"), data.sign)
+        }
+    };
+
+    Ok((raw_url, extra_headers, custom_ua))
+}
+
+fn percent_encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for &b in seg.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Rust Cross-Platform SMBv2/v3 NAS Driver (`smb2` crate + Range Proxy)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSmbEndpoint {
+    pub host_port: String,
+    pub share: String,
+    pub root_path: String,
+    pub embedded_user: Option<String>,
+    pub embedded_pass: Option<String>,
+}
+
+pub fn parse_smb_endpoint(raw: &str) -> Result<ParsedSmbEndpoint, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 SMB 共享地址（例如 smb://192.168.1.10/Movies）".to_string());
+    }
+    let url_form = if trimmed.starts_with("smb://") || trimmed.starts_with("SMB://") {
+        format!("smb://{}", &trimmed[6..])
+    } else if let Some(unc) = trimmed
+        .strip_prefix("\\\\")
+        .or_else(|| trimmed.strip_prefix("//"))
+    {
+        format!("smb://{}", unc.replace('\\', "/"))
+    } else {
+        format!("smb://{}", trimmed.replace('\\', "/"))
+    };
+
+    let parsed = Url::parse(&url_form)
+        .map_err(|e| format!("无效的 SMB 地址（格式示例 smb://192.168.1.10/Media）: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "SMB 地址缺少服务器 IP 或主机名".to_string())?;
+    let port = parsed.port().unwrap_or(445);
+    let host_port = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let decoded_path = percent_decode_utf8(parsed.path());
+    let mut segs = decoded_path.split('/').filter(|s| !s.trim().is_empty());
+    let share = segs
+        .next()
+        .ok_or_else(|| "SMB 地址需包含共享文件夹名称（例如 smb://192.168.1.10/Movies）".to_string())?
+        .to_string();
+    let root_path = segs.collect::<Vec<_>>().join("/");
+
+    let embedded_user = if !parsed.username().is_empty() {
+        Some(percent_decode_utf8(parsed.username()))
+    } else {
+        None
+    };
+    let embedded_pass = parsed.password().map(percent_decode_utf8);
+
+    Ok(ParsedSmbEndpoint {
+        host_port,
+        share,
+        root_path,
+        embedded_user,
+        embedded_pass,
+    })
+}
+
+fn extract_smb_target_path(stream_target: &str, source_id: &str) -> String {
+    let prefix = format!("lumina-smb://{source_id}/");
+    stream_target
+        .strip_prefix(&prefix)
+        .or_else(|| {
+            stream_target
+                .strip_prefix("lumina-smb://")
+                .and_then(|rest| rest.split_once('/').map(|(_, p)| p))
+        })
+        .unwrap_or(stream_target)
+        .trim_start_matches('/')
+        .to_string()
+}
+
+async fn scan_smb_directory(
+    source_id: &str,
+    endpoint_raw: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(Vec<RawDiscoveredVideo>, Option<String>), String> {
+    const MAX_SMB_DIRS: usize = 120;
+    const MAX_SMB_FILES: usize = 1500;
+    const MAX_SMB_DEPTH: usize = 5;
+
+    let ep = parse_smb_endpoint(endpoint_raw)?;
+    let user = username
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(ep.embedded_user)
+        .unwrap_or_else(|| "guest".to_string());
+    let pass = password
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(ep.embedded_pass)
+        .unwrap_or_default();
+
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        smb2::connect(&ep.host_port, &user, &pass),
+    )
+    .await
+    .map_err(|_| format!("连接 SMB 服务器 ({}) 超时，请检查 IP 与 445 端口", ep.host_port))?
+    .map_err(|e| format!("SMB 登录鉴权失败 ({}): {e}", ep.host_port))?;
+
+    let mut tree = client
+        .connect_share(&ep.share)
+        .await
+        .map_err(|e| format!("无法访问 SMB 共享「{}」: {e}", ep.share))?;
+
+    let mut discovered = Vec::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    queue.push_back((ep.root_path.clone(), 0));
+
+    let mut scanned_dirs = 0usize;
+    let mut truncated = false;
+
+    while let Some((dir_path, depth)) = queue.pop_front() {
+        if scanned_dirs >= MAX_SMB_DIRS || discovered.len() >= MAX_SMB_FILES {
+            truncated = true;
+            break;
+        }
+        if depth > MAX_SMB_DEPTH {
+            truncated = true;
+            continue;
+        }
+        if !visited.insert(dir_path.clone()) {
+            continue;
+        }
+        scanned_dirs += 1;
+
+        let entries = match client.list_directory(&mut tree, &dir_path).await {
+            Ok(list) => list,
+            Err(e) => {
+                if depth == 0 {
+                    return Err(format!("读取 SMB 目录「{}」失败: {e}", dir_path));
+                }
+                continue;
+            }
+        };
+
+        let folder_label = if dir_path.is_empty() {
+            ep.share.clone()
+        } else {
+            dir_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&ep.share)
+                .to_string()
+        };
+
+        let mut dir_videos: Vec<(String, String, u64)> = Vec::new();
+        let mut dir_subs: Vec<(String, String)> = Vec::new();
+        let mut dir_nfos: HashMap<String, (String, u64)> = HashMap::new();
+
+        for entry in entries {
+            let name = entry.name.trim().to_string();
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.starts_with('.')
+                || name.starts_with('$')
+                || name.eq_ignore_ascii_case("System Volume Information")
+            {
+                continue;
+            }
+            let child_rel = if dir_path.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir_path}/{name}")
+            };
+
+            if entry.is_directory {
+                queue.push_back((child_rel, depth + 1));
+            } else if is_supported_video_path(&name) {
+                dir_videos.push((name, child_rel, entry.size));
+            } else if is_subtitle_filename(&name) {
+                dir_subs.push((
+                    name.to_ascii_lowercase(),
+                    format!("lumina-smb://{source_id}/{child_rel}"),
+                ));
+            } else if name.to_ascii_lowercase().ends_with(".nfo") && entry.size <= 256 * 1024 {
+                dir_nfos.insert(name.to_ascii_lowercase(), (child_rel, entry.size));
+            }
+        }
+
+        let shared_tvshow_nfo = if let Some((nfo_rel, _)) = dir_nfos.get("tvshow.nfo") {
+            client
+                .read_file(&mut tree, nfo_rel)
+                .await
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|txt| parse_kodi_nfo_xml(&txt))
+        } else {
+            None
+        };
+
+        for (vname, vrel, vsize) in dir_videos {
+            if discovered.len() >= MAX_SMB_FILES {
+                truncated = true;
+                break;
+            }
+            let stem_lower = Path::new(&vname)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let matched_subs: Vec<String> = dir_subs
+                .iter()
+                .filter(|(sl, _)| subtitle_matches_video_stem(sl, &stem_lower))
+                .map(|(_, u)| u.clone())
+                .collect();
+
+            let specific_nfo_key = format!("{stem_lower}.nfo");
+            let local_nfo = if let Some((nfo_rel, _)) = dir_nfos.get(&specific_nfo_key) {
+                client
+                    .read_file(&mut tree, nfo_rel)
+                    .await
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|txt| parse_kodi_nfo_xml(&txt))
+                    .or_else(|| shared_tvshow_nfo.clone())
+            } else {
+                shared_tvshow_nfo.clone()
+            };
+
+            discovered.push(RawDiscoveredVideo {
+                file_name: vname,
+                parent_folder: folder_label.clone(),
+                stream_target: format!("lumina-smb://{source_id}/{vrel}"),
+                file_size: vsize,
+                sibling_subtitles: matched_subs,
+                local_nfo,
+                local_poster_path: None,
+                local_fanart_path: None,
+            });
+        }
+    }
+
+    let _ = client.disconnect_share(&tree).await;
+
+    if discovered.is_empty() {
+        return Err("连接 SMB 共享成功，但未在该目录下扫描到视频文件".to_string());
+    }
+
+    let notice = if truncated {
+        Some(format!(
+            "SMB 目录较大（已扫描 {scanned_dirs} 个目录、加载前 {} 个视频），建议指定具体的影视子目录",
+            discovered.len()
+        ))
+    } else {
+        None
+    };
+
+    Ok((discovered, notice))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2463,5 +3259,32 @@ mod tests {
         );
         assert!(matrix.local_poster_path.is_none());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_openlist_and_smb_endpoint_parsers() {
+        let (origin, path) = parse_openlist_endpoint("http://192.168.1.50:5244/dav/Movies/4K/").unwrap();
+        assert_eq!(origin, "http://192.168.1.50:5244");
+        assert_eq!(path, "/Movies/4K");
+
+        let (origin2, path2) = parse_openlist_endpoint("https://alist.example.com").unwrap();
+        assert_eq!(origin2, "https://alist.example.com");
+        assert_eq!(path2, "/");
+
+        let smb1 = parse_smb_endpoint("smb://nas:secret@192.168.1.10/Media/Movies/SciFi").unwrap();
+        assert_eq!(smb1.host_port, "192.168.1.10:445");
+        assert_eq!(smb1.share, "Media");
+        assert_eq!(smb1.root_path, "Movies/SciFi");
+        assert_eq!(smb1.embedded_user.as_deref(), Some("nas"));
+        assert_eq!(smb1.embedded_pass.as_deref(), Some("secret"));
+
+        let smb2 = parse_smb_endpoint(r"\\192.168.50.2\Video\4K").unwrap();
+        assert_eq!(smb2.host_port, "192.168.50.2:445");
+        assert_eq!(smb2.share, "Video");
+        assert_eq!(smb2.root_path, "4K");
+        assert_eq!(
+            extract_smb_target_path("lumina-smb://src-123/4K/Dune.mkv", "src-123"),
+            "4K/Dune.mkv"
+        );
     }
 }

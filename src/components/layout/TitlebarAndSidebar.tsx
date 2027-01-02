@@ -33,6 +33,7 @@ import {
   formatShortcutDisplay,
   resolveKeybindings,
 } from "../../utils/shortcuts";
+import { useI18n } from "../../utils/i18n";
 
 export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
   children,
@@ -81,6 +82,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
 
   const [isMaximized, setIsMaximized] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const { t } = useI18n();
   const mainRef = useRef<HTMLElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
@@ -327,7 +329,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.07]"
               >
                 <Plus className="h-3.5 w-3.5" />
-                {!sidebarCollapsed && <span>添加服务器</span>}
+                {!sidebarCollapsed && <span>{t("nav.addServer")}</span>}
               </button>
             )}
           </div>
@@ -336,7 +338,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
           <nav className="space-y-0.5">
             <SidebarNavItem
               icon={<Home className="h-4 w-4 stroke-[1.75]" />}
-              label="首页"
+              label={t("nav.home")}
               collapsed={sidebarCollapsed}
               active={currentRoute.kind === "home"}
               onClick={() => navigate({ kind: "home" })}
@@ -344,7 +346,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
             {servers.length > 0 && (
               <SidebarNavItem
                 icon={<Heart className="h-4 w-4 stroke-[1.75]" />}
-                label="收藏"
+                label={t("nav.favorites")}
                 collapsed={sidebarCollapsed}
                 active={currentRoute.kind === "favorites"}
                 onClick={() => navigate({ kind: "favorites" })}
@@ -352,7 +354,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
             )}
             <SidebarNavItem
               icon={<HardDrive className="h-4 w-4 stroke-[1.75]" />}
-              label="挂载影库"
+              label={t("nav.sources")}
               collapsed={sidebarCollapsed}
               active={
                 currentRoute.kind === "sources" ||
@@ -362,7 +364,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
             />
             <SidebarNavItem
               icon={<Radio className="h-4 w-4 stroke-[1.75]" />}
-              label="电视直播"
+              label={t("nav.livetv")}
               collapsed={sidebarCollapsed}
               active={currentRoute.kind === "livetv"}
               onClick={() => navigate({ kind: "livetv" })}
@@ -371,8 +373,8 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
               icon={<Download className="h-4 w-4 stroke-[1.75]" />}
               label={
                 activeDownloadingCount > 0
-                  ? `本地与缓存 (${activeDownloadingCount})`
-                  : "本地与缓存"
+                  ? `${t("nav.downloads")} (${activeDownloadingCount})`
+                  : t("nav.downloads")
               }
               collapsed={sidebarCollapsed}
               active={currentRoute.kind === "downloads"}
@@ -385,7 +387,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
             <div>
               {!sidebarCollapsed && (
                 <div className="mb-1.5 px-2.5 text-[11px] font-medium text-zinc-500">
-                  媒体库
+                  {t("nav.libraries")}
                 </div>
               )}
               <nav className="space-y-0.5">
@@ -429,7 +431,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
         <div className="space-y-0.5 border-t border-white/[0.045] p-2.5">
           <SidebarNavItem
             icon={<FolderOpen className="h-4 w-4 stroke-[1.75]" />}
-            label="打开本地视频"
+            label={t("nav.openLocal")}
             collapsed={sidebarCollapsed}
             active={false}
             onClick={() => void openAndPlayLocalVideo()}
@@ -437,7 +439,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
           {servers.length > 0 && (
             <SidebarNavItem
               icon={<Plus className="h-4 w-4 stroke-[1.75]" />}
-              label="添加服务器"
+              label={t("nav.addServer")}
               collapsed={sidebarCollapsed}
               active={false}
               onClick={() => setShowAddServerModal(true)}
@@ -445,7 +447,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
           )}
           <SidebarNavItem
             icon={<Settings className="h-4 w-4 stroke-[1.75]" />}
-            label="设置"
+            label={t("nav.settings")}
             badgeDot={hasUpdate}
             collapsed={sidebarCollapsed}
             active={currentRoute.kind === "settings"}
@@ -489,7 +491,7 @@ export const TitlebarAndSidebar: React.FC<{ children: React.ReactNode }> = ({
                 title={`搜索 (${searchShortcutLabel})`}
               >
                 <Search className="h-3.5 w-3.5 text-zinc-400" />
-                <span>搜索</span>
+                <span>{t("nav.search")}</span>
                 <kbd className="ml-1 hidden sm:inline text-[10px] text-zinc-500">
                   {searchShortcutLabel}
                 </kbd>

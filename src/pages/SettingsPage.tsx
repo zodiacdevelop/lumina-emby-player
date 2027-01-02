@@ -319,8 +319,31 @@ export const SettingsPage: React.FC = () => {
           {activeTab === "general" && (
             <>
               <SettingsGroup
-                title={IS_MACOS ? "窗口、菜单栏与程序坞" : "窗口与系统托盘"}
+                title={IS_MACOS ? "语言、窗口与程序坞" : "语言、窗口与系统托盘"}
               >
+                <SettingsRow
+                  label="界面显示语言 (UI Language)"
+                  desc="切换侧边栏与媒体库检索界面语言（支持简体中文、繁體中文与 English）"
+                  right={
+                    <select
+                      value={settings.uiLanguage ?? "zh-CN"}
+                      onChange={(e) =>
+                        void updateSettings({
+                          uiLanguage: e.target.value as
+                            | "zh-CN"
+                            | "zh-TW"
+                            | "en-US",
+                        })
+                      }
+                      className="rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-white/25"
+                    >
+                      <option value="zh-CN">简体中文 (zh-CN)</option>
+                      <option value="zh-TW">繁體中文 (zh-TW)</option>
+                      <option value="en-US">English (en-US)</option>
+                    </select>
+                  }
+                />
+
                 <SettingsRow
                   label="点击关闭按钮时"
                   desc={
@@ -597,6 +620,30 @@ export const SettingsPage: React.FC = () => {
                   }
                 />
 
+                <SettingsRow
+                  label="停播与变更后静默增量上云"
+                  desc="停止播放或新增存储源后自动执行 4 秒防抖合并并加密推送快照，告别手动点击上传"
+                  right={
+                    <ToggleSwitch
+                      checked={settings.cloudSync?.autoPushOnChange ?? false}
+                      onChange={(v) =>
+                        void updateSettings({
+                          cloudSync: {
+                            ...(settings.cloudSync ?? {
+                              enabled: true,
+                              provider: "webdav",
+                              endpoint: "",
+                              autoSyncOnStartup: false,
+                            }),
+                            enabled: true,
+                            autoPushOnChange: v,
+                          },
+                        })
+                      }
+                    />
+                  }
+                />
+
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
                   <div className="flex items-center gap-2 text-[11px] text-zinc-400">
                     <Cloud className="h-3.5 w-3.5 text-zinc-500" />
@@ -625,6 +672,142 @@ export const SettingsPage: React.FC = () => {
                     </button>
                   </div>
                 </div>
+              </SettingsGroup>
+
+              <SettingsGroup title="第三方追剧进度自动打卡 (Trakt.tv & Bangumi 番组计划)">
+                <SettingsRow
+                  label="启用 Trakt.tv 自动打卡"
+                  desc="影片或单集播放进度达到 85% 以上停止播放时，自动通过 Trakt REST API v2 记录已看"
+                  right={
+                    <ToggleSwitch
+                      checked={settings.scrobble?.traktEnabled ?? false}
+                      onChange={(v) =>
+                        void updateSettings({
+                          scrobble: {
+                            traktEnabled: v,
+                            traktClientId:
+                              settings.scrobble?.traktClientId ?? null,
+                            traktAccessToken:
+                              settings.scrobble?.traktAccessToken ?? null,
+                            bangumiEnabled:
+                              settings.scrobble?.bangumiEnabled ?? false,
+                            bangumiAccessToken:
+                              settings.scrobble?.bangumiAccessToken ?? null,
+                          },
+                        })
+                      }
+                    />
+                  }
+                />
+                {(settings.scrobble?.traktEnabled ?? false) && (
+                  <>
+                    <SettingsRow
+                      label="Trakt Client ID"
+                      desc="在 trakt.tv/oauth/applications 创建应用的 Client ID"
+                      right={
+                        <input
+                          type="text"
+                          placeholder="Trakt Client ID"
+                          value={settings.scrobble?.traktClientId ?? ""}
+                          onChange={(e) =>
+                            void updateSettings({
+                              scrobble: {
+                                traktEnabled: true,
+                                traktClientId: e.target.value.trim() || null,
+                                traktAccessToken:
+                                  settings.scrobble?.traktAccessToken ?? null,
+                                bangumiEnabled:
+                                  settings.scrobble?.bangumiEnabled ?? false,
+                                bangumiAccessToken:
+                                  settings.scrobble?.bangumiAccessToken ?? null,
+                              },
+                            })
+                          }
+                          className="w-60 rounded-lg border border-white/10 bg-black/45 px-3 py-1.5 font-mono text-xs text-white placeholder-zinc-600 outline-none focus:border-white/30"
+                        />
+                      }
+                    />
+                    <SettingsRow
+                      label="Trakt OAuth Access Token"
+                      desc="本机密钥库加密存储，永不明文落盘"
+                      right={
+                        <SecretInput
+                          placeholder="Bearer Access Token"
+                          value={settings.scrobble?.traktAccessToken ?? ""}
+                          revealed={Boolean(revealedSecrets.traktToken)}
+                          onToggleReveal={() => toggleRevealSecret("traktToken")}
+                          onChange={(val) =>
+                            void updateSettings({
+                              scrobble: {
+                                traktEnabled: true,
+                                traktClientId:
+                                  settings.scrobble?.traktClientId ?? null,
+                                traktAccessToken: val || null,
+                                bangumiEnabled:
+                                  settings.scrobble?.bangumiEnabled ?? false,
+                                bangumiAccessToken:
+                                  settings.scrobble?.bangumiAccessToken ?? null,
+                              },
+                            })
+                          }
+                        />
+                      }
+                    />
+                  </>
+                )}
+
+                <SettingsRow
+                  label="启用 Bangumi (番组计划) 自动点格子"
+                  desc="番剧或剧集播放达 85% 时自动检索 Bangumi API v0 并将对应章节标记为「看过」"
+                  right={
+                    <ToggleSwitch
+                      checked={settings.scrobble?.bangumiEnabled ?? false}
+                      onChange={(v) =>
+                        void updateSettings({
+                          scrobble: {
+                            traktEnabled:
+                              settings.scrobble?.traktEnabled ?? false,
+                            traktClientId:
+                              settings.scrobble?.traktClientId ?? null,
+                            traktAccessToken:
+                              settings.scrobble?.traktAccessToken ?? null,
+                            bangumiEnabled: v,
+                            bangumiAccessToken:
+                              settings.scrobble?.bangumiAccessToken ?? null,
+                          },
+                        })
+                      }
+                    />
+                  }
+                />
+                {(settings.scrobble?.bangumiEnabled ?? false) && (
+                  <SettingsRow
+                    label="Bangumi Personal Access Token"
+                    desc="前往 next.bgm.tv/demo/access-token 生成个人令牌（本机加密存储）"
+                    right={
+                      <SecretInput
+                        placeholder="Bangumi Access Token"
+                        value={settings.scrobble?.bangumiAccessToken ?? ""}
+                        revealed={Boolean(revealedSecrets.bgmToken)}
+                        onToggleReveal={() => toggleRevealSecret("bgmToken")}
+                        onChange={(val) =>
+                          void updateSettings({
+                            scrobble: {
+                              traktEnabled:
+                                settings.scrobble?.traktEnabled ?? false,
+                              traktClientId:
+                                settings.scrobble?.traktClientId ?? null,
+                              traktAccessToken:
+                                settings.scrobble?.traktAccessToken ?? null,
+                              bangumiEnabled: true,
+                              bangumiAccessToken: val || null,
+                            },
+                          })
+                        }
+                      />
+                    }
+                  />
+                )}
               </SettingsGroup>
             </>
           )}

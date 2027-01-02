@@ -12,8 +12,9 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SYNC_ENVELOPE_FORMAT: &str = "lumina-e2e-sync-v1";
 const SYNC_AEAD_AAD: &[u8] = b"lumina-e2e-sync-v1";
@@ -91,6 +92,7 @@ pub struct CloudSyncService {
     proxy: Arc<ProxyManager>,
     iptv: Option<Arc<IptvManager>>,
     sources: Option<Arc<ExternalSourceManager>>,
+    auto_push_gen: AtomicU64,
 }
 
 impl CloudSyncService {
@@ -109,7 +111,49 @@ impl CloudSyncService {
             proxy,
             iptv,
             sources,
+            auto_push_gen: AtomicU64::new(0),
         })
+    }
+
+    /// Runs a non-blocking incremental pull & merge on startup if `enabled && auto_sync_on_startup`.
+    pub async fn maybe_auto_pull_on_startup(&self) -> Option<CloudSyncOutcome> {
+        let should_run = {
+            let cfg = &self.storage.config.read().settings.cloud_sync;
+            cfg.enabled && cfg.auto_sync_on_startup
+        };
+        if !should_run {
+            return None;
+        }
+        self.pull_and_merge().await.ok()
+    }
+
+    /// Schedules a 4-second debounced background encrypted push if `enabled && auto_push_on_change`.
+    pub fn trigger_auto_push_debounced(self: &Arc<Self>) {
+        let should_run = {
+            let cfg = &self.storage.config.read().settings.cloud_sync;
+            cfg.enabled && cfg.auto_push_on_change
+        };
+        if !should_run {
+            return;
+        }
+        let gen = self.auto_push_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let svc = self.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if svc.auto_push_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let still_enabled = {
+                let cfg = &svc.storage.config.read().settings.cloud_sync;
+                cfg.enabled && cfg.auto_push_on_change
+            };
+            if still_enabled {
+                let _ = svc.push_snapshot().await;
+            }
+        });
     }
 
     pub async fn push_snapshot(&self) -> Result<CloudSyncOutcome, String> {
@@ -758,6 +802,8 @@ fn merge_portable_player_settings(
     merged.cloud_sync = local.cloud_sync.clone();
     merged.hwdec_mode = local.hwdec_mode.clone();
     merged.macos_render_backend = local.macos_render_backend.clone();
+    merged.apple_player_engine = local.apple_player_engine.clone();
+    merged.auto_frame_rate_match = local.auto_frame_rate_match;
     merged.proxy_mode = local.proxy_mode.clone();
     merged.custom_proxy_url = local.custom_proxy_url.clone();
     merged.close_behavior = local.close_behavior.clone();
@@ -795,6 +841,30 @@ fn merge_portable_player_settings(
         .is_none_or(|s| s.trim().is_empty())
     {
         merged.danmaku_app_secret = local.danmaku_app_secret.clone();
+    }
+    if merged
+        .scrobble
+        .trakt_client_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        merged.scrobble.trakt_client_id = local.scrobble.trakt_client_id.clone();
+    }
+    if merged
+        .scrobble
+        .trakt_access_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        merged.scrobble.trakt_access_token = local.scrobble.trakt_access_token.clone();
+    }
+    if merged
+        .scrobble
+        .bangumi_access_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        merged.scrobble.bangumi_access_token = local.scrobble.bangumi_access_token.clone();
     }
 
     for (k, v) in &local.keybindings {

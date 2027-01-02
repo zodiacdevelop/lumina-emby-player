@@ -1,5 +1,6 @@
 use crate::content_filter::ContentFilterConfig;
 use crate::fs_utils::{enforce_dirs_lru_budget, AtomicJsonStore};
+use crate::scrobble::ScrobbleConfig;
 use crate::traits::SecretVault;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use parking_lot::RwLock;
@@ -113,7 +114,7 @@ impl ClientIdentityConfig {
                 self.custom_version
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "0.4.2".to_string()),
+                    .unwrap_or_else(|| "0.5.0".to_string()),
                 self.custom_user_agent
                     .clone()
                     .filter(|s| !s.trim().is_empty())
@@ -122,7 +123,7 @@ impl ClientIdentityConfig {
             _ => (
                 "Lumina".to_string(),
                 default_platform_device_name().to_string(),
-                "0.4.2".to_string(),
+                "0.5.0".to_string(),
                 default_platform_lumina_ua(),
             ),
         }
@@ -147,17 +148,17 @@ fn default_platform_device_name() -> &'static str {
 
 fn default_platform_lumina_ua() -> String {
     if cfg!(target_os = "macos") {
-        "LuminaPlayer/0.4.2 (Macintosh; Mac OS X 15_2)".to_string()
+        "LuminaPlayer/0.5.0 (Macintosh; Mac OS X 15_2)".to_string()
     } else if cfg!(windows) {
-        "LuminaPlayer/0.4.2 (Windows NT 10.0; Win64; x64)".to_string()
+        "LuminaPlayer/0.5.0 (Windows NT 10.0; Win64; x64)".to_string()
     } else if cfg!(target_os = "tvos") {
-        "LuminaPlayer/0.4.2 (Apple TV; tvOS 18_0)".to_string()
+        "LuminaPlayer/0.5.0 (Apple TV; tvOS 18_0)".to_string()
     } else if cfg!(target_os = "ios") {
-        "LuminaPlayer/0.4.2 (iPhone; CPU iPhone OS 18_0 like Mac OS X)".to_string()
+        "LuminaPlayer/0.5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)".to_string()
     } else if cfg!(target_os = "android") {
-        "LuminaPlayer/0.4.2 (Linux; Android 15; Lumina Mobile & TV)".to_string()
+        "LuminaPlayer/0.5.0 (Linux; Android 15; Lumina Mobile & TV)".to_string()
     } else {
-        "LuminaPlayer/0.4.2 (X11; Linux x86_64)".to_string()
+        "LuminaPlayer/0.5.0 (X11; Linux x86_64)".to_string()
     }
 }
 
@@ -266,6 +267,9 @@ pub struct CloudSyncConfig {
     pub gist_id: Option<String>,
     #[serde(default)]
     pub auto_sync_on_startup: bool,
+    /// Automatically debounce-push encrypted snapshots in the background after playback stops or configs change
+    #[serde(default)]
+    pub auto_push_on_change: bool,
     #[serde(default)]
     pub last_sync_ms: Option<u64>,
     #[serde(default)]
@@ -291,6 +295,7 @@ impl Default for CloudSyncConfig {
             username: None,
             gist_id: None,
             auto_sync_on_startup: false,
+            auto_push_on_change: false,
             last_sync_ms: None,
             last_sync_status: None,
             secret_token: None,
@@ -383,6 +388,17 @@ pub struct PlayerSettings {
     pub cloud_sync: CloudSyncConfig,
     #[serde(default)]
     pub content_filter: ContentFilterConfig,
+    /// UI display language: "zh-CN" | "zh-TW" | "en-US"
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
+    /// iOS / iPadOS / tvOS dual-engine strategy: "auto" | "avplayer" | "mpv"
+    #[serde(default = "default_apple_player_engine")]
+    pub apple_player_engine: String,
+    /// tvOS / Android TV automatic display refresh rate & HDR dynamic range matching
+    #[serde(default = "default_true_flag")]
+    pub auto_frame_rate_match: bool,
+    #[serde(default)]
+    pub scrobble: ScrobbleConfig,
 }
 
 fn default_proxy_mode() -> String {
@@ -423,6 +439,14 @@ fn default_close_behavior() -> String {
 
 fn default_danmaku_api_base() -> String {
     "https://api.dandanplay.net".to_string()
+}
+
+fn default_ui_language() -> String {
+    "zh-CN".to_string()
+}
+
+fn default_apple_player_engine() -> String {
+    "auto".to_string()
 }
 
 impl Default for PlayerSettings {
@@ -467,6 +491,10 @@ impl Default for PlayerSettings {
             tmdb_api_key: None,
             cloud_sync: CloudSyncConfig::default(),
             content_filter: ContentFilterConfig::default(),
+            ui_language: default_ui_language(),
+            apple_player_engine: default_apple_player_engine(),
+            auto_frame_rate_match: true,
+            scrobble: ScrobbleConfig::default(),
         }
     }
 }
@@ -485,6 +513,10 @@ pub struct EncryptedSettingsSecrets {
     pub sync_passphrase_enc: Option<String>,
     #[serde(default)]
     pub content_filter_pin_enc: Option<String>,
+    #[serde(default)]
+    pub trakt_access_token_enc: Option<String>,
+    #[serde(default)]
+    pub bangumi_access_token_enc: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -840,6 +872,16 @@ fn hydrate_runtime_secrets(cfg: &mut PersistedConfig, vault: &dyn SecretVault) -
         &cfg.encrypted_secrets.content_filter_pin_enc,
         &mut had_legacy_plaintext,
     );
+    merge_one(
+        &mut cfg.settings.scrobble.trakt_access_token,
+        &cfg.encrypted_secrets.trakt_access_token_enc,
+        &mut had_legacy_plaintext,
+    );
+    merge_one(
+        &mut cfg.settings.scrobble.bangumi_access_token,
+        &cfg.encrypted_secrets.bangumi_access_token_enc,
+        &mut had_legacy_plaintext,
+    );
 
     had_legacy_plaintext
 }
@@ -865,6 +907,10 @@ fn seal_secrets_for_disk(cfg: &mut PersistedConfig, vault: &dyn SecretVault) {
         enc_opt(&mut cfg.settings.cloud_sync.passphrase);
     cfg.encrypted_secrets.content_filter_pin_enc =
         enc_opt(&mut cfg.settings.content_filter.pin_code);
+    cfg.encrypted_secrets.trakt_access_token_enc =
+        enc_opt(&mut cfg.settings.scrobble.trakt_access_token);
+    cfg.encrypted_secrets.bangumi_access_token_enc =
+        enc_opt(&mut cfg.settings.scrobble.bangumi_access_token);
 }
 
 fn dir_size(path: &Path) -> u64 {

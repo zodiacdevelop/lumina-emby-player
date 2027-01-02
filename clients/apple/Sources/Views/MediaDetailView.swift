@@ -8,10 +8,20 @@ struct MediaDetailView: View {
 
     @State private var detail: FfiMediaDetail?
     @State private var seasonsBundle: FfiSeasonsAndEpisodes?
+    @State private var collectionItems: [FfiMediaCard] = []
     @State private var selectedVersionId: String?
     @State private var isFavorite = false
     @State private var isPlayed = false
     @State private var isLoading = true
+    @State private var showSkipRuleSheet = false
+
+    private var gridColumns: [GridItem] {
+        #if os(tvOS)
+        return [GridItem(.adaptive(minimum: 220, maximum: 250), spacing: 26)]
+        #else
+        return [GridItem(.adaptive(minimum: 142, maximum: 176), spacing: 16)]
+        #endif
+    }
 
     var body: some View {
         ScrollView {
@@ -69,7 +79,7 @@ struct MediaDetailView: View {
                     // Action Buttons Row
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 12) {
-                            if card.itemType != "Series" {
+                            if card.itemType != "Series" && card.itemType != "BoxSet" {
                                 Button {
                                     Task {
                                         await vm.launchEmbyPlayback(
@@ -132,11 +142,11 @@ struct MediaDetailView: View {
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 12)
                                         .background(LuminaPalette.surface, in: Capsule())
-                                        .foregroundStyle(.white)
+                                            .foregroundStyle(.white)
                                 }
                                 .buttonStyle(.plain)
                                 #endif
-                            } else if let targetEp = preferredSeriesEpisode {
+                            } else if card.itemType == "Series", let targetEp = preferredSeriesEpisode {
                                 Button {
                                     Task {
                                         await vm.launchEmbyPlayback(
@@ -144,7 +154,8 @@ struct MediaDetailView: View {
                                             itemId: targetEp.id,
                                             resumePosition: true,
                                             seasonNumber: targetEp.seasonNumber,
-                                            episodeNumber: targetEp.episodeNumber
+                                            episodeNumber: targetEp.episodeNumber,
+                                            preloadedEpisodes: seasonsBundle?.episodes ?? []
                                         )
                                     }
                                 } label: {
@@ -157,6 +168,18 @@ struct MediaDetailView: View {
                                         .padding(.horizontal, 20)
                                         .padding(.vertical, 12)
                                         .background(LuminaPalette.accent, in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    showSkipRuleSheet = true
+                                } label: {
+                                    Label("片头片尾规则", systemImage: "scissors")
+                                        .font(.callout.weight(.semibold))
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 12)
+                                        .background(LuminaPalette.surface, in: Capsule())
                                         .foregroundStyle(.white)
                                 }
                                 .buttonStyle(.plain)
@@ -174,17 +197,19 @@ struct MediaDetailView: View {
                             }
                             .buttonStyle(.plain)
 
-                            Button {
-                                Task { await togglePlayed() }
-                            } label: {
-                                Label(isPlayed ? "已看" : "标为已看", systemImage: isPlayed ? "checkmark.circle.fill" : "circle")
-                                    .font(.callout.weight(.semibold))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                    .background(LuminaPalette.surface, in: Capsule())
-                                    .foregroundStyle(isPlayed ? Color.green : Color.white)
+                            if card.itemType != "BoxSet" {
+                                Button {
+                                    Task { await togglePlayed() }
+                                } label: {
+                                    Label(isPlayed ? "已看" : "标为已看", systemImage: isPlayed ? "checkmark.circle.fill" : "circle")
+                                        .font(.callout.weight(.semibold))
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 12)
+                                        .background(LuminaPalette.surface, in: Capsule())
+                                        .foregroundStyle(isPlayed ? Color.green : Color.white)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 24)
                     }
@@ -225,6 +250,31 @@ struct MediaDetailView: View {
                             .foregroundStyle(.white.opacity(0.84))
                             .lineSpacing(4)
                             .padding(.horizontal, 24)
+                    }
+
+                    // BoxSet Collection Items Grid
+                    if !collectionItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("合集包含影片 (\(collectionItems.count))")
+                                .font(.title3.bold())
+                                .padding(.horizontal, 24)
+
+                            LazyVGrid(columns: gridColumns, spacing: 20) {
+                                ForEach(collectionItems, id: \.id) { colItem in
+                                    NavigationLink {
+                                        MediaDetailView(
+                                            serverId: colItem.serverId,
+                                            itemId: colItem.id,
+                                            initialCard: colItem
+                                        )
+                                    } label: {
+                                        MediaPosterCard(card: colItem)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 24)
+                        }
                     }
 
                     // Seasons & Episodes Browser for TV Series
@@ -269,7 +319,8 @@ struct MediaDetailView: View {
                                                     itemId: ep.id,
                                                     resumePosition: true,
                                                     seasonNumber: ep.seasonNumber,
-                                                    episodeNumber: ep.episodeNumber
+                                                    episodeNumber: ep.episodeNumber,
+                                                    preloadedEpisodes: bundle.episodes
                                                 )
                                             }
                                         } label: {
@@ -283,32 +334,31 @@ struct MediaDetailView: View {
                         }
                     }
 
-                    // Cast Shelf
+                    // Cast Shelf (Tappable -> Person Filmography Credits!)
                     if let cast = detail?.cast, !cast.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("演职员")
+                            Text("演职员（点击查看作品集）")
                                 .font(.title3.bold())
                                 .padding(.horizontal, 24)
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 16) {
                                     ForEach(Array(cast.enumerated()), id: \.offset) { _, person in
-                                        VStack(spacing: 6) {
-                                            RemoteArtworkImage(urlString: person.photoUrl)
-                                                .frame(width: 76, height: 76)
-                                                .clipShape(Circle())
-                                            Text(person.name)
-                                                .font(.caption.bold())
-                                                .foregroundStyle(.white)
-                                                .lineLimit(1)
-                                            if let role = person.role, !role.isEmpty {
-                                                Text(role)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.white.opacity(0.6))
-                                                    .lineLimit(1)
+                                        if let pid = person.id, !pid.isEmpty {
+                                            NavigationLink {
+                                                PersonCreditsView(
+                                                    serverId: serverId,
+                                                    personId: pid,
+                                                    personName: person.name,
+                                                    photoUrl: person.photoUrl
+                                                )
+                                            } label: {
+                                                personCell(person)
                                             }
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            personCell(person)
                                         }
-                                        .frame(width: 92)
                                     }
                                 }
                                 .padding(.horizontal, 24)
@@ -346,9 +396,31 @@ struct MediaDetailView: View {
             .padding(.bottom, 44)
         }
         .background(LuminaPalette.canvasBg.ignoresSafeArea())
+        .sheet(isPresented: $showSkipRuleSheet) {
+            AppleSeriesSkipRuleSheet(seriesKey: itemId)
+        }
         .task(id: itemId) {
             await loadFullDetail()
         }
+    }
+
+    private func personCell(_ person: FfiPersonCard) -> some View {
+        VStack(spacing: 6) {
+            RemoteArtworkImage(urlString: person.photoUrl)
+                .frame(width: 76, height: 76)
+                .clipShape(Circle())
+            Text(person.name)
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            if let role = person.role, !role.isEmpty {
+                Text(role)
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: 92)
     }
 
     private var preferredSeriesEpisode: FfiMediaCard? {
@@ -382,6 +454,11 @@ struct MediaDetailView: View {
                     seriesId: itemId,
                     seasonId: nil
                 )
+            } else if det.card.itemType == "BoxSet" {
+                collectionItems = (try? await rt.fetchCollectionItems(
+                    serverId: serverId,
+                    collectionId: itemId
+                )) ?? []
             }
         } catch {
             vm.errorMessage = vm.describeError(error)
@@ -429,5 +506,81 @@ struct MediaDetailView: View {
         let m = (total % 3600) / 60
         let s = total % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    }
+}
+
+struct PersonCreditsView: View {
+    @EnvironmentObject private var vm: LuminaAppViewModel
+    let serverId: String
+    let personId: String
+    let personName: String
+    let photoUrl: String?
+
+    @State private var items: [FfiMediaCard] = []
+    @State private var isLoading = true
+
+    private var gridColumns: [GridItem] {
+        #if os(tvOS)
+        return [GridItem(.adaptive(minimum: 220, maximum: 250), spacing: 26)]
+        #else
+        return [GridItem(.adaptive(minimum: 142, maximum: 176), spacing: 16)]
+        #endif
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(spacing: 16) {
+                    RemoteArtworkImage(urlString: photoUrl)
+                        .frame(width: 78, height: 78)
+                        .clipShape(Circle())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(personName)
+                            .font(.title2.bold())
+                            .foregroundStyle(.white)
+                        Text("参演 / 执导作品 (\(items.count))")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 12)
+
+                if isLoading {
+                    ProgressView("正在加载作品集…")
+                        .frame(maxWidth: .infinity, minHeight: 240)
+                } else if items.isEmpty {
+                    Text("当前媒体库内暂无关联作品")
+                        .foregroundStyle(.white.opacity(0.6))
+                        .frame(maxWidth: .infinity, minHeight: 200)
+                } else {
+                    LazyVGrid(columns: gridColumns, spacing: 20) {
+                        ForEach(items, id: \.id) { card in
+                            NavigationLink {
+                                MediaDetailView(
+                                    serverId: card.serverId,
+                                    itemId: card.id,
+                                    initialCard: card
+                                )
+                            } label: {
+                                MediaPosterCard(card: card)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 22)
+                }
+            }
+            .padding(.bottom, 36)
+        }
+        .background(LuminaPalette.canvasBg.ignoresSafeArea())
+        .navigationTitle(personName)
+        .task(id: personId) {
+            guard let rt = vm.runtime else { return }
+            isLoading = true
+            defer { isLoading = false }
+            items = (try? await rt.fetchPersonCredits(serverId: serverId, personId: personId)) ?? []
+        }
     }
 }

@@ -73,7 +73,9 @@ export const ExternalSourcesPage: React.FC = () => {
   } | null>(null);
 
   // Add source form
-  const [kind, setKind] = useState<"webdav" | "local_or_smb">("webdav");
+  const [kind, setKind] = useState<
+    "openlist" | "webdav" | "smb" | "local_or_smb"
+  >("openlist");
   const [name, setName] = useState("");
   const [endpoint, setEndpoint] = useState("");
   const [username, setUsername] = useState("");
@@ -121,16 +123,17 @@ export const ExternalSourcesPage: React.FC = () => {
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!endpoint.trim()) {
-      showToast("请输入 WebDAV 地址或文件夹路径");
+      showToast("请输入存储服务地址或文件夹路径");
       return;
     }
+    const needsAuth = kind !== "local_or_smb";
     try {
       await addExternalSource({
         name: name.trim(),
         kind,
         endpoint: endpoint.trim(),
-        username: kind === "webdav" ? username.trim() || null : null,
-        password: kind === "webdav" ? password || null : null,
+        username: needsAuth ? username.trim() || null : null,
+        password: needsAuth ? password || null : null,
       });
       setShowAddModal(false);
       setName("");
@@ -151,8 +154,8 @@ export const ExternalSourcesPage: React.FC = () => {
             挂载存储与刮削媒体库
           </h1>
           <p className="mt-1 text-xs text-zinc-400">
-            直连 WebDAV（Alist / NAS）、SMB 网络共享目录与本地硬盘文件夹，内置文件名解析与
-            TMDB 海报刮削
+            原生支持 OpenList / Alist v3 极速直链、WebDAV、跨平台纯 Rust SMBv2/v3
+            局域网共享与本地硬盘目录，内置文件名解析与 TMDB 海报刮削
           </p>
         </div>
 
@@ -202,8 +205,14 @@ export const ExternalSourcesPage: React.FC = () => {
               )}
               <span className="font-medium text-zinc-100">{src.name}</span>
               <span className="text-zinc-500">
-                {src.kind === "webdav" ? "WebDAV" : "目录/SMB"} · {src.itemCount}{" "}
-                部
+                {src.kind === "openlist"
+                  ? "OpenList v3"
+                  : src.kind === "webdav"
+                  ? "WebDAV"
+                  : src.kind === "smb"
+                  ? "SMB 2/3"
+                  : "本地目录"}{" "}
+                · {src.itemCount} 部
               </span>
               <button
                 type="button"
@@ -361,38 +370,34 @@ export const ExternalSourcesPage: React.FC = () => {
 
             <h2 className="text-base font-semibold text-white">添加外部存储源</h2>
             <p className="mt-1 text-xs text-zinc-400">
-              WebDAV 支持 Alist / OpenList `302` 网盘重定向与系统代理分流
+              OpenList / Alist 原生 API 可毫秒级拉取目录树并直连网盘 302 CDN；SMB 2/3 支持跨端免挂载直连
             </p>
 
-            <div className="mt-4 grid grid-cols-2 gap-1 rounded-lg bg-black/40 p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  setKind("webdav");
-                  setEndpoint("");
-                }}
-                className={`rounded-md py-1.5 font-medium transition-colors ${
-                  kind === "webdav"
-                    ? "bg-white/[0.12] text-white"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                WebDAV (Alist / NAS)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setKind("local_or_smb");
-                  setEndpoint("");
-                }}
-                className={`rounded-md py-1.5 font-medium transition-colors ${
-                  kind === "local_or_smb"
-                    ? "bg-white/[0.12] text-white"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                本地目录 / SMB 共享
-              </button>
+            <div className="mt-4 grid grid-cols-4 gap-1 rounded-lg bg-black/40 p-1 text-xs">
+              {(
+                [
+                  { id: "openlist", label: "OpenList / Alist" },
+                  { id: "webdav", label: "WebDAV" },
+                  { id: "smb", label: "SMB 2/3" },
+                  { id: "local_or_smb", label: "本地目录" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setKind(opt.id);
+                    setEndpoint("");
+                  }}
+                  className={`rounded-md py-1.5 font-medium transition-colors ${
+                    kind === opt.id
+                      ? "bg-white/[0.12] text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
 
             <form onSubmit={handleAddSubmit} className="mt-4 space-y-3.5 text-xs">
@@ -403,7 +408,13 @@ export const ExternalSourcesPage: React.FC = () => {
                 <input
                   type="text"
                   placeholder={
-                    kind === "webdav" ? "例如：小雅 Alist 4K" : "例如：NAS 电影库"
+                    kind === "openlist"
+                      ? "例如：小雅 OpenList 4K 影库"
+                      : kind === "webdav"
+                      ? "例如：群晖 WebDAV"
+                      : kind === "smb"
+                      ? "例如：家庭 NAS SMB"
+                      : "例如：本地 4K 原盘"
                   }
                   value={name}
                   onChange={(e) => setName(e.target.value)}
@@ -411,15 +422,25 @@ export const ExternalSourcesPage: React.FC = () => {
                 />
               </div>
 
-              {kind === "webdav" ? (
+              {kind !== "local_or_smb" ? (
                 <>
                   <div>
                     <label className="mb-1.5 block text-zinc-400">
-                      WebDAV 目录 URL
+                      {kind === "openlist"
+                        ? "OpenList / Alist 服务地址（可附带子路径）"
+                        : kind === "smb"
+                        ? "SMB 共享地址（smb://IP/共享名/子目录）"
+                        : "WebDAV 目录 URL"}
                     </label>
                     <input
                       type="text"
-                      placeholder="http://192.168.1.10:5244/dav/Movies"
+                      placeholder={
+                        kind === "openlist"
+                          ? "http://192.168.1.10:5244/Movies"
+                          : kind === "smb"
+                          ? "smb://192.168.1.10/Media/Movies"
+                          : "http://192.168.1.10:5244/dav/Movies"
+                      }
                       value={endpoint}
                       onChange={(e) => setEndpoint(e.target.value)}
                       className="w-full rounded-lg border border-white/10 bg-black/35 px-3 py-2 text-white placeholder-zinc-600 outline-none focus:border-white/30"
@@ -428,11 +449,13 @@ export const ExternalSourcesPage: React.FC = () => {
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="mb-1.5 block text-zinc-400">
-                        用户名（可选）
+                        {kind === "openlist"
+                          ? "用户名（直接填 Token 可留空）"
+                          : "用户名（可选 / guest）"}
                       </label>
                       <input
                         type="text"
-                        placeholder="admin"
+                        placeholder={kind === "smb" ? "guest" : "admin"}
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
                         className="w-full rounded-lg border border-white/10 bg-black/35 px-3 py-2 text-white placeholder-zinc-600 outline-none focus:border-white/30"
@@ -440,7 +463,11 @@ export const ExternalSourcesPage: React.FC = () => {
                     </div>
                     <div>
                       <label className="mb-1.5 block text-zinc-400">
-                        {IS_MACOS ? "密码（钥匙串加密）" : "密码（DPAPI 加密）"}
+                        {kind === "openlist"
+                          ? "密码或 API Token（本机加密）"
+                          : IS_MACOS
+                          ? "密码（钥匙串加密）"
+                          : "密码（DPAPI 加密）"}
                       </label>
                       <input
                         type="password"

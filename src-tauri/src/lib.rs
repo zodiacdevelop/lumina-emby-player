@@ -7,8 +7,8 @@ pub mod thumbnailer;
 pub mod updater;
 
 pub use lumina_core::{
-    content_filter, danmaku, downloads, emby, fs_utils, iptv, media_ext, proxy, shaders, sources,
-    storage, subtitle, sync, traits, trickplay,
+    content_filter, danmaku, downloads, emby, fs_utils, iptv, media_ext, proxy, scrobble, shaders,
+    sources, storage, subtitle, sync, traits, trickplay,
 };
 
 struct TauriEventSink(AppHandle);
@@ -42,6 +42,7 @@ use iptv::{IptvManager, LiveTvStatePayload};
 use mpv::{MpvEngine, MpvTelemetryState};
 use parking_lot::Mutex;
 use proxy::{ProxyManager, ProxyStatusInfo};
+use scrobble::{ScrobbleMediaEvent, ScrobbleService};
 use serde::{Deserialize, Serialize};
 use sources::{
     find_local_sibling_subtitles, ExternalSourceManager, ExternalSourcesPayload,
@@ -112,6 +113,7 @@ pub struct AppState {
     pub iptv: Arc<IptvManager>,
     pub sources: Arc<ExternalSourceManager>,
     pub sync: Arc<CloudSyncService>,
+    pub scrobble: Arc<ScrobbleService>,
     pub compositor: Arc<WindowCompositor>,
     pub media_controls: Arc<media_controls::OsMediaControlsManager>,
     pub mpv: Arc<MpvEngine>,
@@ -237,12 +239,41 @@ async fn flush_previous_session_on_switch(state: &AppState) {
                     last_pos,
                     res.is_err(),
                 );
+                state.sync.trigger_auto_push_debounced();
+                let scrobble_cfg = state.storage.config.read().settings.scrobble.clone();
+                if scrobble_cfg.has_any_active_target() {
+                    if let Ok(item) = state.emby.get_item_detail(&prev_srv, &device_id, &item_id).await {
+                        let dur_sec = if last_dur > 1.0 {
+                            last_dur
+                        } else {
+                            (item.run_time_ticks.unwrap_or(0).max(0) as f64) / 10_000_000.0
+                        };
+                        let ev = ScrobbleMediaEvent {
+                            title: item.series_name.clone().unwrap_or_else(|| item.name.clone()),
+                            original_title: item.original_title.clone(),
+                            year: item.production_year.and_then(|y| u32::try_from(y).ok()),
+                            media_type: if item.item_type.eq_ignore_ascii_case("Episode") {
+                                "episode".to_string()
+                            } else {
+                                "movie".to_string()
+                            },
+                            tmdb_id: None,
+                            season_number: item.parent_index_number,
+                            episode_number: item.index_number,
+                            position_sec: last_pos,
+                            duration_sec: dur_sec,
+                            completed_override: false,
+                        };
+                        let _ = state.scrobble.scrobble_if_eligible(&scrobble_cfg, &ev).await;
+                    }
+                }
             }
         }
         ActiveSessionTracker::LocalFile { file_path } => {
             state
                 .storage
                 .upsert_local_history(&file_path, last_pos, last_dur);
+            state.sync.trigger_auto_push_debounced();
         }
         ActiveSessionTracker::ExternalSource {
             group_id,
@@ -251,8 +282,53 @@ async fn flush_previous_session_on_switch(state: &AppState) {
             state
                 .sources
                 .update_watch_progress(&group_id, &episode_id, last_pos, last_dur);
+            state.sync.trigger_auto_push_debounced();
+            dispatch_external_scrobble(&state, &group_id, &episode_id, last_pos, last_dur).await;
         }
         ActiveSessionTracker::LiveTv => {}
+    }
+}
+
+async fn dispatch_external_scrobble(
+    state: &AppState,
+    group_id: &str,
+    episode_id: &str,
+    pos_sec: f64,
+    dur_sec: f64,
+) {
+    let scrobble_cfg = state.storage.config.read().settings.scrobble.clone();
+    if !scrobble_cfg.has_any_active_target() {
+        return;
+    }
+    if let Some((_, grp, ep)) = state
+        .sources
+        .find_episode_for_playback(group_id, Some(episode_id))
+    {
+        let ev = ScrobbleMediaEvent {
+            title: grp.title,
+            original_title: grp.original_title,
+            year: grp.year,
+            media_type: if grp.media_type == "tv" {
+                "episode".to_string()
+            } else {
+                "movie".to_string()
+            },
+            tmdb_id: grp.tmdb_id,
+            season_number: if grp.media_type == "tv" {
+                Some(ep.season_number)
+            } else {
+                None
+            },
+            episode_number: if grp.media_type == "tv" {
+                Some(ep.episode_number)
+            } else {
+                None
+            },
+            position_sec: pos_sec,
+            duration_sec: if dur_sec > 1.0 { dur_sec } else { ep.duration_sec },
+            completed_override: false,
+        };
+        let _ = state.scrobble.scrobble_if_eligible(&scrobble_cfg, &ev).await;
     }
 }
 
@@ -768,6 +844,7 @@ async fn login_emby_server(
     };
 
     let saved_profile = state.storage.upsert_server_profile(server_profile);
+    state.sync.trigger_auto_push_debounced();
     Ok(PublicServerProfile::from(&saved_profile))
 }
 
@@ -945,6 +1022,23 @@ async fn fetch_library_items(
     state.emby.query_items(&server, &device_id, &params).await
 }
 
+#[tauri::command]
+async fn fetch_library_genres(
+    state: State<'_, AppState>,
+    server_id: String,
+    parent_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    let server = state
+        .storage
+        .get_server(&server_id)
+        .ok_or_else(|| "未找到当前服务器".to_string())?;
+    let device_id = state.storage.device_id();
+    state
+        .emby
+        .get_library_genres(&server, &device_id, parent_id.as_deref())
+        .await
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FederatedServerHit {
@@ -984,16 +1078,10 @@ async fn federated_search(
         let q = trimmed.clone();
         tasks.push(tokio::spawn(async move {
             let params = LibraryQueryParams {
-                parent_id: None,
                 include_item_types: Some("Movie,Series,Episode,BoxSet".to_string()),
                 search_term: Some(q),
-                sort_by: None,
-                sort_order: None,
-                start_index: 0,
                 limit: 16,
-                is_favorite: None,
-                is_played: None,
-                genre: None,
+                ..Default::default()
             };
             let res = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -1884,10 +1972,12 @@ async fn add_external_source(
     username: Option<String>,
     password: Option<String>,
 ) -> Result<ExternalSourcesPayload, String> {
-    state
+    let payload = state
         .sources
         .add_and_scan_source(name, kind, endpoint, username, password)
-        .await
+        .await?;
+    state.sync.trigger_auto_push_debounced();
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -1923,35 +2013,22 @@ async fn start_external_source_playback(
     flush_previous_session_on_switch(&state).await;
     let expected_gen = bump_playback_gen(&state);
 
-    let (kind, group, episode) = state
+    let resolved = state
         .sources
-        .find_episode_for_playback(&group_id, episode_id.as_deref())
-        .ok_or_else(|| "未找到目标媒体条目".to_string())?;
+        .resolve_external_playback(&group_id, episode_id.as_deref())
+        .await?;
+    let kind = resolved.kind;
+    let group = resolved.group;
+    let episode = resolved.episode;
+    let play_target = resolved.playback_url_or_path;
 
-    let start_pos = if start_from_beginning
-        || (episode.duration_sec > 30.0 && episode.position_sec >= episode.duration_sec * 0.94)
-    {
+    let start_pos = if start_from_beginning {
         0.0
     } else {
-        episode.position_sec.max(0.0)
+        resolved.start_position_sec
     };
 
     let settings = state.storage.config.read().settings.clone();
-    let ext = Path::new(&episode.file_name)
-        .extension()
-        .and_then(|s| s.to_str());
-
-    let play_target = if kind == "webdav" {
-        let auth_hdr = state.sources.get_source_basic_auth_header(&group.source_id);
-        state.proxy.register_authenticated_stream(
-            episode.stream_target.clone(),
-            "Infuse-Direct/8.0.6 (Macintosh; Mac OS X 15_2)".to_string(),
-            auth_hdr,
-            ext,
-        )
-    } else {
-        episode.stream_target.clone()
-    };
 
     state.mpv.load_stream(
         &play_target,
@@ -2006,7 +2083,7 @@ async fn start_external_source_playback(
                 }
             }
         });
-    } else {
+    } else if kind == "local_or_smb" {
         for (idx, sub_p) in episode.sibling_subtitles.iter().enumerate() {
             let _ = state.mpv.add_external_subtitle(sub_p, idx == 0);
         }
@@ -2639,12 +2716,41 @@ async fn stop_and_close_playback(
                     last_pos,
                     res.is_err(),
                 );
+                state.sync.trigger_auto_push_debounced();
+                let scrobble_cfg = state.storage.config.read().settings.scrobble.clone();
+                if scrobble_cfg.has_any_active_target() {
+                    if let Ok(item) = state.emby.get_item_detail(&server, &device_id, &item_id).await {
+                        let dur_sec = if mpv_dur > 1.0 {
+                            mpv_dur
+                        } else {
+                            (item.run_time_ticks.unwrap_or(0).max(0) as f64) / 10_000_000.0
+                        };
+                        let ev = ScrobbleMediaEvent {
+                            title: item.series_name.clone().unwrap_or_else(|| item.name.clone()),
+                            original_title: item.original_title.clone(),
+                            year: item.production_year.and_then(|y| u32::try_from(y).ok()),
+                            media_type: if item.item_type.eq_ignore_ascii_case("Episode") {
+                                "episode".to_string()
+                            } else {
+                                "movie".to_string()
+                            },
+                            tmdb_id: None,
+                            season_number: item.parent_index_number,
+                            episode_number: item.index_number,
+                            position_sec: last_pos,
+                            duration_sec: dur_sec,
+                            completed_override: false,
+                        };
+                        let _ = state.scrobble.scrobble_if_eligible(&scrobble_cfg, &ev).await;
+                    }
+                }
             }
         }
         Some(ActiveSessionTracker::LocalFile { file_path }) => {
             state
                 .storage
                 .upsert_local_history(&file_path, last_pos, mpv_dur);
+            state.sync.trigger_auto_push_debounced();
         }
         Some(ActiveSessionTracker::ExternalSource {
             group_id,
@@ -2653,6 +2759,8 @@ async fn stop_and_close_playback(
             state
                 .sources
                 .update_watch_progress(&group_id, &episode_id, last_pos, mpv_dur);
+            state.sync.trigger_auto_push_debounced();
+            dispatch_external_scrobble(&state, &group_id, &episode_id, last_pos, mpv_dur).await;
         }
         Some(ActiveSessionTracker::LiveTv) | None => {}
     }
@@ -2813,6 +2921,7 @@ pub fn run() {
                 Some(iptv.clone()),
                 Some(sources.clone()),
             );
+            let scrobble = ScrobbleService::new(proxy.clone());
             let updater = UpdaterService::new(proxy.clone());
 
             // Install rich native macOS Application / File / Edit / Playback / Window Menu Bar
@@ -3048,6 +3157,7 @@ pub fn run() {
                 iptv,
                 sources,
                 sync,
+                scrobble,
                 compositor,
                 media_controls,
                 mpv,
@@ -3135,6 +3245,7 @@ pub fn run() {
             update_server_identity,
             fetch_home_dashboard,
             fetch_library_items,
+            fetch_library_genres,
             federated_search,
             fetch_similar_items,
             fetch_person_credits,

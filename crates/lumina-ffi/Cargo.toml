@@ -1,6 +1,6 @@
 [package]
 name = "lumina-ffi"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Mozilla UniFFI Swift (iOS/tvOS) & Kotlin (Android/Android TV) bindings for lumina-core"

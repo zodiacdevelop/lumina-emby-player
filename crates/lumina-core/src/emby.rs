@@ -66,6 +66,8 @@ pub struct EmbyMediaStream {
     pub video_do_vi_title: Option<String>,
     pub color_transfer: Option<String>,
     pub color_primaries: Option<String>,
+    pub average_frame_rate: Option<f64>,
+    pub real_frame_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -213,7 +215,7 @@ pub struct ResolvedPlaybackSession {
     pub segments: IntroCreditsSegment,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryQueryParams {
     pub parent_id: Option<String>,
@@ -224,7 +226,21 @@ pub struct LibraryQueryParams {
     pub is_favorite: Option<bool>,
     pub is_played: Option<bool>,
     pub genre: Option<String>,
+    /// Comma-separated production years (e.g. "2026" or "2020,2021,2022")
+    #[serde(default)]
+    pub years: Option<String>,
+    /// A-Z quick index filter ("A".."Z", or "#" for non-alphabetic / numeric / CJK sorting prefix)
+    #[serde(default)]
+    pub name_starts_with: Option<String>,
+    /// Resolution tier filter: "4k" | "1080p" | "720p"
+    #[serde(default)]
+    pub resolution: Option<String>,
+    /// Dynamic range filter: "hdr" | "dovi" | "sdr"
+    #[serde(default)]
+    pub video_range: Option<String>,
+    #[serde(default)]
     pub start_index: usize,
+    #[serde(default)]
     pub limit: usize,
 }
 
@@ -234,7 +250,7 @@ pub struct EmbyClient {
 }
 
 const ITEM_DETAIL_FIELDS: &str = "Overview,Taglines,Genres,MediaSources,MediaStreams,Chapters,People,CommunityRating,CriticRating,OfficialRating,ProductionYear,OriginalTitle,ParentId";
-const CARD_FIELDS: &str = "Overview,Genres,CommunityRating,OfficialRating,ProductionYear,MediaSources,PrimaryImageAspectRatio,ParentId";
+const CARD_FIELDS: &str = "Overview,Genres,CommunityRating,OfficialRating,ProductionYear,MediaSources,MediaStreams,PrimaryImageAspectRatio,ParentId";
 
 impl EmbyClient {
     pub fn new(proxy: Arc<ProxyManager>) -> Self {
@@ -833,15 +849,7 @@ impl EmbyClient {
                     for lib in visible.iter().take(12) {
                         let mut scoped = LibraryQueryParams {
                             parent_id: Some(lib.id.clone()),
-                            include_item_types: params.include_item_types.clone(),
-                            sort_by: params.sort_by.clone(),
-                            sort_order: params.sort_order.clone(),
-                            search_term: params.search_term.clone(),
-                            is_favorite: params.is_favorite,
-                            is_played: params.is_played,
-                            genre: params.genre.clone(),
-                            start_index: params.start_index,
-                            limit: params.limit,
+                            ..params.clone()
                         };
                         scoped.limit = params.limit.clamp(1, 200);
                         if let Ok(env) = self
@@ -893,9 +901,16 @@ impl EmbyClient {
         let mut total_removed: usize = 0;
         let mut reached_end = false;
 
-        // When `filter.enabled` filters out an entire page of server items while more items remain on
-        // the server, automatically advance up to 4 hops so pagination never falsely stalls at 0 items.
-        let max_hops = if filter.enabled { 4 } else { 1 };
+        let has_client_media_filter = params
+            .video_range
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+            || params
+                .resolution
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty());
+        let needs_lookahead = filter.enabled || has_client_media_filter;
+        let max_hops = if needs_lookahead { 5 } else { 1 };
         for _ in 0..max_hops {
             let mut query: Vec<(&str, String)> = vec![
                 ("Recursive", "true".to_string()),
@@ -949,6 +964,37 @@ impl EmbyClient {
                     query.push(("Genres", genre.clone()));
                 }
             }
+            if let Some(years) = params.years.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                query.push(("Years", years.to_string()));
+            }
+            if let Some(letter) = params
+                .name_starts_with
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if letter == "#" {
+                    query.push(("NameLessThan", "A".to_string()));
+                } else {
+                    query.push(("NameStartsWith", letter.to_uppercase()));
+                }
+            }
+            if let Some(res) = params
+                .resolution
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match res.to_ascii_lowercase().as_str() {
+                    "4k" | "2160p" => query.push(("MinWidth", "3800".to_string())),
+                    "1080p" => {
+                        query.push(("MinWidth", "1900".to_string()));
+                        query.push(("MaxWidth", "3799".to_string()));
+                    }
+                    "720p" | "sd" => query.push(("MaxWidth", "1899".to_string())),
+                    _ => {}
+                }
+            }
 
             let resp = self
                 .http()
@@ -978,16 +1024,25 @@ impl EmbyClient {
 
             if filter.enabled {
                 page_env.items.retain(|i| !filter.is_emby_item_hidden(i));
-                total_removed += raw_count.saturating_sub(page_env.items.len());
             }
+            if has_client_media_filter {
+                page_env.items.retain(|i| {
+                    matches_client_media_filter(
+                        i,
+                        params.resolution.as_deref(),
+                        params.video_range.as_deref(),
+                    )
+                });
+            }
+            total_removed += raw_count.saturating_sub(page_env.items.len());
             collected.extend(page_env.items);
 
-            if !filter.enabled || reached_end || !collected.is_empty() {
+            if !needs_lookahead || reached_end || !collected.is_empty() {
                 break;
             }
         }
 
-        let adjusted_total = if filter.enabled {
+        let adjusted_total = if needs_lookahead {
             if params.start_index == 0 && reached_end {
                 collected.len()
             } else {
@@ -1004,6 +1059,63 @@ impl EmbyClient {
             total_record_count: adjusted_total,
             next_start_index: if reached_end { None } else { Some(cur_start) },
         })
+    }
+
+    pub async fn get_library_genres(
+        &self,
+        server: &EmbyServerProfile,
+        device_id: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let filter = self.active_filter();
+        if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
+            if filter.is_library_id_hidden(pid) {
+                return Ok(Vec::new());
+            }
+        }
+        let token = server.access_token()?;
+        let headers = Self::build_headers(device_id, &server.identity, Some(&token));
+        let prefix = server.api_prefix();
+        let url = format!("{}{prefix}/Genres", server.active_url());
+        let mut query: Vec<(&str, String)> = vec![
+            ("UserId", server.user_id.clone()),
+            ("Recursive", "true".to_string()),
+            ("IncludeItemTypes", "Movie,Series".to_string()),
+            ("SortBy", "SortName".to_string()),
+            ("SortOrder", "Ascending".to_string()),
+        ];
+        if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
+            query.push(("ParentId", pid.to_string()));
+        }
+        let resp = self
+            .http()
+            .get(&url)
+            .headers(headers)
+            .query(&query)
+            .send()
+            .await
+            .map_err(|e| format!("获取流派列表失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let env = resp
+            .json::<EmbyItemsEnvelope>()
+            .await
+            .unwrap_or_default();
+        let mut names = Vec::new();
+        for g in env.items {
+            let trimmed = g.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if filter.enabled && filter.is_text_blocked(trimmed) {
+                continue;
+            }
+            if !names.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+                names.push(trimmed.to_string());
+            }
+        }
+        Ok(names)
     }
 
     pub async fn get_item_detail(
@@ -2278,6 +2390,115 @@ fn merge_intro_credits_segments(
     }
 }
 
+/// Extracts source video frame rate (e.g. `23.976`, `24.0`, `59.94`) and dynamic range
+/// (`"dovi" | "hdr10" | "hlg" | "sdr"`) for tvOS / Android TV Auto Frame Rate & HDR matching.
+pub fn extract_video_stream_display_meta(sources: &[EmbyMediaSource]) -> (Option<f64>, String) {
+    let mut fps: Option<f64> = None;
+    let mut dynamic_range = "sdr".to_string();
+
+    for src in sources {
+        for st in &src.media_streams {
+            if !st.stream_type.eq_ignore_ascii_case("Video") {
+                continue;
+            }
+            if fps.is_none() {
+                fps = st
+                    .real_frame_rate
+                    .filter(|&f| f > 1.0 && f < 240.0)
+                    .or_else(|| st.average_frame_rate.filter(|&f| f > 1.0 && f < 240.0));
+            }
+            let vr = st
+                .video_range
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let dt = st
+                .display_title
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let ct = st
+                .color_transfer
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let has_dovi = st
+                .video_do_vi_title
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || vr.contains("dovi")
+                || vr.contains("dolby")
+                || dt.contains("dolby vision")
+                || dt.contains("dovi");
+
+            if has_dovi {
+                dynamic_range = "dovi".to_string();
+                return (fps, dynamic_range);
+            } else if vr.contains("hlg") || ct.contains("arib-std-b67") || dt.contains("hlg") {
+                dynamic_range = "hlg".to_string();
+            } else if vr.contains("hdr") || ct.contains("smpte2084") || dt.contains("hdr") {
+                dynamic_range = "hdr10".to_string();
+            }
+        }
+    }
+
+    (fps, dynamic_range)
+}
+
+fn matches_client_media_filter(
+    item: &EmbyMediaItem,
+    resolution: Option<&str>,
+    video_range: Option<&str>,
+) -> bool {
+    if let Some(res_raw) = resolution.map(str::trim).filter(|s| !s.is_empty()) {
+        let res = res_raw.to_ascii_lowercase();
+        let max_w = item
+            .media_sources
+            .iter()
+            .flat_map(|s| s.media_streams.iter())
+            .filter(|st| st.stream_type.eq_ignore_ascii_case("Video"))
+            .filter_map(|st| st.width)
+            .max();
+        let max_h = item
+            .media_sources
+            .iter()
+            .flat_map(|s| s.media_streams.iter())
+            .filter(|st| st.stream_type.eq_ignore_ascii_case("Video"))
+            .filter_map(|st| st.height)
+            .max();
+
+        // Only reject when stream dimensions are present and outside the requested tier
+        if let Some(w) = max_w {
+            let h = max_h.unwrap_or(0);
+            let ok = match res.as_str() {
+                "4k" | "2160p" => w >= 3600 || h >= 2000,
+                "1080p" => (1800..3600).contains(&w) || (950..2000).contains(&h),
+                "720p" | "sd" => w < 1800 && h < 950,
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+
+    if let Some(vr_raw) = video_range.map(str::trim).filter(|s| !s.is_empty()) {
+        let vr_want = vr_raw.to_ascii_lowercase();
+        let (_, detected) = extract_video_stream_display_meta(&item.media_sources);
+        let ok = match vr_want.as_str() {
+            "dovi" | "dv" => detected == "dovi",
+            "hdr" => matches!(detected.as_str(), "dovi" | "hdr10" | "hlg"),
+            "sdr" => detected == "sdr",
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2384,5 +2605,53 @@ mod tests {
         merge_intro_credits_segments(&mut target, &parsed);
         assert_eq!(target.intro_end_sec, Some(90.0));
         assert_eq!(target.credits_start_sec, Some(1320.0));
+    }
+
+    #[test]
+    fn test_video_stream_display_meta_and_multidimensional_filter() {
+        let dovi_4k_item = EmbyMediaItem {
+            id: "1".to_string(),
+            name: "Dune Part Two".to_string(),
+            item_type: "Movie".to_string(),
+            media_sources: vec![EmbyMediaSource {
+                id: "ms1".to_string(),
+                media_streams: vec![EmbyMediaStream {
+                    index: 0,
+                    stream_type: "Video".to_string(),
+                    width: Some(3840),
+                    height: Some(2160),
+                    real_frame_rate: Some(23.976),
+                    video_range: Some("HDR".to_string()),
+                    video_do_vi_title: Some("DV Profile 8.1".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let (fps, dr) = extract_video_stream_display_meta(&dovi_4k_item.media_sources);
+        assert_eq!(fps, Some(23.976));
+        assert_eq!(dr, "dovi");
+        assert!(matches_client_media_filter(
+            &dovi_4k_item,
+            Some("4k"),
+            Some("dovi")
+        ));
+        assert!(matches_client_media_filter(
+            &dovi_4k_item,
+            Some("4k"),
+            Some("hdr")
+        ));
+        assert!(!matches_client_media_filter(
+            &dovi_4k_item,
+            Some("1080p"),
+            None
+        ));
+        assert!(!matches_client_media_filter(
+            &dovi_4k_item,
+            None,
+            Some("sdr")
+        ));
     }
 }

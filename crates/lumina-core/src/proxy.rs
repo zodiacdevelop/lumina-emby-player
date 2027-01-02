@@ -61,10 +61,21 @@ struct Socks5Upstream {
 }
 
 #[derive(Debug, Clone)]
+pub struct SmbStreamTarget {
+    pub host_port: String,
+    pub share: String,
+    pub path: String,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone)]
 struct StreamSession {
     original_url: String,
     user_agent: String,
     auth_header: Option<String>,
+    extra_headers: Vec<(String, String)>,
+    smb_target: Option<SmbStreamTarget>,
     cached_final_url: Option<(String, Instant)>,
 }
 
@@ -337,6 +348,23 @@ impl ProxyManager {
         auth_header: Option<String>,
         container_ext: Option<&str>,
     ) -> String {
+        self.register_stream_with_headers(
+            upstream_url,
+            user_agent,
+            auth_header,
+            Vec::new(),
+            container_ext,
+        )
+    }
+
+    pub fn register_stream_with_headers(
+        &self,
+        upstream_url: String,
+        user_agent: String,
+        auth_header: Option<String>,
+        extra_headers: Vec<(String, String)>,
+        container_ext: Option<&str>,
+    ) -> String {
         let token = Uuid::new_v4().simple().to_string();
         let ext = container_ext
             .filter(|e| !e.trim().is_empty())
@@ -350,6 +378,39 @@ impl ProxyManager {
                 original_url: upstream_url,
                 user_agent,
                 auth_header,
+                extra_headers,
+                smb_target: None,
+                cached_final_url: None,
+            },
+            MAX_STREAM_SESSIONS,
+        );
+
+        format!(
+            "http://127.0.0.1:{}/stream/{}/video.{}",
+            self.local_port, token, ext
+        )
+    }
+
+    pub fn register_smb_stream(
+        &self,
+        target: SmbStreamTarget,
+        container_ext: Option<&str>,
+    ) -> String {
+        let token = Uuid::new_v4().simple().to_string();
+        let ext = container_ext
+            .filter(|e| !e.trim().is_empty())
+            .and_then(|e| e.split(',').next())
+            .unwrap_or("mkv")
+            .trim();
+
+        self.sessions.write().insert(
+            token.clone(),
+            StreamSession {
+                original_url: format!("smb://{}/{}/{}", target.host_port, target.share, target.path),
+                user_agent: "LuminaSMB/0.5.0".to_string(),
+                auth_header: None,
+                extra_headers: Vec::new(),
+                smb_target: Some(target),
                 cached_final_url: None,
             },
             MAX_STREAM_SESSIONS,
@@ -379,6 +440,7 @@ impl ProxyManager {
             start_url,
             user_agent,
             auth_header,
+            &[],
             range_val.as_deref(),
             "GET",
         )
@@ -1224,6 +1286,15 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
         return Ok(());
     };
 
+    if let Some(ref smb) = session.smb_target {
+        let ext_hint = segs
+            .get(2)
+            .and_then(|f| f.rsplit('.').next())
+            .unwrap_or("mkv");
+        return handle_smb_range_stream(socket, smb, range_header.as_deref(), &method, ext_hint)
+            .await;
+    }
+
     let cached_url = session.cached_final_url.as_ref().and_then(|(u, ts)| {
         if ts.elapsed() < Duration::from_secs(720) {
             Some(u.clone())
@@ -1244,6 +1315,7 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
         } else {
             session.auth_header.as_deref()
         },
+        &session.extra_headers,
         range_header.as_deref(),
         &method,
     )
@@ -1262,6 +1334,7 @@ async fn handle_stream_socket(socket: &mut TcpStream, mgr: &ProxyManager) -> Res
                 &session.original_url,
                 &session.user_agent,
                 session.auth_header.as_deref(),
+                &session.extra_headers,
                 range_header.as_deref(),
                 &method,
             )
@@ -1336,6 +1409,7 @@ async fn fetch_with_manual_redirects(
     start_url: &str,
     user_agent: &str,
     initial_auth_header: Option<&str>,
+    extra_headers: &[(String, String)],
     range: Option<&str>,
     method: &str,
 ) -> Result<reqwest::Response, String> {
@@ -1347,6 +1421,14 @@ async fn fetch_with_manual_redirects(
         let mut headers = HeaderMap::new();
         if let Ok(ua) = HeaderValue::from_str(user_agent) {
             headers.insert(USER_AGENT, ua);
+        }
+        for (hk, hv) in extra_headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(hk.trim().as_bytes()),
+                HeaderValue::from_str(hv.trim()),
+            ) {
+                headers.insert(name, val);
+            }
         }
         headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
         if let Some(r) = range {
@@ -1404,6 +1486,140 @@ async fn fetch_with_manual_redirects(
     Err("超过最大 302 重定向次数 (8 次)".to_string())
 }
 
+fn mime_for_video_ext(ext: &str) -> &'static str {
+    match ext.trim().to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "ts" | "m2ts" => "video/mp2t",
+        "avi" => "video/x-msvideo",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn parse_http_byte_range(range_hdr: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = range_hdr.trim().strip_prefix("bytes=")?;
+    let first_range = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first_range.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if start_s.is_empty() {
+        let suffix_len = end_s.parse::<u64>().ok()?;
+        if suffix_len == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix_len);
+        Some((start, total_len - 1))
+    } else {
+        let start = start_s.parse::<u64>().ok()?;
+        if start >= total_len {
+            return None;
+        }
+        let end = if end_s.is_empty() {
+            total_len - 1
+        } else {
+            end_s.parse::<u64>().ok()?.min(total_len - 1)
+        };
+        if start <= end {
+            Some((start, end))
+        } else {
+            None
+        }
+    }
+}
+
+async fn handle_smb_range_stream(
+    socket: &mut TcpStream,
+    smb: &SmbStreamTarget,
+    range_header: Option<&str>,
+    method: &str,
+    ext_hint: &str,
+) -> Result<(), String> {
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(8),
+        smb2::connect(&smb.host_port, &smb.username, &smb.password),
+    )
+    .await
+    .map_err(|_| format!("连接 SMB 服务器 ({}) 超时", smb.host_port))?
+    .map_err(|e| format!("连接 SMB 服务器失败: {e}"))?;
+
+    let tree = client
+        .connect_share(&smb.share)
+        .await
+        .map_err(|e| format!("挂载 SMB 共享目录 ({}) 失败: {e}", smb.share))?;
+
+    let reader = client
+        .open_file_reader(&tree, &smb.path)
+        .await
+        .map_err(|e| format!("打开 SMB 媒体文件 ({}) 失败: {e}", smb.path))?;
+
+    let total_len = reader.size();
+    let content_type = mime_for_video_ext(ext_hint);
+
+    let (status_line, start_pos, end_pos, send_len, content_range_hdr) =
+        if let Some(rh) = range_header {
+            match parse_http_byte_range(rh, total_len) {
+                Some((s, e)) => {
+                    let len = e - s + 1;
+                    (
+                        "HTTP/1.1 206 Partial Content",
+                        s,
+                        e,
+                        len,
+                        Some(format!("Content-Range: bytes {s}-{e}/{total_len}\r\n")),
+                    )
+                }
+                None => {
+                    let hdr = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = reader.close().await;
+                    return Ok(());
+                }
+            }
+        } else {
+            let end = total_len.saturating_sub(1);
+            ("HTTP/1.1 200 OK", 0, end, total_len, None)
+        };
+
+    let mut header_out = format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {send_len}\r\n"
+    );
+    if let Some(cr) = content_range_hdr {
+        header_out.push_str(&cr);
+    }
+    header_out.push_str("Connection: close\r\n\r\n");
+
+    if socket.write_all(header_out.as_bytes()).await.is_err() || method == "HEAD" || send_len == 0 {
+        let _ = reader.close().await;
+        return Ok(());
+    }
+
+    const SMB_STREAM_CHUNK: u64 = 512 * 1024;
+    let mut cursor = start_pos;
+    while cursor <= end_pos {
+        let want = (end_pos - cursor + 1).min(SMB_STREAM_CHUNK);
+        match reader.read_at(cursor, want).await {
+            Ok(bytes) if !bytes.is_empty() => {
+                if socket.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                cursor += bytes.len() as u64;
+            }
+            _ => break,
+        }
+    }
+    let _ = socket.flush().await;
+    let _ = reader.close().await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1418,6 +1634,8 @@ mod tests {
                     original_url: format!("http://example.com/{i}.mkv"),
                     user_agent: "UA".to_string(),
                     auth_header: None,
+                    extra_headers: Vec::new(),
+                    smb_target: None,
                     cached_final_url: None,
                 },
                 4,
@@ -1433,6 +1651,8 @@ mod tests {
                 original_url: "http://example.com/4.mkv".to_string(),
                 user_agent: "UA".to_string(),
                 auth_header: None,
+                extra_headers: Vec::new(),
+                smb_target: None,
                 cached_final_url: None,
             },
             4,
@@ -1441,6 +1661,10 @@ mod tests {
         assert!(table.get_and_touch("tok_0").is_some(), "Active session tok_0 must survive");
         assert!(table.get_and_touch("tok_1").is_none(), "Oldest untouched tok_1 should be evicted");
         assert_eq!(table.map.len(), 4);
+        assert_eq!(parse_http_byte_range("bytes=0-1023", 4096), Some((0, 1023)));
+        assert_eq!(parse_http_byte_range("bytes=1000-", 4096), Some((1000, 4095)));
+        assert_eq!(parse_http_byte_range("bytes=-500", 4096), Some((3596, 4095)));
+        assert_eq!(parse_http_byte_range("bytes=5000-6000", 4096), None);
     }
 
     #[test]

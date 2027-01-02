@@ -293,7 +293,7 @@ interface AppStoreState {
   loadExternalSources: () => Promise<void>;
   addExternalSource: (params: {
     name: string;
-    kind: "webdav" | "local_or_smb";
+    kind: "webdav" | "openlist" | "smb" | "local_or_smb";
     endpoint: string;
     username?: string | null;
     password?: string | null;

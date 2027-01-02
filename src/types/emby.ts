@@ -51,10 +51,19 @@ export interface CloudSyncConfig {
   username?: string | null;
   gistId?: string | null;
   autoSyncOnStartup: boolean;
+  autoPushOnChange?: boolean;
   lastSyncMs?: number | null;
   lastSyncStatus?: string | null;
   secretToken?: string | null;
   passphrase?: string | null;
+}
+
+export interface ScrobbleConfig {
+  traktEnabled: boolean;
+  traktClientId?: string | null;
+  traktAccessToken?: string | null;
+  bangumiEnabled: boolean;
+  bangumiAccessToken?: string | null;
 }
 
 export interface ContentFilterConfig {
@@ -164,6 +173,10 @@ export interface PlayerSettings {
   tmdbApiKey?: string | null;
   cloudSync?: CloudSyncConfig;
   contentFilter?: ContentFilterConfig;
+  uiLanguage?: "zh-CN" | "zh-TW" | "en-US";
+  applePlayerEngine?: "auto" | "avplayer" | "mpv";
+  autoFrameRateMatch?: boolean;
+  scrobble?: ScrobbleConfig;
 }
 
 export interface UpdateCheckResult {
@@ -314,7 +327,7 @@ export interface LiveTvStatePayload {
 export interface ExternalStorageSource {
   id: string;
   name: string;
-  kind: "webdav" | "local_or_smb" | string;
+  kind: "webdav" | "openlist" | "smb" | "local_or_smb" | string;
   endpoint: string;
   username?: string | null;
   itemCount: number;

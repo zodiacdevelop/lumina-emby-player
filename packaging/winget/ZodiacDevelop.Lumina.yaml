@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: ZodiacDevelop.Lumina
+PackageVersion: 0.5.0
+PackageLocale: zh-CN
+Publisher: ZodiacDevelop
+PublisherUrl: https://github.com/zodiacdevelop
+PublisherSupportUrl: https://github.com/zodiacdevelop/lumina-emby-player/issues
+PackageName: Lumina
+PackageUrl: https://github.com/zodiacdevelop/lumina-emby-player
+License: Apache-2.0
+LicenseUrl: https://github.com/zodiacdevelop/lumina-emby-player/blob/main/LICENSE
+ShortDescription: 原生 HDR / 杜比视界跨平台媒体播放器（Emby · Jellyfin · OpenList · WebDAV · SMB · 电视直播）
+Tags:
+  - emby
+  - jellyfin
+  - media-player
+  - hdr
+  - dolby-vision
+  - webdav
+  - smb
+  - libmpv
+Installers:
+  - Architecture: x64
+    InstallerType: nullsoft
+    InstallerUrl: https://github.com/zodiacdevelop/lumina-emby-player/releases/download/v0.5.0/Lumina_0.5.0_x64-setup.exe
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT
+ManifestType: singleton
+ManifestVersion: 1.6.0
