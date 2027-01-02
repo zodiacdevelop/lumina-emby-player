@@ -17,6 +17,7 @@ const PAGE_SIZE = 60;
 interface CachedLibrarySnapshot {
   items: EmbyMediaItem[];
   totalCount: number;
+  nextStartIndex: number | null;
   scrollTop: number;
 }
 
@@ -27,15 +28,21 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   libraryName,
   favoritesOnly = false,
 }) => {
-  const { activeServerId, playbackClosedVersion, navigate, playMedia } =
-    useAppStore(
-      useShallow((s) => ({
-        activeServerId: s.activeServerId,
-        playbackClosedVersion: s.playbackClosedVersion,
-        navigate: s.navigate,
-        playMedia: s.playMedia,
-      }))
-    );
+  const {
+    activeServerId,
+    playbackClosedVersion,
+    filterRevision,
+    navigate,
+    playMedia,
+  } = useAppStore(
+    useShallow((s) => ({
+      activeServerId: s.activeServerId,
+      playbackClosedVersion: s.playbackClosedVersion,
+      filterRevision: s.filterRevision,
+      navigate: s.navigate,
+      playMedia: s.playMedia,
+    }))
+  );
 
   const [sortBy, setSortBy] = useState("DateCreated,SortName");
   const [sortOrder, setSortOrder] = useState<"Descending" | "Ascending">(
@@ -48,7 +55,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
   const cacheKey = `${activeServerId ?? ""}:${
     favoritesOnly ? "fav" : libraryId ?? "all"
-  }:${itemTypes}:${watchedFilter}:${sortBy}:${sortOrder}`;
+  }:${itemTypes}:${watchedFilter}:${sortBy}:${sortOrder}:${filterRevision}`;
+
+  useEffect(() => {
+    if (filterRevision > 0) {
+      librarySnapshotCache.clear();
+    }
+  }, [filterRevision]);
 
   const initialCached = librarySnapshotCache.get(cacheKey);
   const [items, setItems] = useState<EmbyMediaItem[]>(
@@ -56,6 +69,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   );
   const [totalCount, setTotalCount] = useState(
     () => initialCached?.totalCount ?? 0
+  );
+  const [nextStartIndex, setNextStartIndex] = useState<number | null>(
+    () => initialCached?.nextStartIndex ?? null
   );
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -65,6 +81,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const reqSeqRef = useRef(0);
   const itemsLenRef = useRef(0);
   itemsLenRef.current = items.length;
+  const nextStartIndexRef = useRef<number | null>(nextStartIndex);
+  nextStartIndexRef.current = nextStartIndex;
 
   const fetchPage = useCallback(
     async (startIndex: number, reset: boolean, silent = false) => {
@@ -96,14 +114,23 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         });
         if (reqSeq !== reqSeqRef.current) return;
 
+        const nextCursor = env.NextStartIndex ?? null;
         setTotalCount(env.TotalRecordCount);
+        setNextStartIndex(nextCursor);
         setItems((prev) => {
-          const next = reset ? env.Items : [...prev, ...env.Items];
+          const merged = reset ? env.Items : [...prev, ...env.Items];
+          const seen = new Set<string>();
+          const next = merged.filter((it) => {
+            if (seen.has(it.Id)) return false;
+            seen.add(it.Id);
+            return true;
+          });
           const prevScroll =
             librarySnapshotCache.get(cacheKey)?.scrollTop ?? 0;
           librarySnapshotCache.set(cacheKey, {
             items: next,
             totalCount: env.TotalRecordCount,
+            nextStartIndex: nextCursor,
             scrollTop: reset && !silent ? 0 : prevScroll,
           });
           return next;
@@ -136,6 +163,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     if (cached && cached.items.length > 0) {
       setItems(cached.items);
       setTotalCount(cached.totalCount);
+      setNextStartIndex(cached.nextStartIndex);
       setLoading(false);
       const mainEl = rootRef.current?.closest("main");
       if (mainEl) {
@@ -169,21 +197,22 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     if (!el) return;
     const observer = new IntersectionObserver(
       (entries) => {
+        const cursor = nextStartIndexRef.current;
         if (
           entries[0]?.isIntersecting &&
           !loading &&
           !loadingMore &&
           itemsLenRef.current > 0 &&
-          itemsLenRef.current < totalCount
+          cursor !== null
         ) {
-          void fetchPage(itemsLenRef.current, false);
+          void fetchPage(cursor, false);
         }
       },
       { rootMargin: "420px" }
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [fetchPage, loading, loadingMore, totalCount]);
+  }, [fetchPage, loading, loadingMore, nextStartIndex]);
 
   if (!activeServerId) return null;
 

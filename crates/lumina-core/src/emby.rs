@@ -116,6 +116,7 @@ pub struct EmbyPerson {
 #[serde(rename_all = "PascalCase")]
 pub struct EmbyMediaItem {
     pub id: String,
+    pub parent_id: Option<String>,
     pub name: String,
     pub original_title: Option<String>,
     #[serde(rename = "Type")]
@@ -155,13 +156,16 @@ pub struct EmbyMediaItem {
     pub people: Vec<EmbyPerson>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct EmbyItemsEnvelope {
     #[serde(default)]
     pub items: Vec<EmbyMediaItem>,
     #[serde(default)]
     pub total_record_count: usize,
+    /// Server-side raw `StartIndex` cursor for the next page (`None` when the end of the server list is reached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_start_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,7 +234,7 @@ pub struct EmbyClient {
 }
 
 const ITEM_DETAIL_FIELDS: &str = "Overview,Taglines,Genres,MediaSources,MediaStreams,Chapters,People,CommunityRating,CriticRating,OfficialRating,ProductionYear,OriginalTitle,ParentId";
-const CARD_FIELDS: &str = "Overview,Genres,CommunityRating,OfficialRating,ProductionYear,MediaSources,PrimaryImageAspectRatio";
+const CARD_FIELDS: &str = "Overview,Genres,CommunityRating,OfficialRating,ProductionYear,MediaSources,PrimaryImageAspectRatio,ParentId";
 
 impl EmbyClient {
     pub fn new(proxy: Arc<ProxyManager>) -> Self {
@@ -808,10 +812,7 @@ impl EmbyClient {
         let filter = self.active_filter();
         if let Some(pid) = params.parent_id.as_deref().filter(|s| !s.is_empty()) {
             if filter.is_library_id_hidden(pid) {
-                return Ok(EmbyItemsEnvelope {
-                    items: Vec::new(),
-                    total_record_count: 0,
-                });
+                return Ok(EmbyItemsEnvelope::default());
             }
             return self
                 .query_items_single(server, device_id, params, &filter)
@@ -859,6 +860,7 @@ impl EmbyClient {
                     return Ok(EmbyItemsEnvelope {
                         items: merged_items,
                         total_record_count: total,
+                        next_start_index: None,
                     });
                 }
             }
@@ -884,85 +886,124 @@ impl EmbyClient {
             server.user_id
         );
 
-        let mut query: Vec<(&str, String)> = vec![
-            ("Recursive", "true".to_string()),
-            ("Fields", CARD_FIELDS.to_string()),
-            ("EnableImageTypes", "Primary,Backdrop,Logo,Thumb".to_string()),
-            ("StartIndex", params.start_index.to_string()),
-            ("Limit", params.limit.clamp(1, 200).to_string()),
-            (
-                "SortBy",
-                params
-                    .sort_by
-                    .clone()
-                    .unwrap_or_else(|| "DateCreated,SortName".to_string()),
-            ),
-            (
-                "SortOrder",
-                params
-                    .sort_order
-                    .clone()
-                    .unwrap_or_else(|| "Descending".to_string()),
-            ),
-        ];
+        let req_limit = params.limit.clamp(1, 200);
+        let mut cur_start = params.start_index;
+        let mut collected: Vec<EmbyMediaItem> = Vec::new();
+        let mut server_total: usize = 0;
+        let mut total_removed: usize = 0;
+        let mut reached_end = false;
 
-        if let Some(pid) = &params.parent_id {
-            if !pid.is_empty() {
-                query.push(("ParentId", pid.clone()));
+        // When `filter.enabled` filters out an entire page of server items while more items remain on
+        // the server, automatically advance up to 4 hops so pagination never falsely stalls at 0 items.
+        let max_hops = if filter.enabled { 4 } else { 1 };
+        for _ in 0..max_hops {
+            let mut query: Vec<(&str, String)> = vec![
+                ("Recursive", "true".to_string()),
+                ("Fields", CARD_FIELDS.to_string()),
+                ("EnableImageTypes", "Primary,Backdrop,Logo,Thumb".to_string()),
+                ("StartIndex", cur_start.to_string()),
+                ("Limit", req_limit.to_string()),
+                (
+                    "SortBy",
+                    params
+                        .sort_by
+                        .clone()
+                        .unwrap_or_else(|| "DateCreated,SortName".to_string()),
+                ),
+                (
+                    "SortOrder",
+                    params
+                        .sort_order
+                        .clone()
+                        .unwrap_or_else(|| "Descending".to_string()),
+                ),
+            ];
+
+            if let Some(pid) = &params.parent_id {
+                if !pid.is_empty() {
+                    query.push(("ParentId", pid.clone()));
+                }
+            }
+            if let Some(types) = &params.include_item_types {
+                if !types.is_empty() {
+                    query.push(("IncludeItemTypes", types.clone()));
+                }
+            } else {
+                query.push(("IncludeItemTypes", "Movie,Series".to_string()));
+            }
+            if let Some(term) = &params.search_term {
+                if !term.trim().is_empty() {
+                    query.push(("SearchTerm", term.trim().to_string()));
+                }
+            }
+            if let Some(fav) = params.is_favorite {
+                if fav {
+                    query.push(("Filters", "IsFavorite".to_string()));
+                }
+            }
+            if let Some(played) = params.is_played {
+                query.push(("IsPlayed", played.to_string()));
+            }
+            if let Some(genre) = &params.genre {
+                if !genre.is_empty() {
+                    query.push(("Genres", genre.clone()));
+                }
+            }
+
+            let resp = self
+                .http()
+                .get(&url)
+                .headers(headers.clone())
+                .query(&query)
+                .send()
+                .await
+                .map_err(|e| format!("查询媒体列表失败: {e}"))?;
+
+            if !resp.status().is_success() {
+                return Err(format!("查询媒体列表返回 HTTP {}", resp.status()));
+            }
+
+            let mut page_env = resp
+                .json::<EmbyItemsEnvelope>()
+                .await
+                .map_err(|e| format!("解析媒体列表失败: {e}"))?;
+
+            server_total = page_env.total_record_count;
+            let raw_count = page_env.items.len();
+            cur_start += raw_count;
+
+            if raw_count == 0 || cur_start >= server_total || raw_count < req_limit {
+                reached_end = true;
+            }
+
+            if filter.enabled {
+                page_env.items.retain(|i| !filter.is_emby_item_hidden(i));
+                total_removed += raw_count.saturating_sub(page_env.items.len());
+            }
+            collected.extend(page_env.items);
+
+            if !filter.enabled || reached_end || !collected.is_empty() {
+                break;
             }
         }
-        if let Some(types) = &params.include_item_types {
-            if !types.is_empty() {
-                query.push(("IncludeItemTypes", types.clone()));
+
+        let adjusted_total = if filter.enabled {
+            if params.start_index == 0 && reached_end {
+                collected.len()
+            } else {
+                server_total
+                    .saturating_sub(total_removed)
+                    .max(collected.len() + usize::from(!reached_end))
             }
         } else {
-            query.push(("IncludeItemTypes", "Movie,Series".to_string()));
-        }
-        if let Some(term) = &params.search_term {
-            if !term.trim().is_empty() {
-                query.push(("SearchTerm", term.trim().to_string()));
-            }
-        }
-        if let Some(fav) = params.is_favorite {
-            if fav {
-                query.push(("Filters", "IsFavorite".to_string()));
-            }
-        }
-        if let Some(played) = params.is_played {
-            query.push(("IsPlayed", played.to_string()));
-        }
-        if let Some(genre) = &params.genre {
-            if !genre.is_empty() {
-                query.push(("Genres", genre.clone()));
-            }
-        }
+            server_total
+        };
 
-        let resp = self
-            .http()
-            .get(&url)
-            .headers(headers)
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| format!("查询媒体列表失败: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("查询媒体列表返回 HTTP {}", resp.status()));
-        }
-
-        let mut env = resp
-            .json::<EmbyItemsEnvelope>()
-            .await
-            .map_err(|e| format!("解析媒体列表失败: {e}"))?;
-
-        if filter.enabled {
-            let before = env.items.len();
-            env.items.retain(|i| !filter.is_emby_item_hidden(i));
-            let removed = before.saturating_sub(env.items.len());
-            env.total_record_count = env.total_record_count.saturating_sub(removed);
-        }
-
-        Ok(env)
+        Ok(EmbyItemsEnvelope {
+            items: collected,
+            total_record_count: adjusted_total,
+            next_start_index: if reached_end { None } else { Some(cur_start) },
+        })
     }
 
     pub async fn get_item_detail(
@@ -1084,16 +1125,16 @@ impl EmbyClient {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
         let prefix = server.api_prefix();
+        let base = server.active_url();
         let url = format!(
-            "{}{prefix}/Items/{item_id}/Similar?UserId={}&Limit={}&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop",
-            server.active_url(),
+            "{base}{prefix}/Items/{item_id}/Similar?UserId={}&Limit={}&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop",
             server.user_id,
             limit.clamp(1, 30)
         );
         let resp = self
             .http()
             .get(&url)
-            .headers(headers)
+            .headers(headers.clone())
             .send()
             .await
             .map_err(|e| format!("获取相似影片失败: {e}"))?;
@@ -1103,13 +1144,53 @@ impl EmbyClient {
         let mut env = resp
             .json::<EmbyItemsEnvelope>()
             .await
-            .unwrap_or(EmbyItemsEnvelope {
-                items: Vec::new(),
-                total_record_count: 0,
-            });
+            .unwrap_or_default();
         let filter = self.active_filter();
         if filter.enabled {
             env.items.retain(|i| !filter.is_emby_item_hidden(i));
+            // When any library is hidden on this server, intersect candidate IDs against visible
+            // libraries so items residing inside hidden libraries never leak into Similar recommendations.
+            if !env.items.is_empty() {
+                if let Ok(raw_views) = self.get_views_raw(server, device_id).await {
+                    let visible_libs: Vec<EmbyMediaItem> = raw_views
+                        .iter()
+                        .filter(|v| !filter.is_library_hidden(v))
+                        .cloned()
+                        .collect();
+                    if visible_libs.len() < raw_views.len() {
+                        let ids_csv = env
+                            .items
+                            .iter()
+                            .map(|i| i.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let mut verify_tasks = Vec::new();
+                        for lib in visible_libs.iter().take(12) {
+                            let http = self.http().clone();
+                            let hdrs = headers.clone();
+                            let check_url = format!(
+                                "{base}{prefix}/Users/{}/Items?ParentId={}&Recursive=true&Ids={ids_csv}",
+                                server.user_id, lib.id
+                            );
+                            verify_tasks.push(tokio::spawn(async move {
+                                if let Ok(r) = http.get(&check_url).headers(hdrs).send().await {
+                                    if let Ok(e) = r.json::<EmbyItemsEnvelope>().await {
+                                        return e.items.into_iter().map(|x| x.id).collect::<Vec<_>>();
+                                    }
+                                }
+                                Vec::new()
+                            }));
+                        }
+                        let mut allowed_ids = std::collections::HashSet::new();
+                        for t in verify_tasks {
+                            if let Ok(ids) = t.await {
+                                allowed_ids.extend(ids);
+                            }
+                        }
+                        env.items.retain(|i| allowed_ids.contains(&i.id));
+                    }
+                }
+            }
         }
         Ok(env.items)
     }
@@ -1120,12 +1201,57 @@ impl EmbyClient {
         device_id: &str,
         person_id: &str,
     ) -> Result<Vec<EmbyMediaItem>, String> {
+        let filter = self.active_filter();
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
         let prefix = server.api_prefix();
+        let base = server.active_url();
+
+        if filter.enabled {
+            if let Ok(raw_views) = self.get_views_raw(server, device_id).await {
+                let visible_libs: Vec<EmbyMediaItem> = raw_views
+                    .iter()
+                    .filter(|v| !filter.is_library_hidden(v))
+                    .cloned()
+                    .collect();
+                if visible_libs.len() < raw_views.len() {
+                    let mut tasks = Vec::new();
+                    for lib in visible_libs.iter().take(12) {
+                        let http = self.http().clone();
+                        let hdrs = headers.clone();
+                        let scoped_url = format!(
+                            "{base}{prefix}/Users/{}/Items?PersonIds={person_id}&ParentId={}&Recursive=true&IncludeItemTypes=Movie,Series&SortBy=PremiereDate,SortName&SortOrder=Descending&Limit=40&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop",
+                            server.user_id, lib.id
+                        );
+                        tasks.push(tokio::spawn(async move {
+                            if let Ok(r) = http.get(&scoped_url).headers(hdrs).send().await {
+                                if let Ok(e) = r.json::<EmbyItemsEnvelope>().await {
+                                    return e.items;
+                                }
+                            }
+                            Vec::new()
+                        }));
+                    }
+                    let mut merged = Vec::new();
+                    for t in tasks {
+                        if let Ok(items) = t.await {
+                            for it in items {
+                                if !filter.is_emby_item_hidden(&it)
+                                    && !merged.iter().any(|e: &EmbyMediaItem| e.id == it.id)
+                                {
+                                    merged.push(it);
+                                }
+                            }
+                        }
+                    }
+                    merged.truncate(40);
+                    return Ok(merged);
+                }
+            }
+        }
+
         let url = format!(
-            "{}{prefix}/Users/{}/Items?PersonIds={person_id}&Recursive=true&IncludeItemTypes=Movie,Series&SortBy=PremiereDate,SortName&SortOrder=Descending&Limit=40&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop",
-            server.active_url(),
+            "{base}{prefix}/Users/{}/Items?PersonIds={person_id}&Recursive=true&IncludeItemTypes=Movie,Series&SortBy=PremiereDate,SortName&SortOrder=Descending&Limit=40&Fields={CARD_FIELDS}&EnableImageTypes=Primary,Backdrop",
             server.user_id
         );
         let resp = self
@@ -1142,7 +1268,6 @@ impl EmbyClient {
             .json::<EmbyItemsEnvelope>()
             .await
             .map_err(|e| e.to_string())?;
-        let filter = self.active_filter();
         if filter.enabled {
             env.items.retain(|i| !filter.is_emby_item_hidden(i));
         }
@@ -1155,6 +1280,10 @@ impl EmbyClient {
         device_id: &str,
         collection_id: &str,
     ) -> Result<Vec<EmbyMediaItem>, String> {
+        let filter = self.active_filter();
+        if filter.is_library_id_hidden(collection_id) {
+            return Ok(Vec::new());
+        }
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
         let prefix = server.api_prefix();
@@ -1176,11 +1305,7 @@ impl EmbyClient {
         let mut env = resp
             .json::<EmbyItemsEnvelope>()
             .await
-            .unwrap_or(EmbyItemsEnvelope {
-                items: Vec::new(),
-                total_record_count: 0,
-            });
-        let filter = self.active_filter();
+            .unwrap_or_default();
         if filter.enabled {
             env.items.retain(|i| !filter.is_emby_item_hidden(i));
         }
@@ -1538,7 +1663,8 @@ impl EmbyClient {
         let token = server.access_token()?;
         let headers = Self::build_headers(device_id, &server.identity, Some(&token));
         let prefix = server.api_prefix();
-        let url = format!("{}{prefix}/Sessions/Playing/Stopped", server.active_url());
+        let base = server.active_url();
+        let url = format!("{base}{prefix}/Sessions/Playing/Stopped");
         let ticks = (position_sec.max(0.0) * 10_000_000.0) as i64;
 
         let body = serde_json::json!({
@@ -1551,13 +1677,31 @@ impl EmbyClient {
         let resp = self
             .http()
             .post(&url)
-            .headers(headers)
+            .headers(headers.clone())
             .json(&body)
             .send()
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("Report stopped HTTP {}", resp.status()));
+        }
+
+        // Best-effort cleanup of any active HLS remux / transcode job (`ffmpeg`) on Emby/Jellyfin
+        // (e.g. Apple AVPlayer lossless fMP4 HLS remuxing for MKV/AVI/WebM containers).
+        if !play_session_id.trim().is_empty() {
+            let enc_url = format!("{base}{prefix}/Videos/ActiveEncodings");
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.http()
+                    .delete(&enc_url)
+                    .headers(headers)
+                    .query(&[
+                        ("DeviceId", device_id),
+                        ("PlaySessionId", play_session_id.trim()),
+                    ])
+                    .send(),
+            )
+            .await;
         }
         Ok(())
     }

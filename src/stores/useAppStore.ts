@@ -177,6 +177,7 @@ interface AppStoreState {
   // Active Playback & Danmaku
   activePlayback: ActivePlaybackContext | null;
   playbackClosedVersion: number;
+  filterRevision: number;
   danmakuComments: DanmakuComment[];
   danmakuTitle: string;
   danmakuCandidates: DanmakuEpisodeCandidate[];
@@ -503,6 +504,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   activePlayback: null,
   playbackClosedVersion: 0,
+  filterRevision: 0,
   danmakuComments: [],
   danmakuTitle: "",
   danmakuCandidates: [],
@@ -791,6 +793,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         servers: nextServers,
         activeServerId: nextActive ?? nextServers[0]?.id ?? null,
         dashboardByServer: copyDash,
+        filterRevision: s.filterRevision + 1,
         currentRoute: { kind: "home" },
       };
     });
@@ -967,12 +970,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       currRoute.kind === "library" &&
       payload.hiddenLibraryIds.includes(currRoute.libraryId);
 
-    set({
+    set((s) => ({
       settings: { ...DEFAULT_SETTINGS, ...res.settings },
       contentFilterHasPin: res.hasPin,
+      localHistory: res.localHistory ?? s.localHistory,
+      downloads: res.downloads ?? s.downloads,
       dashboardByServer: {},
+      filterRevision: s.filterRevision + 1,
       ...(shouldRedirectHome ? { currentRoute: { kind: "home" } } : {}),
-    });
+    }));
 
     await Promise.all([
       get().loadDashboard(true),
@@ -1792,20 +1798,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         invoke<LiveTvStatePayload>("get_iptv_state"),
         invoke<ExternalSourcesPayload>("get_external_sources_state"),
       ]);
-      set({
+      set((s) => ({
         servers: fresh.servers,
         activeServerId: fresh.activeServerId ?? fresh.servers[0]?.id ?? null,
         settings: { ...DEFAULT_SETTINGS, ...fresh.settings },
         contentFilterHasPin: Boolean(fresh.contentFilterHasPin),
         dashboardByServer: {},
+        filterRevision: s.filterRevision + 1,
         seriesSkipRules: fresh.seriesSkipRules,
         localHistory: fresh.localHistory ?? [],
+        downloads: fresh.downloads ?? [],
         liveSubscriptions: iptvData.subscriptions,
         liveChannels: normalizeLiveChannels(iptvData.channels),
         liveGroups: iptvData.groups,
         externalSources: extData.sources,
         scrapedGroups: normalizeScrapedGroups(extData.groups),
-      });
+      }));
       if (!silent) {
         get().showToast(outcome.message);
       }

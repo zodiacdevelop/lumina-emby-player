@@ -79,7 +79,12 @@ final class ApplePlayerController: ObservableObject {
 
     private func loadCurrentStreamItem(url: URL, seekToStart: Bool) {
         observers.itemStatusObservation?.invalidate()
-        let asset = AVURLAsset(url: url)
+        let asset: AVURLAsset
+        if !url.isFileURL, let headers = ticket?.httpHeaders, !headers.isEmpty {
+            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        } else {
+            asset = AVURLAsset(url: url)
+        }
         let item = AVPlayerItem(asset: asset)
         if let ticket {
             item.externalMetadata = buildExternalMetadata(for: ticket)

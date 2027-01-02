@@ -53,6 +53,7 @@ import uniffi.lumina_ffi.FfiSeasonsAndEpisodes
 fun MediaDetailScreen(
     route: SelectedDetailRoute,
     vm: LuminaViewModel,
+    isTelevision: Boolean,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -114,7 +115,7 @@ fun MediaDetailScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(300.dp)
+                        .height(if (isTelevision) 380.dp else 300.dp)
                 ) {
                     AsyncImage(
                         model = card.backdropUrl ?: card.posterUrl,
@@ -224,21 +225,32 @@ fun MediaDetailScreen(
                             }
                         }
                     } else {
-                        seasonsBundle?.episodes?.firstOrNull()?.let { firstEp ->
+                        val targetEp = seasonsBundle?.episodes?.let { eps ->
+                            eps.firstOrNull { it.positionSec > 15.0 }
+                                ?: eps.firstOrNull { !it.isPlayed }
+                                ?: eps.firstOrNull()
+                        }
+                        targetEp?.let { ep ->
                             item {
+                                val epNum = ep.episodeNumber ?: 1u
+                                val ctaLabel = if (ep.positionSec > 15.0) {
+                                    "续播第 $epNum 集"
+                                } else {
+                                    "播放第 $epNum 集"
+                                }
                                 Button(
                                     onClick = {
                                         vm.launchEmbyPlayback(
                                             serverId = route.serverId,
-                                            itemId = firstEp.id,
+                                            itemId = ep.id,
                                             resumePosition = true,
-                                            seasonNumber = firstEp.seasonNumber,
-                                            episodeNumber = firstEp.episodeNumber
+                                            seasonNumber = ep.seasonNumber,
+                                            episodeNumber = ep.episodeNumber
                                         )
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
                                 ) {
-                                    Text("播放第 ${firstEp.episodeNumber ?: 1u} 集", fontWeight = FontWeight.Bold)
+                                    Text(ctaLabel, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -368,7 +380,7 @@ fun MediaDetailScreen(
                                 items(bundle.episodes, key = { it.id }) { ep ->
                                     MediaBackdropCardView(
                                         card = ep,
-                                        isTelevision = false,
+                                        isTelevision = isTelevision,
                                         onClick = {
                                             vm.launchEmbyPlayback(
                                                 serverId = route.serverId,
@@ -456,7 +468,7 @@ fun MediaDetailScreen(
                             items(similar, key = { it.id }) { sim ->
                                 MediaPosterCardView(
                                     card = sim,
-                                    isTelevision = false,
+                                    isTelevision = isTelevision,
                                     onClick = { vm.openMediaDetail(sim.serverId, sim.id, sim) }
                                 )
                             }

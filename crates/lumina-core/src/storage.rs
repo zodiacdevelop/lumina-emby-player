@@ -113,7 +113,7 @@ impl ClientIdentityConfig {
                 self.custom_version
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "0.4.1".to_string()),
+                    .unwrap_or_else(|| "0.4.2".to_string()),
                 self.custom_user_agent
                     .clone()
                     .filter(|s| !s.trim().is_empty())
@@ -122,7 +122,7 @@ impl ClientIdentityConfig {
             _ => (
                 "Lumina".to_string(),
                 default_platform_device_name().to_string(),
-                "0.4.1".to_string(),
+                "0.4.2".to_string(),
                 default_platform_lumina_ua(),
             ),
         }
@@ -147,17 +147,17 @@ fn default_platform_device_name() -> &'static str {
 
 fn default_platform_lumina_ua() -> String {
     if cfg!(target_os = "macos") {
-        "LuminaPlayer/0.4.1 (Macintosh; Mac OS X 15_2)".to_string()
+        "LuminaPlayer/0.4.2 (Macintosh; Mac OS X 15_2)".to_string()
     } else if cfg!(windows) {
-        "LuminaPlayer/0.4.1 (Windows NT 10.0; Win64; x64)".to_string()
+        "LuminaPlayer/0.4.2 (Windows NT 10.0; Win64; x64)".to_string()
     } else if cfg!(target_os = "tvos") {
-        "LuminaPlayer/0.4.1 (Apple TV; tvOS 18_0)".to_string()
+        "LuminaPlayer/0.4.2 (Apple TV; tvOS 18_0)".to_string()
     } else if cfg!(target_os = "ios") {
-        "LuminaPlayer/0.4.1 (iPhone; CPU iPhone OS 18_0 like Mac OS X)".to_string()
+        "LuminaPlayer/0.4.2 (iPhone; CPU iPhone OS 18_0 like Mac OS X)".to_string()
     } else if cfg!(target_os = "android") {
-        "LuminaPlayer/0.4.1 (Linux; Android 15; Lumina Mobile & TV)".to_string()
+        "LuminaPlayer/0.4.2 (Linux; Android 15; Lumina Mobile & TV)".to_string()
     } else {
-        "LuminaPlayer/0.4.1 (X11; Linux x86_64)".to_string()
+        "LuminaPlayer/0.4.2 (X11; Linux x86_64)".to_string()
     }
 }
 
@@ -654,6 +654,21 @@ impl StorageManager {
         fs::create_dir_all(&self.image_cache_dir).map_err(|e| e.to_string())
     }
 
+    pub fn visible_local_history(&self) -> Vec<LocalPlaybackRecord> {
+        let cfg = self.config.read();
+        if !cfg.settings.content_filter.enabled {
+            return cfg.local_history.clone();
+        }
+        cfg.local_history
+            .iter()
+            .filter(|r| {
+                !cfg.settings.content_filter.is_text_blocked(&r.file_name)
+                    && !cfg.settings.content_filter.is_text_blocked(&r.file_path)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn upsert_local_history(
         &self,
         file_path: &str,
@@ -671,7 +686,7 @@ impl StorageManager {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let out = {
+        {
             let mut cfg = self.config.write();
             let prev_dur = cfg
                 .local_history
@@ -699,10 +714,9 @@ impl StorageManager {
             if cfg.local_history.len() > 60 {
                 cfg.local_history.truncate(60);
             }
-            cfg.local_history.clone()
-        };
+        }
         self.save();
-        out
+        self.visible_local_history()
     }
 
     pub fn get_local_resume_sec(&self, file_path: &str) -> f64 {
@@ -721,14 +735,13 @@ impl StorageManager {
     }
 
     pub fn remove_local_history(&self, file_path: &str) -> Vec<LocalPlaybackRecord> {
-        let out = {
+        {
             let mut cfg = self.config.write();
             cfg.local_history
                 .retain(|r| !r.file_path.eq_ignore_ascii_case(file_path));
-            cfg.local_history.clone()
-        };
+        }
         self.save();
-        out
+        self.visible_local_history()
     }
 
     /// Inserts or merges a server profile by logical identity `(server_type, user_id, normalized_route_url)`

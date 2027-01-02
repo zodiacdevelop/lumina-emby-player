@@ -47,7 +47,10 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.lumina.player.core.AndroidPlaybackTicket
 import com.lumina.player.core.LuminaViewModel
@@ -82,8 +85,25 @@ fun ExoPlayerScreen(
     }
     var activeLiveSourceIdx by remember(ticket) { mutableIntStateOf(0) }
 
-    val exoPlayer = remember(ticket.playbackUri) {
-        ExoPlayer.Builder(context).build().apply {
+    val exoPlayer = remember(ticket.playbackUri, ticket.httpHeaders) {
+        val builder = ExoPlayer.Builder(context)
+        if (!ticket.playbackUri.startsWith("file:") && ticket.httpHeaders.isNotEmpty()) {
+            val httpFactory = DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+            ticket.httpHeaders["User-Agent"]?.takeIf { it.isNotBlank() }?.let { ua ->
+                httpFactory.setUserAgent(ua)
+            }
+            val extraHeaders = ticket.httpHeaders.filterKeys {
+                !it.equals("User-Agent", ignoreCase = true)
+            }
+            if (extraHeaders.isNotEmpty()) {
+                httpFactory.setDefaultRequestProperties(extraHeaders)
+            }
+            builder.setMediaSourceFactory(
+                DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
+            )
+        }
+        builder.build().apply {
             val metaBuilder = MediaMetadata.Builder()
                 .setTitle(ticket.title)
             ticket.subtitle?.let { metaBuilder.setSubtitle(it) }

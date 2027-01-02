@@ -1,6 +1,6 @@
 [package]
 name = "lumina-core"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "Platform-agnostic, Tauri-free Rust media core for Lumina (Desktop, iOS/tvOS & Android/Android TV via UniFFI)"

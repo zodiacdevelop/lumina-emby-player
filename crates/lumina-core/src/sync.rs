@@ -809,10 +809,13 @@ fn merge_portable_player_settings(
     let local_had_no_rules = !local.content_filter.enabled
         && local.content_filter.hidden_library_ids.is_empty()
         && local.content_filter.hidden_iptv_groups.is_empty()
+        && local.content_filter.hidden_source_ids.is_empty()
         && local.content_filter.blocked_categories.is_empty()
         && !local.content_filter.has_pin();
     merged.content_filter.pin_code = local.content_filter.pin_code.clone();
-    if !(local_had_no_rules && merged.content_filter.default_enabled_on_sync) {
+    if local_had_no_rules && merged.content_filter.default_enabled_on_sync {
+        merged.content_filter.enabled = true;
+    } else {
         merged.content_filter.enabled = local.content_filter.enabled;
     }
 
@@ -1109,5 +1112,45 @@ mod tests {
         assert_eq!(local[0].file_name, "Dune.mkv");
         assert!((local[0].position_sec - 640.0).abs() < 0.01);
         assert_eq!(local[1].file_name, "Arrival.mkv");
+    }
+
+    #[test]
+    fn test_default_enabled_on_sync_auto_activates_on_fresh_device_only() {
+        // Adult's primary device pushes filter rules with `enabled = false` on their own device,
+        // while enabling `default_enabled_on_sync = true` for family/parents' devices.
+        let mut remote_from_primary = PlayerSettings::default();
+        remote_from_primary.content_filter.enabled = false;
+        remote_from_primary.content_filter.default_enabled_on_sync = true;
+        remote_from_primary.content_filter.hidden_library_ids = vec!["lib_nsfw".to_string()];
+        remote_from_primary.content_filter.blocked_categories = vec!["恐怖".to_string()];
+
+        // 1. Parents' brand-new TV / iPad (no local filter rules yet) pulls snapshot -> MUST auto-enable!
+        let fresh_local = PlayerSettings::default();
+        let merged_on_parents_tv =
+            merge_portable_player_settings(&fresh_local, remote_from_primary.clone());
+        assert!(
+            merged_on_parents_tv.content_filter.enabled,
+            "Fresh device must auto-enable content filter when default_enabled_on_sync is true"
+        );
+        assert_eq!(
+            merged_on_parents_tv.content_filter.hidden_library_ids,
+            vec!["lib_nsfw".to_string()]
+        );
+
+        // 2. Adult's own laptop (already configured with rules and `enabled = false`) pulls later -> MUST stay disabled!
+        let mut adult_laptop = PlayerSettings::default();
+        adult_laptop.content_filter.enabled = false;
+        adult_laptop.content_filter.hidden_library_ids = vec!["lib_nsfw".to_string()];
+        adult_laptop.content_filter.pin_code = Some("2580".to_string());
+        let merged_on_adult =
+            merge_portable_player_settings(&adult_laptop, remote_from_primary);
+        assert!(
+            !merged_on_adult.content_filter.enabled,
+            "Existing configured device must keep its own per-device enabled=false toggle"
+        );
+        assert_eq!(
+            merged_on_adult.content_filter.pin_code.as_deref(),
+            Some("2580")
+        );
     }
 }

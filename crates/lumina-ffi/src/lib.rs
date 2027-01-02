@@ -247,6 +247,8 @@ pub struct FfiHomeDashboard {
 pub struct FfiPagedMediaCards {
     pub items: Vec<FfiMediaCard>,
     pub total_count: u32,
+    pub next_start_index: u32,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -397,6 +399,8 @@ pub struct FfiLiveChannelItem {
     pub next_title: Option<String>,
     pub primary_stream_url: String,
     pub backup_stream_urls: Vec<String>,
+    pub user_agent: Option<String>,
+    pub referrer: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -752,9 +756,12 @@ fn map_iptv_payload(payload: LiveTvStatePayload, art: &ArtworkEndpoint) -> FfiLi
         .channels
         .into_iter()
         .filter_map(|c| {
-            let mut urls = c.sources.into_iter().map(|s| s.url);
-            let primary_stream_url = urls.next()?;
-            let backup_stream_urls: Vec<String> = urls.collect();
+            let mut sources_iter = c.sources.into_iter();
+            let primary_src = sources_iter.next()?;
+            let primary_stream_url = primary_src.url;
+            let user_agent = primary_src.user_agent.filter(|s| !s.trim().is_empty());
+            let referrer = primary_src.referrer.filter(|s| !s.trim().is_empty());
+            let backup_stream_urls: Vec<String> = sources_iter.map(|s| s.url).collect();
             let logo_url = c
                 .logo_url
                 .as_deref()
@@ -778,6 +785,8 @@ fn map_iptv_payload(payload: LiveTvStatePayload, art: &ArtworkEndpoint) -> FfiLi
                 next_title,
                 primary_stream_url,
                 backup_stream_urls,
+                user_agent,
+                referrer,
             })
         })
         .collect();
@@ -1139,28 +1148,36 @@ impl LuminaCoreRuntime {
     }
 
     pub fn get_settings_json(&self) -> Result<String, LuminaFfiError> {
-        let settings = self.storage.config.read().settings.clone();
+        let mut settings = self.storage.config.read().settings.clone();
+        settings.content_filter.pin_code = None;
         serde_json::to_string(&settings).map_err(LuminaFfiError::from)
     }
 
     pub fn update_settings_json(&self, settings_json: String) -> Result<String, LuminaFfiError> {
         let mut parsed: PlayerSettings = serde_json::from_str(&settings_json)?;
-        let proxy_changed = {
+        let (proxy_changed, sanitized_out) = {
             let mut cfg = self.storage.config.write();
-            if parsed.content_filter.pin_code.is_none() {
+            if cfg.settings.content_filter.has_pin() {
+                // When PIN lock is active, generic JSON updates must NEVER weaken or modify
+                // `content_filter`; mutations require `update_content_filter` with verified `current_pin`.
+                parsed.content_filter = cfg.settings.content_filter.clone();
+            } else {
+                // PIN codes may only be set/validated through `update_content_filter`.
                 parsed.content_filter.pin_code = cfg.settings.content_filter.pin_code.clone();
             }
             let changed = cfg.settings.proxy_mode != parsed.proxy_mode
                 || cfg.settings.custom_proxy_url != parsed.custom_proxy_url;
             cfg.settings = parsed.clone();
-            changed
+            let mut out = parsed.clone();
+            out.content_filter.pin_code = None;
+            (changed, out)
         };
         self.storage.save();
         if proxy_changed {
             self.proxy
                 .update_config(parsed.proxy_mode.clone(), parsed.custom_proxy_url.clone());
         }
-        serde_json::to_string(&parsed).map_err(LuminaFfiError::from)
+        serde_json::to_string(&sanitized_out).map_err(LuminaFfiError::from)
     }
 
     pub fn get_content_filter_state(&self) -> FfiContentFilterState {
@@ -1657,14 +1674,21 @@ impl LuminaCoreRuntime {
                 limit: query.limit.clamp(1, 200) as usize,
             };
             let env = emby.query_items(&srv, &dev, &params).await?;
-            let items = env
+            let items: Vec<FfiMediaCard> = env
                 .items
                 .iter()
                 .map(|i| emby_item_to_card(i, &query.server_id, &art))
                 .collect();
+            let has_more = env.next_start_index.is_some();
+            let next_start_index = env
+                .next_start_index
+                .map(|idx| idx as u32)
+                .unwrap_or_else(|| query.start_index.saturating_add(items.len() as u32));
             Ok(FfiPagedMediaCards {
                 items,
                 total_count: env.total_record_count as u32,
+                next_start_index,
+                has_more,
             })
         })
         .await
@@ -2444,7 +2468,7 @@ impl LuminaCoreRuntime {
                             direct_stream_url: String::new(),
                             local_relay_url: String::new(),
                             offline_local_path: Some(task.local_file_path),
-                            user_agent: "Lumina-Offline/0.4.1".to_string(),
+                            user_agent: "Lumina-Offline/0.4.2".to_string(),
                             file_name: None,
                             file_size: Some(task.total_bytes),
                             start_position_sec,
@@ -2467,7 +2491,7 @@ impl LuminaCoreRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artwork::{is_allowed_external_image_url, sniff_valid_image_mime};
+    use lumina_core::media_ext::{is_allowed_external_image_url, sniff_valid_image_mime};
     use url::Url;
 
     struct MockSwiftKeychainVault;
@@ -2582,7 +2606,11 @@ mod tests {
         assert!(reloaded.get_content_filter_state().has_pin);
         assert!(reloaded.verify_content_filter_pin("2580".to_string()));
         let settings_json = reloaded.get_settings_json().unwrap();
-        let val: serde_json::Value = serde_json::from_str(&settings_json).unwrap();
+        assert!(
+            !settings_json.contains("2580"),
+            "get_settings_json must NEVER leak plaintext content_filter PIN"
+        );
+        let mut val: serde_json::Value = serde_json::from_str(&settings_json).unwrap();
         assert_eq!(
             val["cloudSync"]["endpoint"].as_str(),
             Some("https://dav.example.com/lumina/")
@@ -2591,6 +2619,30 @@ mod tests {
             val["cloudSync"]["passphrase"].as_str(),
             Some("e2e_pass_456")
         );
+
+        // Attempting to disable contentFilter or overwrite rules via generic `update_settings_json`
+        // while PIN-locked MUST leave `content_filter` strictly intact!
+        val["bufferSizeMb"] = serde_json::json!(384);
+        val["contentFilter"]["enabled"] = serde_json::json!(false);
+        val["contentFilter"]["hiddenLibraryIds"] = serde_json::json!([]);
+        let updated_json = reloaded
+            .update_settings_json(serde_json::to_string(&val).unwrap())
+            .expect("normal settings update succeeds");
+        assert!(
+            !updated_json.contains("2580"),
+            "update_settings_json response must strip content_filter PIN"
+        );
+        let cf_after = reloaded.get_content_filter_state();
+        assert!(
+            cf_after.enabled,
+            "PIN-locked contentFilter.enabled must NOT be bypassed by update_settings_json"
+        );
+        assert_eq!(
+            cf_after.hidden_library_ids,
+            vec!["lib-nsfw".to_string()],
+            "PIN-locked hiddenLibraryIds must NOT be wiped by update_settings_json"
+        );
+        assert!(reloaded.verify_content_filter_pin("2580".to_string()));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

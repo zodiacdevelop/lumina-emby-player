@@ -96,6 +96,7 @@ fun LuminaAppRoot(vm: LuminaViewModel) {
             MediaDetailScreen(
                 route = detailRoute,
                 vm = vm,
+                isTelevision = isTelevision,
                 onBack = { vm.closeMediaDetail() }
             )
             return@MaterialTheme

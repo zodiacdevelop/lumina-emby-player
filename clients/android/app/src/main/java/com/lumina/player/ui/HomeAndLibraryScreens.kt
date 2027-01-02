@@ -522,10 +522,10 @@ fun LibraryScreen(
             ) {
                 itemsIndexed(state.libraryItems, key = { _, it -> it.id }) { index, item ->
                     if (index >= state.libraryItems.size - 8 &&
-                        state.libraryItems.size.toUInt() < state.libraryTotalCount &&
+                        state.libraryHasMore &&
                         !state.isLoadingMoreLibrary
                     ) {
-                        LaunchedEffect(state.libraryItems.size) {
+                        LaunchedEffect(state.libraryItems.size, state.libraryNextStartIndex) {
                             vm.loadMoreLibraryItems()
                         }
                     }
@@ -591,18 +591,113 @@ fun SearchScreen(
         } else {
             val res = state.searchResults
             if (res != null) {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(if (isTelevision) 176.dp else 138.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(res.serverItems, key = { "${it.serverId}_${it.id}" }) { card ->
-                        MediaPosterCardView(
-                            card = card,
-                            isTelevision = isTelevision,
-                            onClick = { vm.openMediaDetail(card.serverId, card.id, card) }
+                if (res.serverItems.isEmpty() && res.externalGroups.isEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(200.dp)
+                    ) {
+                        Text(
+                            text = "未找到匹配的影视内容",
+                            color = Color.White.copy(alpha = 0.6f)
                         )
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(if (isTelevision) 176.dp else 138.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (res.serverItems.isNotEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    text = "媒体服务器结果 (${res.serverItems.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                            items(res.serverItems, key = { "srv_${it.serverId}_${it.id}" }) { card ->
+                                MediaPosterCardView(
+                                    card = card,
+                                    isTelevision = isTelevision,
+                                    onClick = { vm.openMediaDetail(card.serverId, card.id, card) }
+                                )
+                            }
+                        }
+
+                        if (res.externalGroups.isNotEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    text = "WebDAV 外部挂载源结果 (${res.externalGroups.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(top = 8.dp)
+                                )
+                            }
+                            items(
+                                res.externalGroups,
+                                key = { "ext_${it.id}" },
+                                span = { GridItemSpan(maxLineSpan) }
+                            ) { group ->
+                                Surface(
+                                    color = LuminaSurface,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusable()
+                                        .clickable {
+                                            vm.launchExternalPlayback(group, group.episodes.firstOrNull())
+                                        }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                        modifier = Modifier.padding(12.dp)
+                                    ) {
+                                        AsyncImage(
+                                            model = group.posterUrl,
+                                            contentDescription = group.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(64.dp, 96.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Color.Black.copy(alpha = 0.3f))
+                                        )
+                                        Column(
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = group.title,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${group.sourceName} · 共 ${group.episodes.size} 个视频条目",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = Color.White.copy(alpha = 0.65f)
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                vm.launchExternalPlayback(group, group.episodes.firstOrNull())
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
+                                        ) {
+                                            Text("播放")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

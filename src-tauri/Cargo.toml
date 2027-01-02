@@ -1,6 +1,6 @@
 [package]
 name = "lumina-emby-player"
-version = "0.4.1"
+version = "0.4.2"
 license = "Apache-2.0"
 description = "Infuse-inspired native HDR Emby Direct-Play client for Windows & macOS"
 authors = ["Lumina"]

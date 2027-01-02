@@ -371,8 +371,8 @@ struct LiveTvView: View {
 struct SettingsAndSyncView: View {
     @EnvironmentObject private var vm: LuminaAppViewModel
     @State private var showAddServer = false
-    @State private var newRouteLabel = ""
-    @State private var newRouteUrl = ""
+    @State private var newRouteLabels: [String: String] = [:]
+    @State private var newRouteUrls: [String: String] = [:]
     @State private var proxyMode = "system"
     @State private var customProxyUrl = "http://127.0.0.1:7897"
     @State private var tmdbApiKey = ""
@@ -454,18 +454,32 @@ struct SettingsAndSyncView: View {
                             }
 
                             HStack(spacing: 8) {
-                                TextField("备用线路名", text: $newRouteLabel)
-                                    .padding(8)
-                                    .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
-                                TextField("https://backup.example.com", text: $newRouteUrl)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .padding(8)
-                                    .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                                TextField(
+                                    "备用线路名",
+                                    text: Binding(
+                                        get: { newRouteLabels[srv.id] ?? "" },
+                                        set: { newRouteLabels[srv.id] = $0 }
+                                    )
+                                )
+                                .padding(8)
+                                .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                                TextField(
+                                    "https://backup.example.com",
+                                    text: Binding(
+                                        get: { newRouteUrls[srv.id] ?? "" },
+                                        set: { newRouteUrls[srv.id] = $0 }
+                                    )
+                                )
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(8)
+                                .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
                                 Button("加线") {
-                                    vm.addRoute(serverId: srv.id, label: newRouteLabel, url: newRouteUrl)
-                                    newRouteLabel = ""
-                                    newRouteUrl = ""
+                                    let lbl = newRouteLabels[srv.id] ?? ""
+                                    let rurl = newRouteUrls[srv.id] ?? ""
+                                    vm.addRoute(serverId: srv.id, label: lbl, url: rurl)
+                                    newRouteLabels[srv.id] = ""
+                                    newRouteUrls[srv.id] = ""
                                 }
                                 .font(.caption.bold())
                             }

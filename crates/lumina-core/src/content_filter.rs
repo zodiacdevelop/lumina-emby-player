@@ -128,6 +128,11 @@ impl ContentFilterConfig {
         {
             return true;
         }
+        if let Some(pid) = item.parent_id.as_deref() {
+            if self.is_library_id_hidden(pid) {
+                return true;
+            }
+        }
         if self.hide_adult_content {
             if let Some(rating) = item.official_rating.as_deref() {
                 if is_adult_official_rating(rating) {
@@ -187,6 +192,10 @@ impl ContentFilterConfig {
         }
         self.is_external_source_hidden(&group.source_id, &group.source_name)
             || self.matches_category_or_keyword(&group.title)
+    }
+
+    pub fn is_text_blocked(&self, raw_text: &str) -> bool {
+        self.enabled && self.matches_category_or_keyword(raw_text)
     }
 
     fn matches_category_or_keyword(&self, raw_text: &str) -> bool {
@@ -330,15 +339,28 @@ mod tests {
         };
         assert!(filter.is_library_hidden(&nsfw_lib));
 
-        // 5. IPTV group & channel filtering
+        // 5. IPTV group & channel filtering + plain text / parentId checks
         assert!(filter.is_iptv_channel_hidden("电视购物1台", "购物频道"));
         assert!(filter.is_iptv_channel_hidden("午夜18+剧场", "综合频道"));
         assert!(!filter.is_iptv_channel_hidden("CCTV-1 综合", "央视频道"));
+        assert!(filter.is_text_blocked("招魂 2 - 恐怖合集.mkv"));
+        assert!(!filter.is_text_blocked("流浪地球2.2023.2160p.mkv"));
+
+        let child_of_hidden_lib = EmbyMediaItem {
+            id: "m_child".to_string(),
+            parent_id: Some("lib_anime_private".to_string()),
+            name: "普通标题".to_string(),
+            item_type: "Movie".to_string(),
+            ..Default::default()
+        };
+        assert!(filter.is_emby_item_hidden(&child_of_hidden_lib));
 
         // 6. Disabling master switch immediately reveals everything without losing saved rules
         filter.enabled = false;
         assert!(!filter.is_library_hidden(&hidden_lib));
         assert!(!filter.is_emby_item_hidden(&horror_movie));
+        assert!(!filter.is_emby_item_hidden(&child_of_hidden_lib));
+        assert!(!filter.is_text_blocked("招魂 2 - 恐怖合集.mkv"));
         assert!(!filter.is_iptv_channel_hidden("电视购物1台", "购物频道"));
     }
 }
