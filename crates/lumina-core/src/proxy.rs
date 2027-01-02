@@ -1503,7 +1503,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_socks5_bridge_rejects_unauthenticated_local_probe_and_drops_cleanly() {
-        let spawner = Arc::new(crate::traits::TokioHandleSpawner::current());
+        let spawner = Arc::new(crate::traits::TokioHandleSpawner(
+            tokio::runtime::Handle::current(),
+        ));
         let mgr = ProxyManager::new(
             "custom".to_string(),
             "socks5://127.0.0.1:19999".to_string(),
