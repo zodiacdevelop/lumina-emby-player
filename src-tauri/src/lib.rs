@@ -283,7 +283,7 @@ async fn flush_previous_session_on_switch(state: &AppState) {
                 .sources
                 .update_watch_progress(&group_id, &episode_id, last_pos, last_dur);
             state.sync.trigger_auto_push_debounced();
-            dispatch_external_scrobble(&state, &group_id, &episode_id, last_pos, last_dur).await;
+            dispatch_external_scrobble(state, &group_id, &episode_id, last_pos, last_dur).await;
         }
         ActiveSessionTracker::LiveTv => {}
     }
