@@ -3,11 +3,13 @@ import SwiftUI
 struct ExternalSourcesView: View {
     @EnvironmentObject private var vm: LuminaAppViewModel
     @State private var showAddForm = false
-    @State private var name = "小雅 / Alist WebDAV"
-    @State private var endpoint = "https://"
+    @State private var kind = "openlist"
+    @State private var name = ""
+    @State private var endpoint = "http://"
     @State private var username = ""
     @State private var password = ""
     @State private var isBusy = false
+    @State private var fixMatchTarget: FfiExternalMediaGroup?
 
     var body: some View {
         ScrollView {
@@ -16,7 +18,7 @@ struct ExternalSourcesView: View {
                     Button {
                         showAddForm.toggle()
                     } label: {
-                        Label(showAddForm ? "收起表单" : "添加 WebDAV 挂载源", systemImage: "plus.circle.fill")
+                        Label(showAddForm ? "收起表单" : "添加存储源 (OpenList / WebDAV / SMB)", systemImage: "plus.circle.fill")
                             .font(.subheadline.bold())
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
@@ -48,30 +50,49 @@ struct ExternalSourcesView: View {
 
                 if showAddForm {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("挂载 WebDAV 存储（Alist / OpenList / 群晖 NAS）")
+                        Text("挂载直连存储（OpenList v3 极速直链 / WebDAV / SMB 2&3 免挂载）")
                             .font(.headline)
-                        TextField("名称", text: $name)
+
+                        Picker("存储协议", selection: $kind) {
+                            Text("OpenList / Alist").tag("openlist")
+                            Text("WebDAV").tag("webdav")
+                            Text("SMB 2/3 NAS").tag("smb")
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: kind) { _, nextKind in
+                            endpoint = nextKind == "smb" ? "smb://" : "http://"
+                        }
+
+                        TextField("显示名称（选填）", text: $name)
                             .padding(11)
                             .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
-                        TextField("WebDAV 地址（如 https://nas.example.com:5006/Movies/）", text: $endpoint)
+                        TextField(
+                            kind == "openlist"
+                                ? "如 http://192.168.1.10:5244/Movies"
+                                : (kind == "smb"
+                                    ? "如 smb://192.168.1.10/Media/Movies"
+                                    : "如 https://nas.example.com:5006/Movies/"),
+                            text: $endpoint
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(11)
+                        .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+                        TextField(kind == "openlist" ? "用户名（填 Token 可留空）" : "用户名（选填 / guest）", text: $username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .padding(11)
                             .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
-                        TextField("用户名（选填）", text: $username)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .padding(11)
-                            .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
-                        SecureField("密码（将使用 Apple Keychain 硬件加密保存）", text: $password)
+                        SecureField("密码或 API Token（Apple Keychain 硬件加密保存）", text: $password)
                             .padding(11)
                             .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
 
                         Button {
                             isBusy = true
                             Task {
-                                await vm.addWebDavSource(
+                                await vm.addExternalStorageSource(
                                     name: name,
+                                    kind: kind,
                                     endpoint: endpoint,
                                     username: username,
                                     password: password
@@ -80,7 +101,7 @@ struct ExternalSourcesView: View {
                                 showAddForm = false
                             }
                         } label: {
-                            Text(isBusy ? "正在扫描目录与 .nfo 元数据…" : "保存并扫描影库")
+                            Text(isBusy ? "正在高速扫描目录与元数据…" : "保存并扫描影库")
                                 .font(.subheadline.bold())
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 11)
@@ -88,7 +109,7 @@ struct ExternalSourcesView: View {
                                 .foregroundStyle(.white)
                         }
                         .buttonStyle(.plain)
-                        .disabled(isBusy || endpoint.count < 8)
+                        .disabled(isBusy || endpoint.count < 7)
                     }
                     .padding(18)
                     .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 18))
@@ -151,17 +172,33 @@ struct ExternalSourcesView: View {
                                             .foregroundStyle(.white.opacity(0.7))
                                             .lineLimit(3)
                                     }
-                                    Button {
-                                        vm.launchExternalPlayback(group: group, episode: group.episodes.first)
-                                    } label: {
-                                        Label("通过本地 Range 流中继播放", systemImage: "play.fill")
-                                            .font(.caption.bold())
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 8)
-                                            .background(LuminaPalette.accent, in: Capsule())
-                                            .foregroundStyle(.white)
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            Task {
+                                                await vm.launchExternalPlayback(group: group, episode: group.episodes.first)
+                                            }
+                                        } label: {
+                                            Label("免转码直连播放", systemImage: "play.fill")
+                                                .font(.caption.bold())
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 8)
+                                                .background(LuminaPalette.accent, in: Capsule())
+                                                .foregroundStyle(.white)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            fixMatchTarget = group
+                                        } label: {
+                                            Label("修正匹配", systemImage: "magnifyingglass")
+                                                .font(.caption.bold())
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 8)
+                                                .background(Color.white.opacity(0.08), in: Capsule())
+                                                .foregroundStyle(.white)
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                     .padding(.top, 4)
                                 }
                                 Spacer()
@@ -172,7 +209,9 @@ struct ExternalSourcesView: View {
                                     HStack(spacing: 8) {
                                         ForEach(group.episodes, id: \.id) { ep in
                                             Button {
-                                                vm.launchExternalPlayback(group: group, episode: ep)
+                                                Task {
+                                                    await vm.launchExternalPlayback(group: group, episode: ep)
+                                                }
                                             } label: {
                                                 Text(String(format: "S%02dE%02d", ep.seasonNumber, ep.episodeNumber))
                                                     .font(.caption.bold())
@@ -196,7 +235,110 @@ struct ExternalSourcesView: View {
             .padding(.vertical, 16)
         }
         .background(LuminaPalette.canvasBg.ignoresSafeArea())
-        .navigationTitle("WebDAV 外部存储")
+        .navigationTitle("挂载存储与刮削")
+        .sheet(item: $fixMatchTarget) { targetGroup in
+            AppleTmdbFixMatchSheet(group: targetGroup)
+        }
+    }
+}
+
+extension FfiExternalMediaGroup: Identifiable {}
+
+struct AppleTmdbFixMatchSheet: View {
+    @EnvironmentObject private var vm: LuminaAppViewModel
+    @Environment(\.dismiss) private var dismiss
+    let group: FfiExternalMediaGroup
+
+    @State private var query = ""
+    @State private var yearText = ""
+    @State private var candidates: [FfiTmdbCandidate] = []
+    @State private var isSearching = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    TextField("输入正确片名（中文或原名）", text: $query)
+                        .padding(10)
+                        .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+                    TextField("年份", text: $yearText)
+                        .frame(width: 76)
+                        .padding(10)
+                        .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+                    Button("搜索") {
+                        Task { await runSearch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isSearching)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+
+                if isSearching {
+                    ProgressView("正在搜索 TMDB…").padding(.top, 24)
+                    Spacer()
+                } else {
+                    List(candidates, id: \.tmdbId) { cand in
+                        Button {
+                            if let rt = vm.runtime,
+                               let next = try? rt.applyManualTmdbMatch(groupId: group.id, candidate: cand)
+                            {
+                                vm.externalState = next
+                                vm.bannerMessage = "已绑定 TMDB 元数据：\(cand.title)"
+                                dismiss()
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                RemoteArtworkImage(urlString: cand.posterUrl)
+                                    .frame(width: 48, height: 72)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(cand.title)\(cand.year.map { " (\($0))" } ?? "")")
+                                        .font(.subheadline.bold())
+                                    if let ov = cand.overview, !ov.isEmpty {
+                                        Text(ov)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("手动修正 TMDB 匹配")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                query = group.title
+                if let y = group.year {
+                    yearText = String(y)
+                }
+                Task { await runSearch() }
+            }
+        }
+    }
+
+    private func runSearch() async {
+        guard let rt = vm.runtime else { return }
+        let kw = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return }
+        isSearching = true
+        defer { isSearching = false }
+        let yr = UInt32(yearText.trimmingCharacters(in: .whitespaces))
+        do {
+            candidates = try await rt.searchTmdbCandidates(
+                mediaType: group.mediaType,
+                query: kw,
+                year: yr
+            )
+        } catch {
+            vm.errorMessage = vm.describeError(error)
+        }
     }
 }
 
@@ -383,7 +525,21 @@ struct SettingsAndSyncView: View {
     @State private var syncGistId = ""
     @State private var syncToken = ""
     @State private var syncPassphrase = ""
+    @State private var autoSyncOnStartup = true
+    @State private var autoPushOnChange = true
     @State private var isSyncing = false
+
+    // Dual-Engine, AFR, Online Subtitles & Scrobbling Preferences
+    @State private var appleEngine = "auto"
+    @State private var autoFrameRateMatch = true
+    @State private var skipIntroMode = "button"
+    @State private var opensubtitlesKey = ""
+    @State private var assrtToken = ""
+    @State private var traktEnabled = false
+    @State private var traktClientId = ""
+    @State private var traktToken = ""
+    @State private var bangumiEnabled = false
+    @State private var bangumiToken = ""
 
     var body: some View {
         ScrollView {
@@ -494,6 +650,85 @@ struct SettingsAndSyncView: View {
                 FamilyContentFilterAppleCard()
                     .padding(.horizontal, 20)
 
+                // Section 1.8: Dual-Engine Playback (AVPlayer + MPVKit Metal), AFR & Scrobbling
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("双播放引擎 (AVPlayer + MPVKit Metal)、帧率匹配与追剧打卡")
+                        .font(.title3.bold())
+
+                    Picker("Apple 播放内核策略", selection: $appleEngine) {
+                        Text("智能双引擎（推荐：MP4 走 AVPlayer，MKV/ASS/PGS 走 MPV Metal）").tag("auto")
+                        Text("强制 MPVKit Metal 硬解").tag("mpv")
+                        Text("仅原生 AVPlayer").tag("avplayer")
+                    }
+
+                    Toggle("自动匹配影片原始帧率与 HDR / 杜比视界动态范围 (tvOS AFR)", isOn: $autoFrameRateMatch)
+
+                    Picker("片头跳过策略", selection: $skipIntroMode) {
+                        Text("弹出跳过按钮").tag("button")
+                        Text("自动跳过片头").tag("auto")
+                        Text("关闭").tag("off")
+                    }
+                    .pickerStyle(.segmented)
+
+                    SecureField("OpenSubtitles API Key（在线搜字幕选填）", text: $opensubtitlesKey)
+                        .padding(11)
+                        .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+                    SecureField("射手网 Assrt API Token（中文在线字幕选填）", text: $assrtToken)
+                        .padding(11)
+                        .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+
+                    Toggle("播放完成 85% 自动同步进度至 Trakt.tv", isOn: $traktEnabled)
+                    if traktEnabled {
+                        TextField("Trakt Client ID", text: $traktClientId)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(11)
+                            .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+                        SecureField("Trakt OAuth Access Token（留空保持已保存凭证）", text: $traktToken)
+                            .padding(11)
+                            .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    Toggle("播放完成 85% 自动在 Bangumi (番组计划) 点格子", isOn: $bangumiEnabled)
+                    if bangumiEnabled {
+                        SecureField("Bangumi Personal Access Token（留空保持已保存凭证）", text: $bangumiToken)
+                            .padding(11)
+                            .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    Button {
+                        vm.savePlayerPreferences(
+                            FfiPlayerPreferencesUpdate(
+                                uiLanguage: vm.playerPrefs.uiLanguage,
+                                applePlayerEngine: appleEngine,
+                                autoFrameRateMatch: autoFrameRateMatch,
+                                skipIntroMode: skipIntroMode,
+                                holdSpeedMultiplier: vm.playerPrefs.holdSpeedMultiplier,
+                                traktEnabled: traktEnabled,
+                                traktClientId: traktClientId.isEmpty ? nil : traktClientId,
+                                traktAccessToken: traktToken.isEmpty ? nil : traktToken,
+                                bangumiEnabled: bangumiEnabled,
+                                bangumiAccessToken: bangumiToken.isEmpty ? nil : bangumiToken,
+                                opensubtitlesApiKey: opensubtitlesKey.isEmpty ? nil : opensubtitlesKey,
+                                assrtApiToken: assrtToken.isEmpty ? nil : assrtToken
+                            )
+                        )
+                        traktToken = ""
+                        bangumiToken = ""
+                        opensubtitlesKey = ""
+                        assrtToken = ""
+                    } label: {
+                        Text("保存播放内核、在线字幕与打卡配置")
+                            .font(.subheadline.bold())
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(LuminaPalette.accent, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20)
+
                 // Section 2: E2E Encrypted Cloud Sync (ChaCha20-Poly1305)
                 VStack(alignment: .leading, spacing: 12) {
                     Text("端到端加密全量云同步 (ChaCha20-Poly1305)")
@@ -538,6 +773,9 @@ struct SettingsAndSyncView: View {
                     SecureField("端到端加密主口令 (Passphrase)", text: $syncPassphrase)
                         .padding(11)
                         .background(LuminaPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+
+                    Toggle("App 启动时静默拉取并合并云端快照", isOn: $autoSyncOnStartup)
+                    Toggle("停止播放或新增存储源后自动静默防抖上云", isOn: $autoPushOnChange)
 
                     HStack(spacing: 12) {
                         Button {
@@ -691,12 +929,23 @@ struct SettingsAndSyncView: View {
                 gistId: syncGistId.isEmpty ? nil : syncGistId,
                 secretToken: syncToken.isEmpty ? nil : syncToken,
                 passphrase: syncPassphrase.isEmpty ? nil : syncPassphrase,
-                autoSyncOnStartup: true
+                autoSyncOnStartup: autoSyncOnStartup,
+                autoPushOnChange: autoPushOnChange
             )
         )
     }
 
     private func hydrateExistingSettings() {
+        let prefs = vm.playerPrefs
+        appleEngine = prefs.applePlayerEngine
+        autoFrameRateMatch = prefs.autoFrameRateMatch
+        skipIntroMode = prefs.skipIntroMode
+        traktEnabled = prefs.traktEnabled
+        traktClientId = prefs.traktClientId ?? ""
+        bangumiEnabled = prefs.bangumiEnabled
+        autoSyncOnStartup = prefs.autoSyncOnStartup
+        autoPushOnChange = prefs.autoPushOnChange
+
         guard let rt = vm.runtime,
               let jsonStr = try? rt.getSettingsJson(),
               let data = jsonStr.data(using: .utf8),
@@ -714,6 +963,8 @@ struct SettingsAndSyncView: View {
             syncGistId = (cs["gistId"] as? String) ?? ""
             syncToken = (cs["secretToken"] as? String) ?? ""
             syncPassphrase = (cs["passphrase"] as? String) ?? ""
+            autoSyncOnStartup = (cs["autoSyncOnStartup"] as? Bool) ?? true
+            autoPushOnChange = (cs["autoPushOnChange"] as? Bool) ?? false
         }
     }
 }

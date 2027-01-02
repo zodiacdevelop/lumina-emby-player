@@ -252,7 +252,11 @@ struct ServerOnboardingCard: View {
 
 struct LibraryBrowserView: View {
     @EnvironmentObject private var vm: LuminaAppViewModel
-    @State private var favoritesOnly = false
+
+    private let azIndexLetters = [
+        "#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+        "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ]
 
     private var gridColumns: [GridItem] {
         #if os(tvOS)
@@ -262,9 +266,18 @@ struct LibraryBrowserView: View {
         #endif
     }
 
+    private var hasActiveFilters: Bool {
+        vm.filterGenre != nil
+            || vm.filterYears != nil
+            || vm.filterResolution != nil
+            || vm.filterVideoRange != nil
+            || vm.filterNameStartsWith != nil
+            || vm.filterUnplayedOnly
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 14) {
                 if let libs = vm.dashboard?.libraries, !libs.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
@@ -272,7 +285,7 @@ struct LibraryBrowserView: View {
                                 let active = vm.selectedLibraryId == lib.id
                                 Button {
                                     Task {
-                                        await vm.loadLibraryItems(libraryId: lib.id, favoritesOnly: favoritesOnly)
+                                        await vm.loadLibraryItems(libraryId: lib.id)
                                     }
                                 } label: {
                                     Text(lib.name)
@@ -289,17 +302,35 @@ struct LibraryBrowserView: View {
                             }
 
                             Button {
-                                favoritesOnly.toggle()
+                                vm.filterFavoritesOnly.toggle()
                                 Task {
-                                    await vm.loadLibraryItems(libraryId: vm.selectedLibraryId, favoritesOnly: favoritesOnly)
+                                    await vm.loadLibraryItems(libraryId: vm.selectedLibraryId)
                                 }
                             } label: {
-                                Label("仅看收藏", systemImage: favoritesOnly ? "heart.fill" : "heart")
+                                Label("收藏", systemImage: vm.filterFavoritesOnly ? "heart.fill" : "heart")
                                     .font(.subheadline.weight(.semibold))
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 9)
                                     .background(
-                                        favoritesOnly ? Color.pink.opacity(0.8) : LuminaPalette.surface,
+                                        vm.filterFavoritesOnly ? Color.pink.opacity(0.8) : LuminaPalette.surface,
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                vm.filterUnplayedOnly.toggle()
+                                Task {
+                                    await vm.loadLibraryItems(libraryId: vm.selectedLibraryId)
+                                }
+                            } label: {
+                                Text("仅未看")
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        vm.filterUnplayedOnly ? LuminaPalette.accent : LuminaPalette.surface,
                                         in: Capsule()
                                     )
                                     .foregroundStyle(.white)
@@ -308,6 +339,114 @@ struct LibraryBrowserView: View {
                         }
                         .padding(.horizontal, 20)
                     }
+                }
+
+                // Multi-Dimensional Resolution / Dynamic Range / Year / Genre Strip
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([("4k", "4K UHD"), ("1080p", "1080P")], id: \.0) { code, label in
+                            let active = vm.filterResolution == code
+                            Button {
+                                vm.filterResolution = active ? nil : code
+                                Task { await vm.loadLibraryItems(libraryId: vm.selectedLibraryId) }
+                            } label: {
+                                Text(label)
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(active ? LuminaPalette.accent : LuminaPalette.surface, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ForEach([("dovi", "Dolby Vision"), ("hdr", "HDR")], id: \.0) { code, label in
+                            let active = vm.filterVideoRange == code
+                            Button {
+                                vm.filterVideoRange = active ? nil : code
+                                Task { await vm.loadLibraryItems(libraryId: vm.selectedLibraryId) }
+                            } label: {
+                                Text(label)
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(active ? LuminaPalette.accent : LuminaPalette.surface, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ForEach([("2026", "2026"), ("2025", "2025"), ("2024", "2024"), ("2020,2021,2022,2023", "2020-23")], id: \.0) { yrs, label in
+                            let active = vm.filterYears == yrs
+                            Button {
+                                vm.filterYears = active ? nil : yrs
+                                Task { await vm.loadLibraryItems(libraryId: vm.selectedLibraryId) }
+                            } label: {
+                                Text(label)
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(active ? LuminaPalette.accent : LuminaPalette.surface, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ForEach(vm.libraryGenres.prefix(14), id: \.self) { genre in
+                            let active = vm.filterGenre == genre
+                            Button {
+                                vm.filterGenre = active ? nil : genre
+                                Task { await vm.loadLibraryItems(libraryId: vm.selectedLibraryId) }
+                            } label: {
+                                Text(genre)
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(active ? LuminaPalette.accent : LuminaPalette.surface, in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if hasActiveFilters {
+                            Button {
+                                Task { await vm.resetLibraryFilters() }
+                            } label: {
+                                Label("重置", systemImage: "arrow.counterclockwise")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(Color.white.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                }
+
+                // A-Z Quick Jump Index Strip (Touch & Siri Remote Friendly)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(azIndexLetters, id: \.self) { ch in
+                            let active = vm.filterNameStartsWith == ch
+                            Button {
+                                vm.filterNameStartsWith = active ? nil : ch
+                                Task { await vm.loadLibraryItems(libraryId: vm.selectedLibraryId) }
+                            } label: {
+                                Text(ch)
+                                    .font(.caption2.bold())
+                                    .frame(width: 28, height: 28)
+                                    .background(
+                                        active ? Color.white : Color.white.opacity(0.06),
+                                        in: Circle()
+                                    )
+                                    .foregroundStyle(active ? Color.black : Color.white.opacity(0.78))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 20)
                 }
 
                 if vm.isLoadingLibrary {
@@ -416,7 +555,9 @@ struct GlobalSearchView: View {
 
                         ForEach(res.externalGroups, id: \.id) { group in
                             Button {
-                                vm.launchExternalPlayback(group: group, episode: group.episodes.first)
+                                Task {
+                                    await vm.launchExternalPlayback(group: group, episode: group.episodes.first)
+                                }
                             } label: {
                                 HStack(spacing: 14) {
                                     RemoteArtworkImage(urlString: group.posterUrl)

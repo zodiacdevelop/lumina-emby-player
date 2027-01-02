@@ -90,6 +90,18 @@ fun LuminaAppRoot(vm: LuminaViewModel) {
             return@MaterialTheme
         }
 
+        val personRoute = state.personRoute
+        if (personRoute != null) {
+            BackHandler { vm.closePersonCredits() }
+            PersonCreditsScreen(
+                route = personRoute,
+                vm = vm,
+                isTelevision = isTelevision,
+                onBack = { vm.closePersonCredits() }
+            )
+            return@MaterialTheme
+        }
+
         val detailRoute = state.detailRoute
         if (detailRoute != null) {
             BackHandler { vm.closeMediaDetail() }

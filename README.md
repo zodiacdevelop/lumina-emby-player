@@ -1,7 +1,11 @@
 <div align="center">
   <img src="public/app-icon.png" width="96" height="96" alt="Lumina Icon" />
   <h1>Lumina</h1>
-  <p>面向 Windows · macOS · iOS / iPadOS · tvOS · Android / Android TV 的全平台原生 HDR / XDR 媒体播放器（Emby · Jellyfin · WebDAV / SMB · 电视直播）</p>
+  <p>面向 Windows · macOS · iOS / iPadOS · tvOS · Android / Android TV 的全平台原生 HDR / XDR 媒体播放器（Emby · Jellyfin · OpenList / WebDAV / SMB · 电视直播）</p>
+
+  <p>
+    <strong>简体中文</strong> · <strong><a href="README_EN.md">English</a></strong>
+  </p>
 
   <p>
     <a href="https://github.com/zodiacdevelop/lumina-emby-player/actions/workflows/build.yml">
@@ -89,8 +93,8 @@
 - **macOS Intel (`Lumina-macOS-x64.dmg`)**：适用于 Intel x86_64 处理器 Mac，同样内置完整 `libmpv` 运行库。
 - **Windows 安装版 (`Lumina_*_x64-setup.exe`)**：Windows 10 / 11 NSIS 安装包，已内置 `libmpv-2.dll`。
 - **Windows 便携版 (`Lumina-Windows-x64-Portable.zip`)**：免安装绿色版，解压至任意目录后运行 `Lumina.exe`。
-- **Android 手机 / 平板 / Android TV 通用安装包 (`Lumina-Android-Mobile-TV-Universal.apk`)**：单 APK 同时适配触屏手机平板与 Android TV / Google TV 电视盒子遥控器焦点导航（内置 `arm64-v8a` 与 `x86_64` 原生 Rust 核心、Media3 ExoPlayer 硬件 HDR/杜比视界渲染与高帧率 Canvas 弹幕）。
-- **iOS / iPadOS & Apple TV tvOS 框架与模拟器包 (`LuminaCoreFFI-iOS-tvOS.xcframework.zip` / `Lumina-iOS-Simulator-arm64.app.zip` / `LuminaTV-tvOS-Simulator-arm64.app.zip`)**：包含四架构切片 `XCFramework` 与原生 SwiftUI + AVKit 客户端，可使用个人 Apple ID 在 Xcode 中签名安装至真机。
+- **Android 手机 / 平板 / Android TV 通用安装包 (`Lumina-Android-Mobile-TV-Universal.apk`)**：单 APK 同时适配触屏手机平板（亮度/音量手势、横滑 Trickplay 预览、长按倍速、原生画中画 PiP）与 Android TV / Google TV 电视盒子遥控器导航及 `23.976Hz / 24Hz / 60Hz` 自动帧率匹配（AFR）。
+- **iOS / iPadOS & Apple TV tvOS 真机侧载包与框架 (`Lumina-iOS-arm64-unsigned.ipa` / `LuminaTV-tvOS-arm64-unsigned.ipa` / `LuminaCoreFFI-iOS-tvOS.xcframework.zip`)**：内置 `AVPlayer` + `MPVKit (libmpv + Metal + VideoToolbox)` 双播放引擎（100% 直连播放 `.mkv` 蓝光原盘、ASS 特效字幕与 PGS 图形字幕）及 tvOS 自动帧率/HDR 匹配；未签名 `.ipa` 可直接通过 AltStore / SideStore / Sideloadly / TrollStore 或自签工具安装至真机。
 
 ### 运行环境要求
 - **macOS**：macOS 12.0 Monterey 及以上（原生支持 Apple Silicon `arm64` 与 Intel `x64`，在配备 Liquid Retina XDR 或外接 HDR 显示器的 Mac 上自动启用 Apple EDR 扩展动态范围输出）

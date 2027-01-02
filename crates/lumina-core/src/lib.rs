@@ -6,6 +6,7 @@ pub mod fs_utils;
 pub mod iptv;
 pub mod media_ext;
 pub mod proxy;
+pub mod scrobble;
 pub mod shaders;
 pub mod sources;
 pub mod storage;

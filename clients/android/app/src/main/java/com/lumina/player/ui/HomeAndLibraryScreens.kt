@@ -475,12 +475,24 @@ fun HomeScreen(
     }
 }
 
+private val AndroidAzLetters = listOf(
+    "#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"
+)
+
 @Composable
 fun LibraryScreen(
     state: LuminaUiState,
     vm: LuminaViewModel,
     isTelevision: Boolean
 ) {
+    val hasExtraFilters = state.unplayedOnly ||
+        state.filterGenre != null ||
+        state.filterYears != null ||
+        state.filterResolution != null ||
+        state.filterVideoRange != null ||
+        state.filterNameStartsWith != null
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -490,22 +502,90 @@ fun LibraryScreen(
         if (libs.isNotEmpty()) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(bottom = 12.dp)
+                modifier = Modifier.padding(bottom = 8.dp)
             ) {
                 items(libs, key = { it.id }) { lib ->
                     FilterChip(
                         selected = state.selectedLibraryId == lib.id,
-                        onClick = { vm.loadLibraryItems(lib.id, state.favoritesOnly) },
+                        onClick = { vm.loadLibraryItems(lib.id) },
                         label = { Text(lib.name) }
                     )
                 }
                 item {
                     FilterChip(
                         selected = state.favoritesOnly,
-                        onClick = { vm.loadLibraryItems(state.selectedLibraryId, !state.favoritesOnly) },
-                        label = { Text("★ 仅看收藏") }
+                        onClick = { vm.updateLibraryFilter(favoritesOnly = !state.favoritesOnly) },
+                        label = { Text("★ 收藏") }
                     )
                 }
+                item {
+                    FilterChip(
+                        selected = state.unplayedOnly,
+                        onClick = { vm.updateLibraryFilter(unplayedOnly = !state.unplayedOnly) },
+                        label = { Text("仅未看") }
+                    )
+                }
+            }
+        }
+
+        // Multi-Dimensional Resolution / Dynamic Range / Year / Genre Strip
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 8.dp)
+        ) {
+            items(listOf("4k" to "4K UHD", "1080p" to "1080P")) { (code, label) ->
+                val active = state.filterResolution == code
+                FilterChip(
+                    selected = active,
+                    onClick = { vm.updateLibraryFilter(resolution = if (active) null else code) },
+                    label = { Text(label) }
+                )
+            }
+            items(listOf("dovi" to "Dolby Vision", "hdr" to "HDR")) { (code, label) ->
+                val active = state.filterVideoRange == code
+                FilterChip(
+                    selected = active,
+                    onClick = { vm.updateLibraryFilter(videoRange = if (active) null else code) },
+                    label = { Text(label) }
+                )
+            }
+            items(listOf("2026" to "2026", "2025" to "2025", "2024" to "2024", "2020,2021,2022,2023" to "2020-23")) { (yrs, label) ->
+                val active = state.filterYears == yrs
+                FilterChip(
+                    selected = active,
+                    onClick = { vm.updateLibraryFilter(years = if (active) null else yrs) },
+                    label = { Text(label) }
+                )
+            }
+            items(state.libraryGenres.take(14)) { genre ->
+                val active = state.filterGenre == genre
+                FilterChip(
+                    selected = active,
+                    onClick = { vm.updateLibraryFilter(genre = if (active) null else genre) },
+                    label = { Text(genre) }
+                )
+            }
+            if (hasExtraFilters) {
+                item {
+                    OutlinedButton(onClick = { vm.resetLibraryFilters() }) {
+                        Text("重置筛选", color = Color.White)
+                    }
+                }
+            }
+        }
+
+        // # / A-Z Quick Jump Strip
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(bottom = 12.dp)
+        ) {
+            items(AndroidAzLetters) { ch ->
+                val active = state.filterNameStartsWith == ch
+                FilterChip(
+                    selected = active,
+                    onClick = { vm.updateLibraryFilter(nameStartsWith = if (active) null else ch) },
+                    label = { Text(ch) }
+                )
             }
         }
 

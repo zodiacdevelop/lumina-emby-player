@@ -9,14 +9,17 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -30,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,8 +46,14 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.lumina.player.core.LuminaUiState
 import com.lumina.player.core.LuminaViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.lumina_ffi.FfiContentFilterUpdate
+import uniffi.lumina_ffi.FfiExternalMediaGroup
+import uniffi.lumina_ffi.FfiPlayerPreferencesUpdate
 import uniffi.lumina_ffi.FfiSyncConfigInput
+import uniffi.lumina_ffi.FfiTmdbCandidate
 
 @Composable
 fun ExternalSourcesScreen(
@@ -51,10 +61,12 @@ fun ExternalSourcesScreen(
     vm: LuminaViewModel
 ) {
     var showForm by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf("小雅 / Alist WebDAV") }
-    var endpoint by remember { mutableStateOf("https://") }
+    var kind by remember { mutableStateOf("openlist") }
+    var name by remember { mutableStateOf("") }
+    var endpoint by remember { mutableStateOf("http://") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var fixMatchTarget by remember { mutableStateOf<FfiExternalMediaGroup?>(null) }
 
     LazyColumn(
         contentPadding = PaddingValues(20.dp),
@@ -67,7 +79,7 @@ fun ExternalSourcesScreen(
                     onClick = { showForm = !showForm },
                     colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
                 ) {
-                    Text(if (showForm) "收起表单" else "+ 挂载 WebDAV 存储源")
+                    Text(if (showForm) "收起表单" else "+ 挂载存储源 (OpenList / WebDAV / SMB)")
                 }
                 if (state.externalState.groups.isNotEmpty()) {
                     OutlinedButton(onClick = { vm.rescrapeTmdb() }) {
@@ -88,39 +100,63 @@ fun ExternalSourcesScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.padding(16.dp)
                     ) {
-                        Text("添加 WebDAV 存储源（Alist / OpenList / 群晖 NAS）", fontWeight = FontWeight.Bold)
+                        Text("挂载直连存储（OpenList v3 极速直链 / WebDAV / SMB 2&3 免挂载）", fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(
+                                "openlist" to "OpenList / Alist",
+                                "webdav" to "WebDAV",
+                                "smb" to "SMB 2/3 NAS"
+                            ).forEach { (k, label) ->
+                                FilterChip(
+                                    selected = kind == k,
+                                    onClick = {
+                                        kind = k
+                                        endpoint = if (k == "smb") "smb://" else "http://"
+                                    },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
                         OutlinedTextField(
                             value = name,
                             onValueChange = { name = it },
-                            label = { Text("挂载源名称") },
+                            label = { Text("挂载源名称（选填）") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = endpoint,
                             onValueChange = { endpoint = it },
-                            label = { Text("WebDAV 目录地址") },
+                            label = {
+                                Text(
+                                    when (kind) {
+                                        "openlist" -> "OpenList / Alist 地址（如 http://192.168.1.10:5244/Movies）"
+                                        "smb" -> "SMB 共享路径（如 smb://192.168.1.10/Media/Movies）"
+                                        else -> "WebDAV 目录地址"
+                                    }
+                                )
+                            },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = username,
                             onValueChange = { username = it },
-                            label = { Text("用户名（选填）") },
+                            label = { Text(if (kind == "openlist") "用户名（填 Token 可留空）" else "用户名（选填 / guest）") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = password,
                             onValueChange = { password = it },
-                            label = { Text("密码（Android Keystore 硬件加密保存）") },
+                            label = { Text("密码或 API Token（Android Keystore 硬件加密保存）") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Button(
                             onClick = {
-                                vm.addWebDavSource(name, endpoint, username, password)
+                                vm.addExternalSource(name, kind, endpoint, username, password)
                                 showForm = false
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
@@ -162,11 +198,16 @@ fun ExternalSourcesScreen(
                             group.overview?.takeIf { it.isNotBlank() }?.let {
                                 Text(it, style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.7f), maxLines = 3)
                             }
-                            Button(
-                                onClick = { vm.launchExternalPlayback(group, group.episodes.firstOrNull()) },
-                                colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
-                            ) {
-                                Text("通过本地 Range 流中继播放")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { vm.launchExternalPlayback(group, group.episodes.firstOrNull()) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
+                                ) {
+                                    Text("免转码直连播放")
+                                }
+                                OutlinedButton(onClick = { fixMatchTarget = group }) {
+                                    Text("修正匹配", color = Color.White)
+                                }
                             }
                         }
                     }
@@ -186,6 +227,146 @@ fun ExternalSourcesScreen(
             }
         }
     }
+
+    fixMatchTarget?.let { target ->
+        AndroidTmdbFixMatchDialog(
+            group = target,
+            vm = vm,
+            onDismiss = { fixMatchTarget = null }
+        )
+    }
+}
+
+@Composable
+private fun AndroidTmdbFixMatchDialog(
+    group: FfiExternalMediaGroup,
+    vm: LuminaViewModel,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var query by remember(group.id) { mutableStateOf(group.title) }
+    var yearStr by remember(group.id) { mutableStateOf(group.year?.toString() ?: "") }
+    var candidates by remember { mutableStateOf<List<FfiTmdbCandidate>>(emptyList()) }
+    var isSearching by remember { mutableStateOf(false) }
+
+    val runSearch = {
+        val rt = vm.runtime
+        val kw = query.trim()
+        if (rt != null && kw.isNotEmpty()) {
+            isSearching = true
+            scope.launch {
+                try {
+                    val yr = yearStr.trim().toUIntOrNull()
+                    candidates = withContext(Dispatchers.IO) {
+                        rt.searchTmdbCandidates(group.mediaType, kw, yr)
+                    }
+                } catch (e: Exception) {
+                    vm.showToast(e.message ?: "搜索 TMDB 失败", isError = true)
+                } finally {
+                    isSearching = false
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(group.id) {
+        runSearch()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = LuminaSurface,
+        title = { Text("手动修正 TMDB 匹配", color = Color.White) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        label = { Text("片名") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = yearStr,
+                        onValueChange = { yearStr = it },
+                        label = { Text("年份") },
+                        singleLine = true,
+                        modifier = Modifier.size(width = 86.dp, height = 62.dp)
+                    )
+                    Button(
+                        onClick = { runSearch() },
+                        enabled = !isSearching,
+                        colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
+                    ) {
+                        Text("搜索")
+                    }
+                }
+
+                if (isSearching) {
+                    CircularProgressIndicator(color = LuminaAccent)
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.heightIn(max = 280.dp)
+                    ) {
+                        items(candidates, key = { it.tmdbId.toLong() }) { cand ->
+                            Surface(
+                                color = Color.White.copy(alpha = 0.06f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        vm.applyManualTmdbMatch(group.id, cand)
+                                        onDismiss()
+                                    }
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.padding(10.dp)
+                                ) {
+                                    AsyncImage(
+                                        model = cand.posterUrl,
+                                        contentDescription = cand.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(44.dp, 66.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                    )
+                                    Column {
+                                        Text(
+                                            text = buildString {
+                                                append(cand.title)
+                                                cand.year?.let { append(" ($it)") }
+                                            },
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        cand.overview?.takeIf { it.isNotBlank() }?.let { ov ->
+                                            Text(
+                                                text = ov,
+                                                color = Color.White.copy(alpha = 0.65f),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 2
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
 }
 
 @Composable
@@ -336,6 +517,18 @@ fun SettingsSyncScreen(
     var syncGistId by remember { mutableStateOf("") }
     var syncToken by remember { mutableStateOf("") }
     var syncPassphrase by remember { mutableStateOf("") }
+    var autoSyncOnStartup by remember { mutableStateOf(true) }
+    var autoPushOnChange by remember { mutableStateOf(true) }
+
+    var autoFrameRateMatch by remember(state.playerPrefs) { mutableStateOf(state.playerPrefs.autoFrameRateMatch) }
+    var skipIntroMode by remember(state.playerPrefs) { mutableStateOf(state.playerPrefs.skipIntroMode) }
+    var opensubtitlesKey by remember { mutableStateOf("") }
+    var assrtToken by remember { mutableStateOf("") }
+    var traktEnabled by remember(state.playerPrefs) { mutableStateOf(state.playerPrefs.traktEnabled) }
+    var traktClientId by remember(state.playerPrefs) { mutableStateOf(state.playerPrefs.traktClientId ?: "") }
+    var traktToken by remember { mutableStateOf("") }
+    var bangumiEnabled by remember(state.playerPrefs) { mutableStateOf(state.playerPrefs.bangumiEnabled) }
+    var bangumiToken by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         vm.readSettingsJsonObject()?.let { obj ->
@@ -349,6 +542,8 @@ fun SettingsSyncScreen(
                 syncGistId = cs.optString("gistId", "")
                 syncToken = cs.optString("secretToken", "")
                 syncPassphrase = cs.optString("passphrase", "")
+                autoSyncOnStartup = cs.optBoolean("autoSyncOnStartup", true)
+                autoPushOnChange = cs.optBoolean("autoPushOnChange", false)
             }
         }
     }
@@ -441,6 +636,130 @@ fun SettingsSyncScreen(
             FamilyContentFilterAndroidCard(state = state, vm = vm)
         }
 
+        // AFR, Online Subtitles & Trakt / Bangumi Scrobbling Section
+        item {
+            Surface(
+                color = LuminaSurface,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    Text(
+                        "Android TV 帧率匹配 (AFR)、在线字幕与追剧自动打卡",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("自动匹配影片原始帧率 (23.976Hz / 24Hz / 60Hz)", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "在支持 HDMI 帧率切换的 Android TV 电视上自动消除电影画面 3:2 抖动",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.65f)
+                            )
+                        }
+                        Switch(checked = autoFrameRateMatch, onCheckedChange = { autoFrameRateMatch = it })
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("button" to "弹出跳过片头按钮", "auto" to "自动跳过片头", "off" to "关闭").forEach { (k, label) ->
+                            FilterChip(
+                                selected = skipIntroMode == k,
+                                onClick = { skipIntroMode = k },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = opensubtitlesKey,
+                        onValueChange = { opensubtitlesKey = it },
+                        label = { Text("OpenSubtitles API Key（在线搜字幕选填）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = assrtToken,
+                        onValueChange = { assrtToken = it },
+                        label = { Text("射手网 Assrt API Token（中文在线字幕选填）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("播放完成 85% 自动打卡至 Trakt.tv", modifier = Modifier.weight(1f))
+                        Switch(checked = traktEnabled, onCheckedChange = { traktEnabled = it })
+                    }
+                    if (traktEnabled) {
+                        OutlinedTextField(
+                            value = traktClientId,
+                            onValueChange = { traktClientId = it },
+                            label = { Text("Trakt Client ID") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = traktToken,
+                            onValueChange = { traktToken = it },
+                            label = { Text("Trakt Access Token（留空保持已保存凭证）") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("播放完成 85% 自动在 Bangumi (番组计划) 点格子", modifier = Modifier.weight(1f))
+                        Switch(checked = bangumiEnabled, onCheckedChange = { bangumiEnabled = it })
+                    }
+                    if (bangumiEnabled) {
+                        OutlinedTextField(
+                            value = bangumiToken,
+                            onValueChange = { bangumiToken = it },
+                            label = { Text("Bangumi Personal Access Token（留空保持已保存凭证）") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            vm.savePlayerPreferences(
+                                FfiPlayerPreferencesUpdate(
+                                    uiLanguage = state.playerPrefs.uiLanguage,
+                                    applePlayerEngine = state.playerPrefs.applePlayerEngine,
+                                    autoFrameRateMatch = autoFrameRateMatch,
+                                    skipIntroMode = skipIntroMode,
+                                    holdSpeedMultiplier = state.playerPrefs.holdSpeedMultiplier,
+                                    traktEnabled = traktEnabled,
+                                    traktClientId = traktClientId.ifBlank { null },
+                                    traktAccessToken = traktToken.ifBlank { null },
+                                    bangumiEnabled = bangumiEnabled,
+                                    bangumiAccessToken = bangumiToken.ifBlank { null },
+                                    opensubtitlesApiKey = opensubtitlesKey.ifBlank { null },
+                                    assrtApiToken = assrtToken.ifBlank { null }
+                                )
+                            )
+                            opensubtitlesKey = ""
+                            assrtToken = ""
+                            traktToken = ""
+                            bangumiToken = ""
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
+                    ) {
+                        Text("保存帧率、在线字幕与打卡配置")
+                    }
+                }
+            }
+        }
+
         // E2E Cloud Sync Section
         item {
             Surface(
@@ -519,6 +838,15 @@ fun SettingsSyncScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("App 启动时静默拉取并合并云端快照", modifier = Modifier.weight(1f))
+                        Switch(checked = autoSyncOnStartup, onCheckedChange = { autoSyncOnStartup = it })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("停止播放或新增存储源后自动静默防抖上云", modifier = Modifier.weight(1f))
+                        Switch(checked = autoPushOnChange, onCheckedChange = { autoPushOnChange = it })
+                    }
+
                     val buildInput = {
                         FfiSyncConfigInput(
                             provider = syncProvider,
@@ -527,7 +855,8 @@ fun SettingsSyncScreen(
                             gistId = syncGistId.ifBlank { null },
                             secretToken = syncToken.ifBlank { null },
                             passphrase = syncPassphrase.ifBlank { null },
-                            autoSyncOnStartup = true
+                            autoSyncOnStartup = autoSyncOnStartup,
+                            autoPushOnChange = autoPushOnChange
                         )
                     }
 

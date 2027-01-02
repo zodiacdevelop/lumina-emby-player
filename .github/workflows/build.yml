@@ -90,10 +90,10 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run Rust Clippy lints & unit tests
+      - name: Run Rust Clippy lints, unit tests & E2E mock contract tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --lib
+          cargo test --workspace --lib --tests
 
       - name: Build Tauri application & NSIS installer
         run: npx tauri build --bundles nsis
@@ -203,10 +203,10 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run Rust Clippy lints & unit tests on macOS
+      - name: Run Rust Clippy lints, unit tests & E2E mock contract tests on macOS
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --lib
+          cargo test --workspace --lib --tests
 
       - name: Build Tauri macOS .app bundle
         run: npx tauri build --bundles app

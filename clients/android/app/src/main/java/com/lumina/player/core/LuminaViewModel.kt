@@ -19,6 +19,7 @@ import uniffi.lumina_ffi.FfiDownloadItem
 import uniffi.lumina_ffi.FfiExternalEpisode
 import uniffi.lumina_ffi.FfiExternalMediaGroup
 import uniffi.lumina_ffi.FfiExternalPlaybackStream
+import uniffi.lumina_ffi.FfiExternalSourceInput
 import uniffi.lumina_ffi.FfiExternalSourcesState
 import uniffi.lumina_ffi.FfiFilterCatalog
 import uniffi.lumina_ffi.FfiGlobalSearchResults
@@ -29,18 +30,32 @@ import uniffi.lumina_ffi.FfiLiveTvState
 import uniffi.lumina_ffi.FfiLoginRequest
 import uniffi.lumina_ffi.FfiMediaCard
 import uniffi.lumina_ffi.FfiPlaybackStream
+import uniffi.lumina_ffi.FfiPlayerPreferences
+import uniffi.lumina_ffi.FfiPlayerPreferencesUpdate
 import uniffi.lumina_ffi.FfiProgressReport
 import uniffi.lumina_ffi.FfiProxyStatus
 import uniffi.lumina_ffi.FfiRoutePing
 import uniffi.lumina_ffi.FfiServerSummary
 import uniffi.lumina_ffi.FfiSyncConfigInput
-import uniffi.lumina_ffi.FfiWebDavSourceInput
+import uniffi.lumina_ffi.FfiTmdbCandidate
 import uniffi.lumina_ffi.LuminaCoreRuntime
 import java.io.File
 
+data class AndroidQueueEpisode(
+    val id: String,
+    val title: String,
+    val seasonNumber: UInt,
+    val episodeNumber: UInt,
+    val durationSec: Double,
+    val externalEpisode: FfiExternalEpisode? = null
+)
+
 sealed class PlaybackOrigin {
     data class EmbyServer(val stream: FfiPlaybackStream) : PlaybackOrigin()
-    data class ExternalWebDav(val stream: FfiExternalPlaybackStream) : PlaybackOrigin()
+    data class ExternalSource(
+        val group: FfiExternalMediaGroup,
+        val stream: FfiExternalPlaybackStream
+    ) : PlaybackOrigin()
     data class LiveTv(val channelName: String, val backupUrls: List<String>) : PlaybackOrigin()
 }
 
@@ -54,6 +69,11 @@ data class AndroidPlaybackTicket(
     val introStartSec: Double?,
     val introEndSec: Double?,
     val creditsStartSec: Double?,
+    val videoFps: Double? = null,
+    val videoDynamicRange: String = "sdr",
+    val seriesKey: String? = null,
+    val currentEpisodeId: String? = null,
+    val episodeQueue: List<AndroidQueueEpisode> = emptyList(),
     val danmakuQuery: FfiDanmakuMatchQuery?,
     val httpHeaders: Map<String, String> = emptyMap(),
     val origin: PlaybackOrigin
@@ -65,6 +85,13 @@ data class SelectedDetailRoute(
     val initialCard: FfiMediaCard?
 )
 
+data class SelectedPersonRoute(
+    val serverId: String,
+    val personId: String,
+    val personName: String,
+    val photoUrl: String?
+)
+
 data class LuminaUiState(
     val servers: List<FfiServerSummary> = emptyList(),
     val activeServerId: String? = null,
@@ -73,12 +100,19 @@ data class LuminaUiState(
     val isLoadingDashboard: Boolean = false,
     val selectedLibraryId: String? = null,
     val libraryItems: List<FfiMediaCard> = emptyList(),
+    val libraryGenres: List<String> = emptyList(),
     val libraryTotalCount: UInt = 0u,
     val libraryNextStartIndex: UInt = 0u,
     val libraryHasMore: Boolean = false,
     val isLoadingLibrary: Boolean = false,
     val isLoadingMoreLibrary: Boolean = false,
     val favoritesOnly: Boolean = false,
+    val unplayedOnly: Boolean = false,
+    val filterGenre: String? = null,
+    val filterYears: String? = null,
+    val filterResolution: String? = null,
+    val filterVideoRange: String? = null,
+    val filterNameStartsWith: String? = null,
     val searchKeyword: String = "",
     val searchResults: FfiGlobalSearchResults? = null,
     val isSearching: Boolean = false,
@@ -86,6 +120,22 @@ data class LuminaUiState(
     val liveTvState: FfiLiveTvState = FfiLiveTvState(emptyList(), emptyList(), emptyList()),
     val downloads: List<FfiDownloadItem> = emptyList(),
     val proxyStatus: FfiProxyStatus = FfiProxyStatus("system", null, "系统代理"),
+    val playerPrefs: FfiPlayerPreferences = FfiPlayerPreferences(
+        uiLanguage = "zh-CN",
+        applePlayerEngine = "auto",
+        autoFrameRateMatch = true,
+        skipIntroMode = "button",
+        holdSpeedMultiplier = 2.5,
+        traktEnabled = false,
+        traktClientId = null,
+        hasTraktToken = false,
+        bangumiEnabled = false,
+        hasBangumiToken = false,
+        hasOpensubtitlesKey = false,
+        hasAssrtToken = false,
+        autoSyncOnStartup = false,
+        autoPushOnChange = false
+    ),
     val contentFilter: FfiContentFilterState = FfiContentFilterState(
         enabled = false,
         defaultEnabledOnSync = false,
@@ -102,7 +152,9 @@ data class LuminaUiState(
         externalSources = emptyList()
     ),
     val detailRoute: SelectedDetailRoute? = null,
+    val personRoute: SelectedPersonRoute? = null,
     val activePlayback: AndroidPlaybackTicket? = null,
+    val inPipMode: Boolean = false,
     val toastMessage: String? = null,
     val isErrorToast: Boolean = false
 )
@@ -136,6 +188,20 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
         _uiState.value.activeServerId?.let { sid ->
             loadHomeDashboard(sid)
         }
+        initialized?.let { rt ->
+            viewModelScope.launch {
+                val out = withContext(Dispatchers.IO) { rt.maybeAutoSyncOnStartup() }
+                if (out != null) {
+                    refreshLocalSnapshots()
+                    _uiState.value.activeServerId?.let { sid -> loadHomeDashboard(sid) }
+                    showToast(out.message)
+                }
+            }
+        }
+    }
+
+    fun setInPipMode(inPip: Boolean) {
+        _uiState.update { it.copy(inPipMode = inPip) }
     }
 
     fun dismissToast() {
@@ -147,15 +213,30 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
     }
 
     fun openMediaDetail(serverId: String, itemId: String, card: FfiMediaCard? = null) {
-        _uiState.update { it.copy(detailRoute = SelectedDetailRoute(serverId, itemId, card)) }
+        _uiState.update {
+            it.copy(
+                personRoute = null,
+                detailRoute = SelectedDetailRoute(serverId, itemId, card)
+            )
+        }
     }
 
     fun closeMediaDetail() {
         _uiState.update { it.copy(detailRoute = null) }
     }
 
+    fun openPersonCredits(serverId: String, personId: String, personName: String, photoUrl: String?) {
+        _uiState.update {
+            it.copy(personRoute = SelectedPersonRoute(serverId, personId, personName, photoUrl))
+        }
+    }
+
+    fun closePersonCredits() {
+        _uiState.update { it.copy(personRoute = null) }
+    }
+
     fun closePlayer() {
-        _uiState.update { it.copy(activePlayback = null) }
+        _uiState.update { it.copy(activePlayback = null, inPipMode = false) }
     }
 
     fun updateSearchKeyword(kw: String) {
@@ -174,9 +255,17 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                 externalState = rt.getExternalSources(),
                 liveTvState = rt.getIptvState(),
                 downloads = rt.listDownloads(),
-                contentFilter = rt.getContentFilterState()
+                contentFilter = rt.getContentFilterState(),
+                playerPrefs = rt.getPlayerPreferences()
             )
         }
+    }
+
+    fun savePlayerPreferences(update: FfiPlayerPreferencesUpdate) {
+        val rt = runtime ?: return
+        val next = rt.updatePlayerPreferences(update)
+        _uiState.update { it.copy(playerPrefs = next) }
+        showToast("播放与追剧打卡偏好已保存")
     }
 
     fun loginServer(
@@ -234,6 +323,7 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                 it.copy(
                     dashboard = null,
                     libraryItems = emptyList(),
+                    libraryGenres = emptyList(),
                     libraryTotalCount = 0u,
                     libraryNextStartIndex = 0u,
                     libraryHasMore = false
@@ -300,11 +390,13 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                     )
                 }
                 if (defaultLibId != null) {
-                    loadLibraryItems(defaultLibId, _uiState.value.favoritesOnly)
+                    loadLibraryGenres(defaultLibId)
+                    loadLibraryItems(defaultLibId)
                 } else {
                     _uiState.update {
                         it.copy(
                             libraryItems = emptyList(),
+                            libraryGenres = emptyList(),
                             libraryTotalCount = 0u,
                             libraryNextStartIndex = 0u,
                             libraryHasMore = false
@@ -318,17 +410,73 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
         }
     }
 
-    fun loadLibraryItems(libraryId: String?, favoritesOnly: Boolean = false) {
+    fun loadLibraryGenres(libraryId: String?) {
         val rt = runtime ?: return
         val sid = _uiState.value.activeServerId ?: return
+        viewModelScope.launch {
+            val genres = try {
+                withContext(Dispatchers.IO) { rt.fetchLibraryGenres(sid, libraryId) }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            _uiState.update { it.copy(libraryGenres = genres) }
+        }
+    }
+
+    fun updateLibraryFilter(
+        favoritesOnly: Boolean = _uiState.value.favoritesOnly,
+        unplayedOnly: Boolean = _uiState.value.unplayedOnly,
+        genre: String? = _uiState.value.filterGenre,
+        years: String? = _uiState.value.filterYears,
+        resolution: String? = _uiState.value.filterResolution,
+        videoRange: String? = _uiState.value.filterVideoRange,
+        nameStartsWith: String? = _uiState.value.filterNameStartsWith
+    ) {
+        _uiState.update {
+            it.copy(
+                favoritesOnly = favoritesOnly,
+                unplayedOnly = unplayedOnly,
+                filterGenre = genre,
+                filterYears = years,
+                filterResolution = resolution,
+                filterVideoRange = videoRange,
+                filterNameStartsWith = nameStartsWith
+            )
+        }
+        loadLibraryItems(_uiState.value.selectedLibraryId)
+    }
+
+    fun resetLibraryFilters() {
+        _uiState.update {
+            it.copy(
+                unplayedOnly = false,
+                filterGenre = null,
+                filterYears = null,
+                filterResolution = null,
+                filterVideoRange = null,
+                filterNameStartsWith = null
+            )
+        }
+        loadLibraryItems(_uiState.value.selectedLibraryId)
+    }
+
+    fun loadLibraryItems(libraryId: String?) {
+        val rt = runtime ?: return
+        val sid = _uiState.value.activeServerId ?: return
+        val switchedLib = _uiState.value.selectedLibraryId != libraryId
+        if (switchedLib) {
+            loadLibraryGenres(libraryId)
+        }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     selectedLibraryId = libraryId,
-                    favoritesOnly = favoritesOnly,
                     isLoadingLibrary = true
                 )
             }
+            val snap = _uiState.value
+            val sortBy = if (snap.filterNameStartsWith != null) "SortName" else "DateCreated,SortName"
+            val sortOrder = if (snap.filterNameStartsWith != null) "Ascending" else "Descending"
             try {
                 val paged = withContext(Dispatchers.IO) {
                     rt.queryLibraryItems(
@@ -337,11 +485,15 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                             parentId = libraryId,
                             includeItemTypes = "Movie,Series",
                             searchTerm = null,
-                            genre = null,
-                            isFavorite = if (favoritesOnly) true else null,
-                            isPlayed = null,
-                            sortBy = "DateCreated,SortName",
-                            sortOrder = "Descending",
+                            genre = snap.filterGenre,
+                            years = snap.filterYears,
+                            nameStartsWith = snap.filterNameStartsWith,
+                            resolution = snap.filterResolution,
+                            videoRange = snap.filterVideoRange,
+                            isFavorite = if (snap.favoritesOnly) true else null,
+                            isPlayed = if (snap.unplayedOnly) false else null,
+                            sortBy = sortBy,
+                            sortOrder = sortOrder,
                             startIndex = 0u,
                             limit = 120u
                         )
@@ -373,6 +525,8 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
         ) {
             return
         }
+        val sortBy = if (snapshot.filterNameStartsWith != null) "SortName" else "DateCreated,SortName"
+        val sortOrder = if (snapshot.filterNameStartsWith != null) "Ascending" else "Descending"
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMoreLibrary = true) }
             try {
@@ -383,11 +537,15 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                             parentId = snapshot.selectedLibraryId,
                             includeItemTypes = "Movie,Series",
                             searchTerm = null,
-                            genre = null,
+                            genre = snapshot.filterGenre,
+                            years = snapshot.filterYears,
+                            nameStartsWith = snapshot.filterNameStartsWith,
+                            resolution = snapshot.filterResolution,
+                            videoRange = snapshot.filterVideoRange,
                             isFavorite = if (snapshot.favoritesOnly) true else null,
-                            isPlayed = null,
-                            sortBy = "DateCreated,SortName",
-                            sortOrder = "Descending",
+                            isPlayed = if (snapshot.unplayedOnly) false else null,
+                            sortBy = sortBy,
+                            sortOrder = sortOrder,
                             startIndex = snapshot.libraryNextStartIndex,
                             limit = 120u
                         )
@@ -443,7 +601,8 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
         mediaSourceId: String? = null,
         resumePosition: Boolean = true,
         seasonNumber: UInt? = null,
-        episodeNumber: UInt? = null
+        episodeNumber: UInt? = null,
+        preloadedEpisodes: List<FfiMediaCard> = emptyList()
     ) {
         val rt = runtime ?: return
         viewModelScope.launch {
@@ -456,10 +615,33 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                     ?.let { File(it).toURI().toString() }
                     ?: stream.localRelayUrl
 
+                var queueCards = preloadedEpisodes
+                val seriesId = stream.seriesId
+                if (queueCards.isEmpty() && seriesId != null) {
+                    queueCards = try {
+                        withContext(Dispatchers.IO) {
+                            rt.fetchSeasonsAndEpisodes(serverId, seriesId, stream.seasonId).episodes
+                        }
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+                val queue = queueCards.map { ep ->
+                    AndroidQueueEpisode(
+                        id = ep.id,
+                        title = ep.name,
+                        seasonNumber = ep.seasonNumber ?: stream.seasonNumber ?: 1u,
+                        episodeNumber = ep.episodeNumber ?: 1u,
+                        durationSec = ep.durationSec
+                    )
+                }
+
+                val effSeason = seasonNumber ?: stream.seasonNumber
+                val effEpisode = episodeNumber ?: stream.episodeNumber
                 val dmQuery = FfiDanmakuMatchQuery(
                     title = stream.title,
-                    seasonNumber = seasonNumber,
-                    episodeNumber = episodeNumber,
+                    seasonNumber = effSeason,
+                    episodeNumber = effEpisode,
                     fileName = stream.fileName,
                     fileSize = stream.fileSize
                 )
@@ -481,6 +663,11 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                             introStartSec = stream.introStartSec,
                             introEndSec = stream.introEndSec,
                             creditsStartSec = stream.creditsStartSec,
+                            videoFps = stream.videoFps,
+                            videoDynamicRange = stream.videoDynamicRange,
+                            seriesKey = stream.seriesId,
+                            currentEpisodeId = stream.itemId,
+                            episodeQueue = queue,
                             danmakuQuery = dmQuery,
                             httpHeaders = headers,
                             origin = PlaybackOrigin.EmbyServer(stream)
@@ -493,43 +680,85 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
         }
     }
 
-    fun launchExternalPlayback(group: FfiExternalMediaGroup, episode: FfiExternalEpisode?) {
+    fun launchExternalPlayback(
+        group: FfiExternalMediaGroup,
+        episode: FfiExternalEpisode?,
+        resumePosition: Boolean = true
+    ) {
         val rt = runtime ?: return
-        try {
-            val resolved = rt.resolveExternalPlaybackStream(group.id, episode?.id, true)
-            val uri = if (resolved.localRelayOrFileUrl.startsWith("http://") ||
-                resolved.localRelayOrFileUrl.startsWith("https://")
-            ) {
-                resolved.localRelayOrFileUrl
-            } else {
-                File(resolved.localRelayOrFileUrl).toURI().toString()
-            }
-            val dmQuery = FfiDanmakuMatchQuery(
-                title = group.title,
-                seasonNumber = episode?.seasonNumber,
-                episodeNumber = episode?.episodeNumber,
-                fileName = episode?.fileName,
-                fileSize = episode?.fileSize
-            )
-            _uiState.update {
-                it.copy(
-                    activePlayback = AndroidPlaybackTicket(
-                        title = resolved.title,
-                        subtitle = resolved.subtitle,
-                        posterUrl = resolved.posterUrl,
-                        playbackUri = uri,
-                        startPositionSec = resolved.startPositionSec,
-                        durationSec = resolved.durationSec,
-                        introStartSec = null,
-                        introEndSec = null,
-                        creditsStartSec = null,
-                        danmakuQuery = dmQuery,
-                        origin = PlaybackOrigin.ExternalWebDav(resolved)
-                    )
+        viewModelScope.launch {
+            try {
+                val resolved = withContext(Dispatchers.IO) {
+                    rt.resolveExternalPlaybackAsync(group.id, episode?.id, resumePosition)
+                }
+                val uri = if (resolved.localRelayOrFileUrl.startsWith("http://") ||
+                    resolved.localRelayOrFileUrl.startsWith("https://")
+                ) {
+                    resolved.localRelayOrFileUrl
+                } else {
+                    File(resolved.localRelayOrFileUrl).toURI().toString()
+                }
+                val targetEp = episode ?: group.episodes.firstOrNull { it.id == resolved.episodeId }
+                val dmQuery = FfiDanmakuMatchQuery(
+                    title = group.title,
+                    seasonNumber = targetEp?.seasonNumber,
+                    episodeNumber = targetEp?.episodeNumber,
+                    fileName = resolved.fileName,
+                    fileSize = resolved.fileSize
                 )
+                val queue = if (group.mediaType == "tv") {
+                    group.episodes.map { ep ->
+                        AndroidQueueEpisode(
+                            id = ep.id,
+                            title = ep.title,
+                            seasonNumber = ep.seasonNumber,
+                            episodeNumber = ep.episodeNumber,
+                            durationSec = ep.durationSec,
+                            externalEpisode = ep
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+
+                var introStart: Double? = null
+                var introEnd: Double? = null
+                var creditsStart: Double? = null
+                if (group.mediaType == "tv") {
+                    rt.getSeriesSkipRule(group.id)?.let { rule ->
+                        if (rule.introSkipSec > 0u) {
+                            introStart = 0.0
+                            introEnd = rule.introSkipSec.toDouble()
+                        }
+                        if (rule.outroSkipSec > 0u && resolved.durationSec > rule.outroSkipSec.toDouble() + 30.0) {
+                            creditsStart = resolved.durationSec - rule.outroSkipSec.toDouble()
+                        }
+                    }
+                }
+
+                _uiState.update {
+                    it.copy(
+                        activePlayback = AndroidPlaybackTicket(
+                            title = resolved.title,
+                            subtitle = resolved.subtitle,
+                            posterUrl = resolved.posterUrl,
+                            playbackUri = uri,
+                            startPositionSec = resolved.startPositionSec,
+                            durationSec = resolved.durationSec,
+                            introStartSec = introStart,
+                            introEndSec = introEnd,
+                            creditsStartSec = creditsStart,
+                            seriesKey = if (group.mediaType == "tv") group.id else null,
+                            currentEpisodeId = resolved.episodeId,
+                            episodeQueue = queue,
+                            danmakuQuery = dmQuery,
+                            origin = PlaybackOrigin.ExternalSource(group, resolved)
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                showToast("启动外部片源失败：${e.message}", isError = true)
             }
-        } catch (e: Exception) {
-            showToast("启动外部片源失败：${e.message}", isError = true)
         }
     }
 
@@ -573,14 +802,21 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
         }
     }
 
-    fun addWebDavSource(name: String, endpoint: String, username: String, password: String) {
+    fun addExternalSource(
+        name: String,
+        kind: String,
+        endpoint: String,
+        username: String,
+        password: String
+    ) {
         val rt = runtime ?: return
         viewModelScope.launch {
             try {
                 val next = withContext(Dispatchers.IO) {
-                    rt.addWebdavSource(
-                        FfiWebDavSourceInput(
+                    rt.addExternalSource(
+                        FfiExternalSourceInput(
                             name = name,
+                            kind = kind,
                             endpoint = endpoint,
                             username = username.ifBlank { null },
                             password = password.ifBlank { null }
@@ -588,10 +824,21 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                     )
                 }
                 _uiState.update { it.copy(externalState = next) }
-                showToast("WebDAV 扫描完成")
+                showToast("存储源扫描完成（共 ${next.groups.size} 部影视）")
             } catch (e: Exception) {
-                showToast("挂载 WebDAV 失败：${e.message}", isError = true)
+                showToast("挂载存储源失败：${e.message}", isError = true)
             }
+        }
+    }
+
+    fun applyManualTmdbMatch(groupId: String, candidate: FfiTmdbCandidate) {
+        val rt = runtime ?: return
+        try {
+            val next = rt.applyManualTmdbMatch(groupId, candidate)
+            _uiState.update { it.copy(externalState = next) }
+            showToast("已更新 TMDB 元数据：${candidate.title}")
+        } catch (e: Exception) {
+            showToast("绑定元数据失败：${e.message}", isError = true)
         }
     }
 
@@ -626,6 +873,7 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
     fun syncPush(input: FfiSyncConfigInput) {
         val rt = runtime ?: return
         rt.configureCloudSync(input)
+        refreshLocalSnapshots()
         viewModelScope.launch {
             try {
                 val res = withContext(Dispatchers.IO) { rt.cloudSyncPush() }
@@ -654,6 +902,7 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
     fun reportPlaybackProgress(
         ticket: AndroidPlaybackTicket,
         positionSec: Double,
+        durationSec: Double = ticket.durationSec,
         paused: Boolean,
         stopped: Boolean
     ) {
@@ -677,10 +926,14 @@ class LuminaViewModel(appContext: Context) : ViewModel() {
                     } catch (_: Exception) {
                     }
                 }
-                is PlaybackOrigin.ExternalWebDav -> {
+                is PlaybackOrigin.ExternalSource -> {
                     val ext = origin.stream
-                    val dur = if (ticket.durationSec > 0.0) ticket.durationSec else positionSec
-                    rt.reportExternalWatchProgress(ext.groupId, ext.episodeId, positionSec, dur)
+                    val dur = if (durationSec > 1.0) durationSec else positionSec
+                    if (stopped) {
+                        rt.reportExternalPlaybackStopped(ext.groupId, ext.episodeId, positionSec, dur)
+                    } else {
+                        rt.reportExternalWatchProgress(ext.groupId, ext.episodeId, positionSec, dur)
+                    }
                 }
                 is PlaybackOrigin.LiveTv -> Unit
             }

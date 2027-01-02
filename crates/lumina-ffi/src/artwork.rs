@@ -5,7 +5,9 @@ use lumina_core::media_ext::{
 };
 use lumina_core::proxy::ProxyManager;
 use lumina_core::storage::StorageManager;
+use lumina_core::trickplay::TrickplayService;
 use md5::{Digest, Md5};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,6 +34,7 @@ impl ArtworkRelayServer {
         storage: Arc<StorageManager>,
         proxy: Arc<ProxyManager>,
         emby: Arc<EmbyClient>,
+        trickplay: Arc<TrickplayService>,
     ) -> Self {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
             .expect("Failed to bind 127.0.0.1 mobile/TV artwork relay");
@@ -53,6 +56,7 @@ impl ArtworkRelayServer {
                 let storage_cl = storage.clone();
                 let proxy_cl = proxy.clone();
                 let emby_cl = emby.clone();
+                let trickplay_cl = trickplay.clone();
                 let sem_cl = sem.clone();
                 tokio::spawn(async move {
                     let _ = handle_artwork_connection(
@@ -61,6 +65,7 @@ impl ArtworkRelayServer {
                         &storage_cl,
                         &proxy_cl,
                         &emby_cl,
+                        &trickplay_cl,
                         &sem_cl,
                     )
                     .await;
@@ -130,12 +135,40 @@ pub fn rewrite_artwork_url(port: u16, token: &str, raw_url: &str) -> Option<Stri
     None
 }
 
+pub fn build_bif_frame_url(port: u16, token: &str, cache_key: &str, frame_idx: usize) -> String {
+    format!("http://127.0.0.1:{port}/__art_{token}/__bif/{cache_key}/{frame_idx}.jpg")
+}
+
+pub fn build_jellyfin_tile_url(
+    port: u16,
+    token: &str,
+    server_id: &str,
+    item_id: &str,
+    media_source_id: &str,
+    width: u32,
+    tile_idx: u32,
+) -> String {
+    format!(
+        "http://127.0.0.1:{port}/__art_{token}/__jftile/{server_id}/{item_id}/{media_source_id}/{width}/{tile_idx}.jpg"
+    )
+}
+
+pub fn build_cached_subtitle_url(port: u16, token: &str, file_name: &str) -> String {
+    let encoded = URL_SAFE_NO_PAD.encode(file_name.as_bytes());
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("srt");
+    format!("http://127.0.0.1:{port}/__art_{token}/__sub/{encoded}/sub.{ext}")
+}
+
 async fn handle_artwork_connection(
     sock: &mut TcpStream,
     expected_token: &str,
     storage: &StorageManager,
     proxy: &ProxyManager,
     emby: &EmbyClient,
+    trickplay: &TrickplayService,
     sem: &Semaphore,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 4096];
@@ -249,6 +282,86 @@ async fn handle_artwork_connection(
                 let _ = tokio::fs::write(&cache_file, &bytes).await;
                 write_image_payload(sock, &bytes, mime, head_only).await;
                 return Ok(());
+            }
+        }
+        write_empty_status(sock, 404, "Not Found").await;
+        return Ok(());
+    }
+
+    // Route 1b: Roku .bif Trickplay frame -> /__bif/{cache_key}/{frame_idx}.jpg
+    if segs[0] == "__bif" && segs.len() >= 3 {
+        let cache_key = segs[1];
+        let idx_raw = segs[2].trim_end_matches(".jpg");
+        if let Ok(frame_idx) = idx_raw.parse::<usize>() {
+            if let Some(bytes) = trickplay.get_bif_frame_jpeg(cache_key, frame_idx).await {
+                write_image_payload(sock, &bytes, "image/jpeg", head_only).await;
+                return Ok(());
+            }
+        }
+        write_empty_status(sock, 404, "Not Found").await;
+        return Ok(());
+    }
+
+    // Route 1c: Jellyfin Trickplay tile grid sprite -> /__jftile/{server_id}/{item_id}/{media_source_id}/{width}/{tile_idx}.jpg
+    if segs[0] == "__jftile" && segs.len() >= 6 {
+        let server_id = segs[1];
+        let item_id = segs[2];
+        let media_source_id = segs[3];
+        let width = segs[4].parse::<u32>().unwrap_or(320);
+        let tile_idx = segs[5].trim_end_matches(".jpg").parse::<u32>().unwrap_or(0);
+        if let Some(server) = storage.get_server(server_id) {
+            let _permit = sem.acquire().await;
+            let device_id = storage.device_id();
+            if let Some(bytes) = trickplay
+                .fetch_jellyfin_tile_jpeg(
+                    &server,
+                    &device_id,
+                    item_id,
+                    media_source_id,
+                    width,
+                    tile_idx,
+                )
+                .await
+            {
+                write_image_payload(sock, &bytes, "image/jpeg", head_only).await;
+                return Ok(());
+            }
+        }
+        write_empty_status(sock, 404, "Not Found").await;
+        return Ok(());
+    }
+
+    // Route 1d: Cached external/online subtitle file strictly inside `storage.sub_cache_dir` -> /__sub/{b64_filename}/sub.{ext}
+    if segs[0] == "__sub" && segs.len() >= 2 {
+        if let Ok(raw_name_bytes) = URL_SAFE_NO_PAD.decode(segs[1]) {
+            if let Ok(raw_name) = String::from_utf8(raw_name_bytes) {
+                let clean_file_name = Path::new(&raw_name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if !clean_file_name.is_empty() && !clean_file_name.contains("..") {
+                    let sub_path = storage.sub_cache_dir.join(clean_file_name);
+                    if let (Ok(canon_dir), Ok(canon_file)) = (
+                        std::fs::canonicalize(&storage.sub_cache_dir),
+                        std::fs::canonicalize(&sub_path),
+                    ) {
+                        if canon_file.starts_with(&canon_dir) {
+                            if let Ok(bytes) = tokio::fs::read(&canon_file).await {
+                                let mime = if clean_file_name.ends_with(".vtt") {
+                                    "text/vtt; charset=utf-8"
+                                } else if clean_file_name.ends_with(".ass")
+                                    || clean_file_name.ends_with(".ssa")
+                                {
+                                    "text/x-ssa; charset=utf-8"
+                                } else {
+                                    "application/x-subrip; charset=utf-8"
+                                };
+                                write_image_payload(sock, &bytes, mime, head_only).await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
             }
         }
         write_empty_status(sock, 404, "Not Found").await;

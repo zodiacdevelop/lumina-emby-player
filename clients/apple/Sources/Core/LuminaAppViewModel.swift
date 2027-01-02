@@ -1,10 +1,23 @@
 import Foundation
 import SwiftUI
 
+struct PlaybackQueueEpisode: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let seasonNumber: UInt32
+    let episodeNumber: UInt32
+    let durationSec: Double
+    let externalEpisode: FfiExternalEpisode?
+
+    static func == (lhs: PlaybackQueueEpisode, rhs: PlaybackQueueEpisode) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
 struct ActivePlaybackTicket: Identifiable {
     enum SourceKind {
         case embyServer(FfiPlaybackStream)
-        case externalWebDav(FfiExternalPlaybackStream)
+        case externalSource(group: FfiExternalMediaGroup, stream: FfiExternalPlaybackStream)
         case liveTv(channelName: String, groupName: String, streamUrl: String, backupUrls: [String])
     }
 
@@ -18,6 +31,12 @@ struct ActivePlaybackTicket: Identifiable {
     let introStartSec: Double?
     let introEndSec: Double?
     let creditsStartSec: Double?
+    let prefersMpvEngine: Bool
+    let videoFps: Double?
+    let videoDynamicRange: String
+    let seriesKey: String?
+    let currentEpisodeId: String?
+    let episodeQueue: [PlaybackQueueEpisode]
     let danmakuQuery: FfiDanmakuMatchQuery?
     let httpHeaders: [String: String]
     let sourceKind: SourceKind
@@ -37,13 +56,40 @@ final class LuminaAppViewModel: ObservableObject {
 
     @Published var selectedLibraryId: String?
     @Published var libraryItems: [FfiMediaCard] = []
+    @Published var libraryGenres: [String] = []
     @Published var libraryTotalCount: UInt32 = 0
     @Published var libraryHasMore = false
     @Published var isLoadingLibrary = false
     @Published var isLoadingMoreLibrary = false
+
+    // Multi-dimensional library filters & A-Z index
+    @Published var filterGenre: String?
+    @Published var filterYears: String?
+    @Published var filterResolution: String?
+    @Published var filterVideoRange: String?
+    @Published var filterNameStartsWith: String?
+    @Published var filterFavoritesOnly = false
+    @Published var filterUnplayedOnly = false
+    @Published var librarySortBy = "DateCreated,SortName"
+    @Published var librarySortOrder = "Descending"
     private var libraryNextStartIndex: UInt32 = 0
-    private var currentLibraryGenre: String?
-    private var currentLibraryFavoritesOnly = false
+
+    @Published var playerPrefs = FfiPlayerPreferences(
+        uiLanguage: "zh-CN",
+        applePlayerEngine: "auto",
+        autoFrameRateMatch: true,
+        skipIntroMode: "button",
+        holdSpeedMultiplier: 2.5,
+        traktEnabled: false,
+        traktClientId: nil,
+        hasTraktToken: false,
+        bangumiEnabled: false,
+        hasBangumiToken: false,
+        hasOpensubtitlesKey: false,
+        hasAssrtToken: false,
+        autoSyncOnStartup: false,
+        autoPushOnChange: false
+    )
 
     @Published var contentFilter = FfiContentFilterState(
         enabled: false,
@@ -106,12 +152,25 @@ final class LuminaAppViewModel: ObservableObject {
                 }
             }
             refreshLocalSnapshots()
-            if let sid = activeServerId {
-                Task { await loadHomeDashboard(serverId: sid) }
+            Task {
+                await self.bootstrapStartupTasks()
             }
         } catch {
             self.runtime = nil
             self.errorMessage = "初始化 Lumina Rust 核心失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func bootstrapStartupTasks() async {
+        if let sid = activeServerId {
+            await loadHomeDashboard(serverId: sid)
+        }
+        if let rt = runtime, let syncOut = await rt.maybeAutoSyncOnStartup() {
+            refreshLocalSnapshots()
+            if let sid = activeServerId {
+                await loadHomeDashboard(serverId: sid)
+            }
+            bannerMessage = syncOut.message
         }
     }
 
@@ -124,6 +183,13 @@ final class LuminaAppViewModel: ObservableObject {
         liveTvState = rt.getIptvState()
         downloads = rt.listDownloads()
         contentFilter = rt.getContentFilterState()
+        playerPrefs = rt.getPlayerPreferences()
+    }
+
+    func savePlayerPreferences(_ update: FfiPlayerPreferencesUpdate) {
+        guard let rt = runtime else { return }
+        playerPrefs = rt.updatePlayerPreferences(update: update)
+        bannerMessage = "播放与追剧偏好设置已保存"
     }
 
     func loginServer(
@@ -175,6 +241,7 @@ final class LuminaAppViewModel: ObservableObject {
         } else {
             dashboard = nil
             libraryItems = []
+            libraryGenres = []
             libraryTotalCount = 0
             libraryHasMore = false
             libraryNextStartIndex = 0
@@ -229,9 +296,11 @@ final class LuminaAppViewModel: ObservableObject {
                 selectedLibraryId = data.libraries.first?.id
             }
             if let libId = selectedLibraryId {
-                await loadLibraryItems(libraryId: libId, favoritesOnly: currentLibraryFavoritesOnly)
+                await loadLibraryGenres(libraryId: libId)
+                await loadLibraryItems(libraryId: libId)
             } else {
                 libraryItems = []
+                libraryGenres = []
                 libraryTotalCount = 0
                 libraryHasMore = false
                 libraryNextStartIndex = 0
@@ -241,13 +310,34 @@ final class LuminaAppViewModel: ObservableObject {
         }
     }
 
-    func loadLibraryItems(libraryId: String?, genre: String? = nil, favoritesOnly: Bool = false) async {
+    func loadLibraryGenres(libraryId: String?) async {
         guard let rt = runtime, let sid = activeServerId else { return }
+        libraryGenres = (try? await rt.fetchLibraryGenres(serverId: sid, parentId: libraryId)) ?? []
+    }
+
+    func resetLibraryFilters() async {
+        filterGenre = nil
+        filterYears = nil
+        filterResolution = nil
+        filterVideoRange = nil
+        filterNameStartsWith = nil
+        filterUnplayedOnly = false
+        await loadLibraryItems(libraryId: selectedLibraryId)
+    }
+
+    func loadLibraryItems(libraryId: String?) async {
+        guard let rt = runtime, let sid = activeServerId else { return }
+        let switchedLib = selectedLibraryId != libraryId
+        selectedLibraryId = libraryId
+        if switchedLib {
+            Task { await loadLibraryGenres(libraryId: libraryId) }
+        }
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
-        selectedLibraryId = libraryId
-        currentLibraryGenre = genre
-        currentLibraryFavoritesOnly = favoritesOnly
+
+        let effectiveSortBy = filterNameStartsWith != nil ? "SortName" : librarySortBy
+        let effectiveSortOrder = filterNameStartsWith != nil ? "Ascending" : librarySortOrder
+
         do {
             let paged = try await rt.queryLibraryItems(
                 query: FfiLibraryQuery(
@@ -255,11 +345,15 @@ final class LuminaAppViewModel: ObservableObject {
                     parentId: libraryId,
                     includeItemTypes: "Movie,Series",
                     searchTerm: nil,
-                    genre: genre,
-                    isFavorite: favoritesOnly ? true : nil,
-                    isPlayed: nil,
-                    sortBy: "DateCreated,SortName",
-                    sortOrder: "Descending",
+                    genre: filterGenre,
+                    years: filterYears,
+                    nameStartsWith: filterNameStartsWith,
+                    resolution: filterResolution,
+                    videoRange: filterVideoRange,
+                    isFavorite: filterFavoritesOnly ? true : nil,
+                    isPlayed: filterUnplayedOnly ? false : nil,
+                    sortBy: effectiveSortBy,
+                    sortOrder: effectiveSortOrder,
                     startIndex: 0,
                     limit: 120
                 )
@@ -283,6 +377,9 @@ final class LuminaAppViewModel: ObservableObject {
 
         isLoadingMoreLibrary = true
         defer { isLoadingMoreLibrary = false }
+        let effectiveSortBy = filterNameStartsWith != nil ? "SortName" : librarySortBy
+        let effectiveSortOrder = filterNameStartsWith != nil ? "Ascending" : librarySortOrder
+
         do {
             let paged = try await rt.queryLibraryItems(
                 query: FfiLibraryQuery(
@@ -290,11 +387,15 @@ final class LuminaAppViewModel: ObservableObject {
                     parentId: selectedLibraryId,
                     includeItemTypes: "Movie,Series",
                     searchTerm: nil,
-                    genre: currentLibraryGenre,
-                    isFavorite: currentLibraryFavoritesOnly ? true : nil,
-                    isPlayed: nil,
-                    sortBy: "DateCreated,SortName",
-                    sortOrder: "Descending",
+                    genre: filterGenre,
+                    years: filterYears,
+                    nameStartsWith: filterNameStartsWith,
+                    resolution: filterResolution,
+                    videoRange: filterVideoRange,
+                    isFavorite: filterFavoritesOnly ? true : nil,
+                    isPlayed: filterUnplayedOnly ? false : nil,
+                    sortBy: effectiveSortBy,
+                    sortOrder: effectiveSortOrder,
                     startIndex: libraryNextStartIndex,
                     limit: 120
                 )
@@ -334,16 +435,32 @@ final class LuminaAppViewModel: ObservableObject {
         mediaSourceId: String? = nil,
         resumePosition: Bool = true,
         seasonNumber: UInt32? = nil,
-        episodeNumber: UInt32? = nil
+        episodeNumber: UInt32? = nil,
+        preloadedEpisodes: [FfiMediaCard] = []
     ) async {
         guard let rt = runtime else { return }
         do {
-            let stream = try await rt.resolveAvplayerPlaybackStream(
-                serverId: serverId,
-                itemId: itemId,
-                mediaSourceId: mediaSourceId,
-                resumePosition: resumePosition
-            )
+            let enginePref = playerPrefs.applePlayerEngine
+            let mpvAvailable = ApplePlaybackEngineKind.isMpvCompiledIn
+            let forceAvPlayerOnly = (enginePref == "avplayer") || !mpvAvailable
+
+            let stream: FfiPlaybackStream
+            if forceAvPlayerOnly {
+                stream = try await rt.resolveAvplayerPlaybackStream(
+                    serverId: serverId,
+                    itemId: itemId,
+                    mediaSourceId: mediaSourceId,
+                    resumePosition: resumePosition
+                )
+            } else {
+                stream = try await rt.resolvePlaybackStream(
+                    serverId: serverId,
+                    itemId: itemId,
+                    mediaSourceId: mediaSourceId,
+                    resumePosition: resumePosition
+                )
+            }
+
             let playURL: URL
             if let localPath = stream.offlineLocalPath, FileManager.default.fileExists(atPath: localPath) {
                 playURL = URL(fileURLWithPath: localPath)
@@ -357,10 +474,44 @@ final class LuminaAppViewModel: ObservableObject {
                 )
             }
 
+            let ext = stream.containerExt.lowercased()
+            let isNativeAvContainer = ["mp4", "m4v", "mov", "m3u8"].contains(ext)
+            let prefersMpv: Bool
+            if !mpvAvailable || enginePref == "avplayer" {
+                prefersMpv = false
+            } else if enginePref == "mpv" {
+                prefersMpv = true
+            } else {
+                prefersMpv = !isNativeAvContainer || stream.hasStyledOrGraphicalSubs
+            }
+
+            var queueCards = preloadedEpisodes
+            if queueCards.isEmpty, let seriesId = stream.seriesId {
+                if let bundle = try? await rt.fetchSeasonsAndEpisodes(
+                    serverId: serverId,
+                    seriesId: seriesId,
+                    seasonId: stream.seasonId
+                ) {
+                    queueCards = bundle.episodes
+                }
+            }
+            let queue: [PlaybackQueueEpisode] = queueCards.map { ep in
+                PlaybackQueueEpisode(
+                    id: ep.id,
+                    title: ep.name,
+                    seasonNumber: ep.seasonNumber ?? stream.seasonNumber ?? 1,
+                    episodeNumber: ep.episodeNumber ?? 1,
+                    durationSec: ep.durationSec,
+                    externalEpisode: nil
+                )
+            }
+
+            let effSeason = seasonNumber ?? stream.seasonNumber
+            let effEpisode = episodeNumber ?? stream.episodeNumber
             let dmQuery = FfiDanmakuMatchQuery(
                 title: stream.title,
-                seasonNumber: seasonNumber,
-                episodeNumber: episodeNumber,
+                seasonNumber: effSeason,
+                episodeNumber: effEpisode,
                 fileName: stream.fileName,
                 fileSize: stream.fileSize
             )
@@ -381,6 +532,12 @@ final class LuminaAppViewModel: ObservableObject {
                 introStartSec: stream.introStartSec,
                 introEndSec: stream.introEndSec,
                 creditsStartSec: stream.creditsStartSec,
+                prefersMpvEngine: prefersMpv,
+                videoFps: stream.videoFps,
+                videoDynamicRange: stream.videoDynamicRange,
+                seriesKey: stream.seriesId,
+                currentEpisodeId: stream.itemId,
+                episodeQueue: queue,
                 danmakuQuery: dmQuery,
                 httpHeaders: headers,
                 sourceKind: .embyServer(stream)
@@ -390,10 +547,14 @@ final class LuminaAppViewModel: ObservableObject {
         }
     }
 
-    func launchExternalPlayback(group: FfiExternalMediaGroup, episode: FfiExternalEpisode?, resume: Bool = true) {
+    func launchExternalPlayback(
+        group: FfiExternalMediaGroup,
+        episode: FfiExternalEpisode?,
+        resume: Bool = true
+    ) async {
         guard let rt = runtime else { return }
         do {
-            let resolved = try rt.resolveExternalPlaybackStream(
+            let resolved = try await rt.resolveExternalPlaybackAsync(
                 groupId: group.id,
                 episodeId: episode?.id,
                 resumePosition: resume
@@ -405,13 +566,48 @@ final class LuminaAppViewModel: ObservableObject {
             } else {
                 url = URL(fileURLWithPath: resolved.localRelayOrFileUrl)
             }
+
+            let ext = resolved.containerExt.lowercased()
+            let isNativeAvContainer = ["mp4", "m4v", "mov", "m3u8"].contains(ext)
+            let enginePref = playerPrefs.applePlayerEngine
+            let mpvAvailable = ApplePlaybackEngineKind.isMpvCompiledIn
+            let prefersMpv = mpvAvailable && (enginePref == "mpv" || (enginePref == "auto" && !isNativeAvContainer))
+
+            let queue: [PlaybackQueueEpisode] = group.mediaType == "tv"
+                ? group.episodes.map { ep in
+                    PlaybackQueueEpisode(
+                        id: ep.id,
+                        title: ep.title,
+                        seasonNumber: ep.seasonNumber,
+                        episodeNumber: ep.episodeNumber,
+                        durationSec: ep.durationSec,
+                        externalEpisode: ep
+                    )
+                }
+                : []
+
+            let targetEp = episode ?? group.episodes.first { $0.id == resolved.episodeId }
             let dmQuery = FfiDanmakuMatchQuery(
                 title: group.title,
-                seasonNumber: episode?.seasonNumber,
-                episodeNumber: episode?.episodeNumber,
-                fileName: episode?.fileName,
-                fileSize: episode?.fileSize
+                seasonNumber: targetEp?.seasonNumber,
+                episodeNumber: targetEp?.episodeNumber,
+                fileName: resolved.fileName,
+                fileSize: resolved.fileSize
             )
+
+            var introStart: Double?
+            var introEnd: Double?
+            var creditsStart: Double?
+            if group.mediaType == "tv", let rule = rt.getSeriesSkipRule(seriesKey: group.id) {
+                if rule.introSkipSec > 0 {
+                    introStart = 0
+                    introEnd = Double(rule.introSkipSec)
+                }
+                if rule.outroSkipSec > 0 && resolved.durationSec > Double(rule.outroSkipSec) + 30 {
+                    creditsStart = resolved.durationSec - Double(rule.outroSkipSec)
+                }
+            }
+
             activePlayback = ActivePlaybackTicket(
                 title: resolved.title,
                 subtitle: resolved.subtitle,
@@ -419,12 +615,20 @@ final class LuminaAppViewModel: ObservableObject {
                 playbackUrl: url,
                 startPositionSec: resolved.startPositionSec,
                 durationSec: resolved.durationSec,
-                introStartSec: nil,
-                introEndSec: nil,
-                creditsStartSec: nil,
+                introStartSec: introStart,
+                introEndSec: introEnd,
+                creditsStartSec: creditsStart,
+                prefersMpvEngine: prefersMpv,
+                videoFps: nil,
+                videoDynamicRange: group.badges.contains("Dolby Vision")
+                    ? "dovi"
+                    : (group.badges.contains("HDR10") ? "hdr10" : "sdr"),
+                seriesKey: group.mediaType == "tv" ? group.id : nil,
+                currentEpisodeId: resolved.episodeId,
+                episodeQueue: queue,
                 danmakuQuery: dmQuery,
                 httpHeaders: [:],
-                sourceKind: .externalWebDav(resolved)
+                sourceKind: .externalSource(group: group, stream: resolved)
             )
         } catch {
             errorMessage = "启动外部片源失败：\(describeError(error))"
@@ -453,6 +657,12 @@ final class LuminaAppViewModel: ObservableObject {
             introStartSec: nil,
             introEndSec: nil,
             creditsStartSec: nil,
+            prefersMpvEngine: false,
+            videoFps: nil,
+            videoDynamicRange: "sdr",
+            seriesKey: nil,
+            currentEpisodeId: nil,
+            episodeQueue: [],
             danmakuQuery: nil,
             httpHeaders: headers,
             sourceKind: .liveTv(
@@ -479,20 +689,27 @@ final class LuminaAppViewModel: ObservableObject {
         }
     }
 
-    func addWebDavSource(name: String, endpoint: String, username: String, password: String) async {
+    func addExternalStorageSource(
+        name: String,
+        kind: String,
+        endpoint: String,
+        username: String,
+        password: String
+    ) async {
         guard let rt = runtime else { return }
         do {
-            externalState = try await rt.addWebdavSource(
-                input: FfiWebDavSourceInput(
+            externalState = try await rt.addExternalSource(
+                input: FfiExternalSourceInput(
                     name: name,
+                    kind: kind,
                     endpoint: endpoint,
                     username: username.isEmpty ? nil : username,
                     password: password.isEmpty ? nil : password
                 )
             )
-            bannerMessage = "WebDAV 挂载扫描完成"
+            bannerMessage = "存储源挂载扫描完成（共 \(externalState.groups.count) 部影视）"
         } catch {
-            errorMessage = "挂载 WebDAV 失败：\(describeError(error))"
+            errorMessage = "挂载存储源失败：\(describeError(error))"
         }
     }
 

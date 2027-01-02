@@ -1,6 +1,7 @@
 package com.lumina.player.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,9 +15,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -43,9 +46,12 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.lumina.player.core.LuminaViewModel
 import com.lumina.player.core.SelectedDetailRoute
+import com.lumina.player.core.SelectedPersonRoute
+import com.lumina.player.player.AndroidSeriesSkipRuleDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.lumina_ffi.FfiMediaCard
 import uniffi.lumina_ffi.FfiMediaDetail
 import uniffi.lumina_ffi.FfiSeasonsAndEpisodes
 
@@ -59,10 +65,12 @@ fun MediaDetailScreen(
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<FfiMediaDetail?>(null) }
     var seasonsBundle by remember { mutableStateOf<FfiSeasonsAndEpisodes?>(null) }
+    var collectionItems by remember { mutableStateOf<List<FfiMediaCard>>(emptyList()) }
     var selectedVersionId by remember { mutableStateOf<String?>(null) }
     var isFavorite by remember { mutableStateOf(false) }
     var isPlayed by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
+    var showSkipRuleDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(route.itemId) {
         val rt = vm.runtime ?: return@LaunchedEffect
@@ -78,6 +86,14 @@ fun MediaDetailScreen(
             if (det.card.itemType == "Series") {
                 seasonsBundle = withContext(Dispatchers.IO) {
                     rt.fetchSeasonsAndEpisodes(route.serverId, route.itemId, null)
+                }
+            } else if (det.card.itemType == "BoxSet") {
+                collectionItems = try {
+                    withContext(Dispatchers.IO) {
+                        rt.fetchCollectionItems(route.serverId, route.itemId)
+                    }
+                } catch (_: Exception) {
+                    emptyList()
                 }
             }
         } catch (e: Exception) {
@@ -176,7 +192,7 @@ fun MediaDetailScreen(
                     contentPadding = PaddingValues(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (card.itemType != "Series") {
+                    if (card.itemType != "Series" && card.itemType != "BoxSet") {
                         item {
                             Button(
                                 onClick = {
@@ -224,7 +240,7 @@ fun MediaDetailScreen(
                                 Text("离线缓存", color = Color.White)
                             }
                         }
-                    } else {
+                    } else if (card.itemType == "Series") {
                         val targetEp = seasonsBundle?.episodes?.let { eps ->
                             eps.firstOrNull { it.positionSec > 15.0 }
                                 ?: eps.firstOrNull { !it.isPlayed }
@@ -245,13 +261,19 @@ fun MediaDetailScreen(
                                             itemId = ep.id,
                                             resumePosition = true,
                                             seasonNumber = ep.seasonNumber,
-                                            episodeNumber = ep.episodeNumber
+                                            episodeNumber = ep.episodeNumber,
+                                            preloadedEpisodes = seasonsBundle?.episodes.orEmpty()
                                         )
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = LuminaAccent)
                                 ) {
                                     Text(ctaLabel, fontWeight = FontWeight.Bold)
                                 }
+                            }
+                        }
+                        item {
+                            OutlinedButton(onClick = { showSkipRuleDialog = true }) {
+                                Text("片头片尾规则", color = Color.White)
                             }
                         }
                     }
@@ -277,24 +299,26 @@ fun MediaDetailScreen(
                         }
                     }
 
-                    item {
-                        OutlinedButton(
-                            onClick = {
-                                val rt = vm.runtime ?: return@OutlinedButton
-                                val next = !isPlayed
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) {
-                                            rt.setItemPlayed(route.serverId, route.itemId, next)
+                    if (card.itemType != "BoxSet") {
+                        item {
+                            OutlinedButton(
+                                onClick = {
+                                    val rt = vm.runtime ?: return@OutlinedButton
+                                    val next = !isPlayed
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                rt.setItemPlayed(route.serverId, route.itemId, next)
+                                            }
+                                            isPlayed = next
+                                        } catch (e: Exception) {
+                                            vm.showToast(e.message ?: "状态更新失败", isError = true)
                                         }
-                                        isPlayed = next
-                                    } catch (e: Exception) {
-                                        vm.showToast(e.message ?: "状态更新失败", isError = true)
                                     }
                                 }
+                            ) {
+                                Text(if (isPlayed) "✓ 已看" else "标为已看", color = Color.White)
                             }
-                        ) {
-                            Text(if (isPlayed) "✓ 已看" else "标为已看", color = Color.White)
                         }
                     }
                 }
@@ -329,6 +353,32 @@ fun MediaDetailScreen(
                         color = Color.White.copy(alpha = 0.85f),
                         modifier = Modifier.padding(horizontal = 20.dp)
                     )
+                }
+            }
+
+            if (collectionItems.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = "合集包含影片 (${collectionItems.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 20.dp)
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            items(collectionItems, key = { it.id }) { colCard ->
+                                MediaPosterCardView(
+                                    card = colCard,
+                                    isTelevision = isTelevision,
+                                    onClick = { vm.openMediaDetail(colCard.serverId, colCard.id, colCard) }
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -387,7 +437,8 @@ fun MediaDetailScreen(
                                                 itemId = ep.id,
                                                 resumePosition = true,
                                                 seasonNumber = ep.seasonNumber,
-                                                episodeNumber = ep.episodeNumber
+                                                episodeNumber = ep.episodeNumber,
+                                                preloadedEpisodes = bundle.episodes
                                             )
                                         }
                                     )
@@ -403,7 +454,7 @@ fun MediaDetailScreen(
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "演职员",
+                            text = "演职员（点击查看作品集）",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
@@ -414,9 +465,25 @@ fun MediaDetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             items(cast) { p ->
+                                val pid = p.id
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.width(84.dp)
+                                    modifier = Modifier
+                                        .width(84.dp)
+                                        .let { mod ->
+                                            if (!pid.isNullOrBlank()) {
+                                                mod.clickable {
+                                                    vm.openPersonCredits(
+                                                        serverId = route.serverId,
+                                                        personId = pid,
+                                                        personName = p.name,
+                                                        photoUrl = p.photoUrl
+                                                    )
+                                                }
+                                            } else {
+                                                mod
+                                            }
+                                        }
                                 ) {
                                     AsyncImage(
                                         model = p.photoUrl,
@@ -474,6 +541,99 @@ fun MediaDetailScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if (showSkipRuleDialog) {
+        AndroidSeriesSkipRuleDialog(
+            seriesKey = route.itemId,
+            vm = vm,
+            onDismiss = { showSkipRuleDialog = false }
+        )
+    }
+}
+
+@Composable
+fun PersonCreditsScreen(
+    route: SelectedPersonRoute,
+    vm: LuminaViewModel,
+    isTelevision: Boolean,
+    onBack: () -> Unit
+) {
+    var items by remember { mutableStateOf<List<FfiMediaCard>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(route.personId) {
+        val rt = vm.runtime ?: return@LaunchedEffect
+        isLoading = true
+        items = try {
+            withContext(Dispatchers.IO) {
+                rt.fetchPersonCredits(route.serverId, route.personId)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            isLoading = false
+        }
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LuminaCanvasBg)
+            .padding(20.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            OutlinedButton(onClick = onBack) {
+                Text("← 返回", color = Color.White)
+            }
+            AsyncImage(
+                model = route.photoUrl,
+                contentDescription = route.personName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(LuminaSurface)
+            )
+            Column {
+                Text(
+                    text = route.personName,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                Text(
+                    text = "参演 / 执导作品 (${items.size})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.68f)
+                )
+            }
+        }
+
+        if (isLoading) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                CircularProgressIndicator(color = LuminaAccent)
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(if (isTelevision) 176.dp else 138.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(items, key = { it.id }) { card ->
+                    MediaPosterCardView(
+                        card = card,
+                        isTelevision = isTelevision,
+                        onClick = { vm.openMediaDetail(card.serverId, card.id, card) }
+                    )
                 }
             }
         }

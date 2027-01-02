@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowUpDown, Loader2 } from "lucide-react";
+import { ArrowUpDown, Loader2, RotateCcw } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../stores/useAppStore";
 import type { EmbyItemsEnvelope, EmbyMediaItem } from "../types/emby";
 import { MediaCard } from "../components/media/MediaCard";
+import { useI18n } from "../utils/i18n";
 
 interface LibraryPageProps {
   libraryId?: string;
@@ -13,6 +14,46 @@ interface LibraryPageProps {
 }
 
 const PAGE_SIZE = 60;
+const AZ_LETTERS = [
+  "#",
+  "A",
+  "B",
+  "C",
+  "D",
+  "E",
+  "F",
+  "G",
+  "H",
+  "I",
+  "J",
+  "K",
+  "L",
+  "M",
+  "N",
+  "O",
+  "P",
+  "Q",
+  "R",
+  "S",
+  "T",
+  "U",
+  "V",
+  "W",
+  "X",
+  "Y",
+  "Z",
+];
+
+const YEAR_OPTIONS: { label: string; value: string }[] = [
+  { label: "2026", value: "2026" },
+  { label: "2025", value: "2025" },
+  { label: "2024", value: "2024" },
+  { label: "2023", value: "2023" },
+  { label: "2020-2022", value: "2020,2021,2022" },
+  { label: "2010s", value: "2010,2011,2012,2013,2014,2015,2016,2017,2018,2019" },
+  { label: "2000s", value: "2000,2001,2002,2003,2004,2005,2006,2007,2008,2009" },
+  { label: "1990s", value: "1990,1991,1992,1993,1994,1995,1996,1997,1998,1999" },
+];
 
 interface CachedLibrarySnapshot {
   items: EmbyMediaItem[];
@@ -43,6 +84,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       playMedia: s.playMedia,
     }))
   );
+  const { t } = useI18n();
 
   const [sortBy, setSortBy] = useState("DateCreated,SortName");
   const [sortOrder, setSortOrder] = useState<"Descending" | "Ascending">(
@@ -52,10 +94,44 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [watchedFilter, setWatchedFilter] = useState<
     "all" | "unplayed" | "played"
   >("all");
+  const [genres, setGenres] = useState<string[]>([]);
+  const [selectedGenre, setSelectedGenre] = useState<string>("");
+  const [selectedYears, setSelectedYears] = useState<string>("");
+  const [selectedRes, setSelectedRes] = useState<string>("");
+  const [selectedRange, setSelectedRange] = useState<string>("");
+  const [activeLetter, setActiveLetter] = useState<string>("");
+
+  const hasExtraFilters =
+    Boolean(selectedGenre) ||
+    Boolean(selectedYears) ||
+    Boolean(selectedRes) ||
+    Boolean(selectedRange) ||
+    Boolean(activeLetter);
+
+  useEffect(() => {
+    if (!activeServerId) {
+      setGenres([]);
+      return;
+    }
+    let cancelled = false;
+    void invoke<string[]>("fetch_library_genres", {
+      serverId: activeServerId,
+      parentId: libraryId ?? null,
+    })
+      .then((list) => {
+        if (!cancelled) setGenres(list);
+      })
+      .catch(() => {
+        if (!cancelled) setGenres([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeServerId, libraryId, filterRevision]);
 
   const cacheKey = `${activeServerId ?? ""}:${
     favoritesOnly ? "fav" : libraryId ?? "all"
-  }:${itemTypes}:${watchedFilter}:${sortBy}:${sortOrder}:${filterRevision}`;
+  }:${itemTypes}:${watchedFilter}:${selectedGenre}:${selectedYears}:${selectedRes}:${selectedRange}:${activeLetter}:${sortBy}:${sortOrder}:${filterRevision}`;
 
   useEffect(() => {
     if (filterRevision > 0) {
@@ -99,8 +175,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           params: {
             parentId: libraryId ?? null,
             includeItemTypes: itemTypes,
-            sortBy,
-            sortOrder,
+            sortBy: activeLetter ? "SortName" : sortBy,
+            sortOrder: activeLetter ? "Ascending" : sortOrder,
             isFavorite: favoritesOnly ? true : null,
             isPlayed:
               watchedFilter === "played"
@@ -108,6 +184,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                 : watchedFilter === "unplayed"
                 ? false
                 : null,
+            genre: selectedGenre || null,
+            years: selectedYears || null,
+            resolution: selectedRes || null,
+            videoRange: selectedRange || null,
+            nameStartsWith: activeLetter || null,
             startIndex,
             limit: PAGE_SIZE,
           },
@@ -154,6 +235,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       sortOrder,
       favoritesOnly,
       watchedFilter,
+      selectedGenre,
+      selectedYears,
+      selectedRes,
+      selectedRange,
+      activeLetter,
       cacheKey,
     ]
   );
@@ -217,12 +303,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   if (!activeServerId) return null;
 
   return (
-    <div ref={rootRef} className="px-8 pt-14 pb-12">
-      {/* Clean Header & Compact Controls */}
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+    <div ref={rootRef} className="relative px-8 pr-11 pt-14 pb-12">
+      {/* Header & Primary Controls */}
+      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-baseline gap-2.5">
           <h1 className="text-xl font-bold tracking-tight text-white">
-            {libraryName.replace("我的收藏", "收藏")}
+            {favoritesOnly ? t("nav.favorites") : libraryName}
           </h1>
           {totalCount > 0 && (
             <span className="text-xs tabular-nums text-zinc-500">
@@ -235,21 +321,21 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           {/* Media Type Segmented Control */}
           <div className="flex items-center rounded-lg bg-white/[0.04] p-0.5 text-xs ring-1 ring-white/[0.06]">
             {[
-              { id: "Movie,Series", label: "全部" },
-              { id: "Movie", label: "电影" },
-              { id: "Series", label: "剧集" },
-            ].map((t) => (
+              { id: "Movie,Series", label: t("lib.all") },
+              { id: "Movie", label: t("lib.movies") },
+              { id: "Series", label: t("lib.series") },
+            ].map((item) => (
               <button
-                key={t.id}
+                key={item.id}
                 type="button"
-                onClick={() => setItemTypes(t.id)}
+                onClick={() => setItemTypes(item.id)}
                 className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                  itemTypes === t.id
+                  itemTypes === item.id
                     ? "bg-white/[0.12] text-white"
                     : "text-zinc-500 hover:text-zinc-300"
                 }`}
               >
-                {t.label}
+                {item.label}
               </button>
             ))}
           </div>
@@ -258,9 +344,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           <div className="flex items-center rounded-lg bg-white/[0.04] p-0.5 text-xs ring-1 ring-white/[0.06]">
             {(
               [
-                { id: "all", label: "全部" },
-                { id: "unplayed", label: "未看" },
-                { id: "played", label: "已看" },
+                { id: "all", label: t("lib.all") },
+                { id: "unplayed", label: t("lib.unplayed") },
+                { id: "played", label: t("lib.played") },
               ] as const
             ).map((w) => (
               <button
@@ -282,20 +368,23 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           <div className="flex items-center gap-1 rounded-lg bg-white/[0.04] px-2.5 py-1 text-xs ring-1 ring-white/[0.06]">
             <select
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
+              onChange={(e) => {
+                setActiveLetter("");
+                setSortBy(e.target.value);
+              }}
               className="bg-transparent text-zinc-300 outline-none"
             >
               <option value="DateCreated,SortName" className="bg-zinc-900">
-                最新添加
+                {t("lib.sortLatest")}
               </option>
               <option value="CommunityRating,SortName" className="bg-zinc-900">
-                评分
+                {t("lib.sortRating")}
               </option>
               <option value="ProductionYear,SortName" className="bg-zinc-900">
-                年份
+                {t("lib.sortYear")}
               </option>
               <option value="SortName" className="bg-zinc-900">
-                名称
+                {t("lib.sortName")}
               </option>
             </select>
             <button
@@ -306,12 +395,123 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                 )
               }
               className="ml-0.5 rounded p-0.5 text-zinc-500 hover:text-zinc-200"
-              title={sortOrder === "Descending" ? "降序" : "升序"}
             >
               <ArrowUpDown className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
+      </div>
+
+      {/* Multi-Dimensional Filter Strip (Genre / Year / Resolution / Dynamic Range) */}
+      <div className="mb-6 flex flex-wrap items-center gap-2 text-xs">
+        {genres.length > 0 && (
+          <select
+            value={selectedGenre}
+            onChange={(e) => setSelectedGenre(e.target.value)}
+            className="rounded-lg bg-white/[0.04] px-2.5 py-1.5 text-zinc-300 outline-none ring-1 ring-white/[0.06] hover:ring-white/[0.14]"
+          >
+            <option value="" className="bg-zinc-900">
+              {t("lib.filterGenre")}
+            </option>
+            {genres.map((g) => (
+              <option key={g} value={g} className="bg-zinc-900">
+                {g}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <select
+          value={selectedYears}
+          onChange={(e) => setSelectedYears(e.target.value)}
+          className="rounded-lg bg-white/[0.04] px-2.5 py-1.5 text-zinc-300 outline-none ring-1 ring-white/[0.06] hover:ring-white/[0.14]"
+        >
+          <option value="" className="bg-zinc-900">
+            {t("lib.filterYear")}
+          </option>
+          {YEAR_OPTIONS.map((yo) => (
+            <option key={yo.value} value={yo.value} className="bg-zinc-900">
+              {yo.label}
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={selectedRes}
+          onChange={(e) => setSelectedRes(e.target.value)}
+          className="rounded-lg bg-white/[0.04] px-2.5 py-1.5 text-zinc-300 outline-none ring-1 ring-white/[0.06] hover:ring-white/[0.14]"
+        >
+          <option value="" className="bg-zinc-900">
+            {t("lib.filterRes")}: {t("lib.all")}
+          </option>
+          <option value="4k" className="bg-zinc-900">
+            4K UHD (2160p)
+          </option>
+          <option value="1080p" className="bg-zinc-900">
+            1080p Full HD
+          </option>
+          <option value="720p" className="bg-zinc-900">
+            720p / SD
+          </option>
+        </select>
+
+        <select
+          value={selectedRange}
+          onChange={(e) => setSelectedRange(e.target.value)}
+          className="rounded-lg bg-white/[0.04] px-2.5 py-1.5 text-zinc-300 outline-none ring-1 ring-white/[0.06] hover:ring-white/[0.14]"
+        >
+          <option value="" className="bg-zinc-900">
+            {t("lib.filterHdr")}: {t("lib.all")}
+          </option>
+          <option value="dovi" className="bg-zinc-900">
+            Dolby Vision (杜比视界)
+          </option>
+          <option value="hdr" className="bg-zinc-900">
+            HDR10 / HLG / DoVi
+          </option>
+          <option value="sdr" className="bg-zinc-900">
+            SDR
+          </option>
+        </select>
+
+        {hasExtraFilters && (
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedGenre("");
+              setSelectedYears("");
+              setSelectedRes("");
+              setSelectedRange("");
+              setActiveLetter("");
+            }}
+            className="inline-flex items-center gap-1 rounded-lg bg-white/[0.07] px-2.5 py-1.5 font-medium text-zinc-200 transition-colors hover:bg-white/[0.14] hover:text-white"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>{t("lib.resetFilters")}</span>
+          </button>
+        )}
+      </div>
+
+      {/* Floating Right-Edge A-Z Quick Index Rail */}
+      <div className="fixed right-2.5 top-1/2 z-20 hidden -translate-y-1/2 flex-col items-center gap-0.5 rounded-full border border-white/[0.06] bg-black/45 px-1 py-2 backdrop-blur-md md:flex">
+        {AZ_LETTERS.map((ch) => {
+          const active = activeLetter === ch;
+          return (
+            <button
+              key={ch}
+              type="button"
+              onClick={() => setActiveLetter((prev) => (prev === ch ? "" : ch))}
+              className={`flex h-4 w-4 items-center justify-center rounded-full text-[9.5px] font-semibold transition-colors ${
+                active
+                  ? "bg-white text-zinc-950"
+                  : "text-zinc-500 hover:bg-white/10 hover:text-zinc-200"
+              }`}
+              title={ch === "#" ? "0-9 / 符号" : `首字母 ${ch}`}
+            >
+              {ch}
+            </button>
+          );
+        })}
       </div>
 
       {/* Poster Wall Grid */}
@@ -321,7 +521,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         </div>
       ) : items.length === 0 ? (
         <div className="flex h-72 items-center justify-center text-xs text-zinc-500">
-          暂无内容
+          {t("lib.empty")}
         </div>
       ) : (
         <>
